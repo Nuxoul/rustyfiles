@@ -23,11 +23,21 @@ fn set_command(base: &Key, sub: &str, command: &str) -> anyhow::Result<()> {
 }
 
 /// Registers `exe` under `classes_root` (normally `CLASSES`; tests pass a scratch key).
+///
+/// Registers `Folder`, `Drive`, and (when no other third-party file manager already owns it) `Directory`
+/// open/explore verbs plus the Win+E CLSID so apps invoking any standard Shell folder verb go directly to
+/// rustyfiles without touching Explorer first.
 pub fn enable(exe: &str, classes_root: &str) -> anyhow::Result<()> {
     let base = CURRENT_USER.create(classes_root)?;
     let cmd = format!("\"{exe}\" \"%1\"");
     set_command(&base, r"Folder\shell\open\command", &cmd)?;
     set_command(&base, r"Folder\shell\explore\command", &cmd)?;
+    set_command(&base, r"Drive\shell\open\command", &cmd)?;
+    set_command(&base, r"Drive\shell\explore\command", &cmd)?;
+    if other_folder_handler(classes_root).is_none() {
+        set_command(&base, r"Directory\shell\open\command", &cmd)?;
+        set_command(&base, r"Directory\shell\explore\command", &cmd)?;
+    }
     set_command(&base, &format!(r"{WIN_E_CLSID}\shell\opennewwindow\command"), &format!("\"{exe}\""))?;
     remove_archive_verbs(classes_root);
     register_app(exe, classes_root)
@@ -226,9 +236,34 @@ pub fn disable(classes_root: &str) -> anyhow::Result<()> {
         let _ = base.remove_tree(sub);
     }
     give_back_folders(classes_root);
+    for sub in [r"Directory\shell\open", r"Directory\shell\explore", r"Drive\shell\open", r"Drive\shell\explore"] {
+        if ours(classes_root, sub) {
+            let _ = base.remove_tree(sub);
+        }
+    }
     remove_archive_verbs(classes_root);
     unregister_app(classes_root);
     Ok(())
+}
+
+/// Enables or disables the Win+E registry override (`WIN_E_CLSID`) independently of folder replacement.
+pub fn set_win_e_registry(exe: &str, on: bool, classes_root: &str) -> anyhow::Result<()> {
+    let base = CURRENT_USER.create(classes_root)?;
+    if on {
+        set_command(&base, &format!(r"{WIN_E_CLSID}\shell\opennewwindow\command"), &format!("\"{exe}\""))?;
+    } else {
+        let _ = base.remove_tree(WIN_E_CLSID);
+    }
+    Ok(())
+}
+
+/// True when the Win+E registry override points at rustyfiles.
+pub fn is_win_e_registry_enabled(classes_root: &str) -> bool {
+    CURRENT_USER
+        .open(format!(r"{classes_root}\{WIN_E_CLSID}\shell\opennewwindow\command"))
+        .and_then(|k| k.get_string(""))
+        .map(|v| v.to_lowercase().contains("rustyfiles"))
+        .unwrap_or(false)
 }
 
 pub fn is_enabled(classes_root: &str) -> bool {
@@ -261,8 +296,13 @@ pub fn heal(current: &str, classes_root: &str) -> bool {
     if !std::path::Path::new(current).exists() {
         return false;
     }
+    let missing_extra = |root: &str| {
+        !ours(root, r"Drive\shell\open")
+            || (other_folder_handler(root).is_none() && !ours(root, r"Directory\shell\open"))
+    };
     match registered_exe(classes_root) {
         Some(old) if !old.exists() => enable(current, classes_root).is_ok(),
+        Some(_) if missing_extra(classes_root) => enable(current, classes_root).is_ok(),
         Some(_) => false,
         None if verb_command(classes_root, r"Folder\shell\explore").is_some_and(|c| c.to_lowercase().contains("rustyfiles")) => {
             enable(current, classes_root).is_ok()
@@ -340,6 +380,10 @@ mod tests {
         let root = format!(r"Software\rustyfiles-test-{}\Classes", std::process::id());
         enable(r"C:\x\rustyfiles.exe", &root).unwrap();
         assert!(is_enabled(&root));
+        assert!(ours(&root, r"Directory\shell\open"));
+        assert!(ours(&root, r"Directory\shell\explore"));
+        assert!(ours(&root, r"Drive\shell\open"));
+        assert!(ours(&root, r"Drive\shell\explore"));
         let k = CURRENT_USER.open(format!(r"{root}\{WIN_E_CLSID}\shell\opennewwindow\command")).unwrap();
         assert_eq!(k.get_string("").unwrap(), "\"C:\\x\\rustyfiles.exe\"");
         // Windows' own archive handlers stay Explorer's
@@ -360,6 +404,8 @@ mod tests {
         assert!(is_enabled(&root));
         disable(&root).unwrap();
         assert!(!is_enabled(&root));
+        assert!(!ours(&root, r"Directory\shell\open"));
+        assert!(!ours(&root, r"Drive\shell\open"));
         assert!(!ARCHIVE_VERBS.iter().any(|v| ours(&root, v)));
         assert!(!app_registered(r"C:\x\rustyfiles.exe", &root));
         assert!(CURRENT_USER.open(format!(r"{root}\{PROGID}")).is_err());
@@ -370,6 +416,18 @@ mod tests {
         let _ = CURRENT_USER.remove_tree(format!(r"Software\rustyfiles-test-{}", std::process::id()));
         assert!(should_forward_to_explorer("::{26EE0668-A00A-44D7-9371-BEB064C98683}"));
         assert!(!should_forward_to_explorer(r"C:\Windows"));
+    }
+
+    #[test]
+    fn win_e_registry_can_be_toggled_independently() {
+        let root = format!(r"Software\rustyfiles-test-wine-{}\Classes", std::process::id());
+        assert!(!is_win_e_registry_enabled(&root));
+        set_win_e_registry(r"C:\x\rustyfiles.exe", true, &root).unwrap();
+        assert!(is_win_e_registry_enabled(&root));
+        assert!(!is_enabled(&root), "enabling Win+E alone does not touch Folder verbs");
+        set_win_e_registry(r"C:\x\rustyfiles.exe", false, &root).unwrap();
+        assert!(!is_win_e_registry_enabled(&root));
+        let _ = CURRENT_USER.remove_tree(format!(r"Software\rustyfiles-test-wine-{}", std::process::id()));
     }
 
     #[test]

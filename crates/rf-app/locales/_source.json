@@ -12277,18 +12277,6 @@
   "en": "QuickLook is not installed: get it from the Microsoft Store or GitHub (QL-Win/QuickLook)."
  },
  {
-  "id": "d0639fc8",
-  "key": "Yazınca bu klasörü süz",
-  "tr": "Yazınca bu klasörü süz",
-  "en": "Typing filters this folder"
- },
- {
-  "id": "00dcd10d",
-  "key": "Kapalıyken yazmak, adı o harflerle başlayan öğeyi seçer.",
-  "tr": "Kapalıyken yazmak, adı o harflerle başlayan öğeyi seçer.",
-  "en": "When off, typing selects the item whose name starts with those letters."
- },
- {
   "id": "d335eead",
   "key": "en:Program not found.",
   "tr": "Program bulunamadı.",
@@ -14163,5 +14151,1067 @@
   "key": "bu metin seçilen Git programına güvenle verilemez",
   "tr": "bu metin seçilen Git programına güvenle verilemez",
   "en": "this text can't be passed safely to the chosen Git program"
+ },
+ {
+  "id": "4986a377",
+  "key": "Dönüşümlü satır renkleri",
+  "tr": "Dönüşümlü satır renkleri",
+  "en": "Alternating row colors"
+ },
+ {
+  "id": "c8425bb7",
+  "key": "Ayrıntılar, Liste ve Sütunlar görünümlerinde satırların biri açık biri koyu olur, yan yana satırlar daha kolay ayırt edilir.",
+  "tr": "Ayrıntılar, Liste ve Sütunlar görünümlerinde satırların biri açık biri koyu olur, yan yana satırlar daha kolay ayırt edilir.",
+  "en": "In Details, List and Columns, every other row is lightly shaded, so that rows next to each other are easier to tell apart."
+ },
+ {
+  "id": "246e7853",
+  "key": "Kaydırma çubuğu hep görünsün",
+  "tr": "Kaydırma çubuğu hep görünsün",
+  "en": "Always show the scrollbar"
+ },
+ {
+  "id": "40b68d77",
+  "key": "Kapalıyken yalnızca kaydırırken görünür (Windows'ta kaydırma çubuklarını her zaman göster açıksa yine hep görünür).",
+  "tr": "Kapalıyken yalnızca kaydırırken görünür (Windows'ta kaydırma çubuklarını her zaman göster açıksa yine hep görünür).",
+  "en": "When off, it shows only while scrolling (or always, when Windows is set to always show scrollbars)."
+ },
+ {
+  "id": "2e754af5",
+  "key": "Klasörde yazmaya başlamak",
+  "tr": "Klasörde yazmaya başlamak",
+  "en": "Typing in a folder"
+ },
+ {
+  "id": "f905d89d",
+  "key": "Adı o harflerle başlayan öğeyi seçer",
+  "tr": "Adı o harflerle başlayan öğeyi seçer",
+  "en": "Selects the item whose name begins with it"
+ },
+ {
+  "id": "c3d9566e",
+  "key": "Bu klasörü süzer",
+  "tr": "Bu klasörü süzer",
+  "en": "Filters this folder"
+ },
+ {
+  "id": "b6bbfb20",
+  "key": "Arama kutusuna yazar",
+  "tr": "Arama kutusuna yazar",
+  "en": "Types into the search box"
+ },
+ {
+  "id": "ac6c7d5d",
+  "key": "Arama kutusunda yazılanlar bu klasörü süzer, Enter alt klasörlerde de arar.",
+  "tr": "Arama kutusunda yazılanlar bu klasörü süzer, Enter alt klasörlerde de arar.",
+  "en": "In the search box the letters filter this folder, and Enter searches its subfolders too."
+ },
+ {
+  "id": "22f6af37",
+  "key": "Kullanımda",
+  "tr": "Kullanımda",
+  "en": "In use"
+ },
+ {
+  "id": "b22e9a6e",
+  "key": "Başka bir programda açık olduğu için yeniden adlandırılamıyor.",
+  "tr": "Başka bir programda açık olduğu için yeniden adlandırılamıyor.",
+  "en": "It can't be renamed because it is open in another program."
+ },
+ {
+  "id": "e6dd9ced",
+  "key": "Başka bir programda açık olduğu için silinemiyor.",
+  "tr": "Başka bir programda açık olduğu için silinemiyor.",
+  "en": "It can't be deleted because it is open in another program."
+ },
+ {
+  "id": "b7e9e814",
+  "key": "Başka bir programda açık olduğu için taşınamıyor.",
+  "tr": "Başka bir programda açık olduğu için taşınamıyor.",
+  "en": "It can't be moved because it is open in another program."
+ },
+ {
+  "id": "cfbbb2e7",
+  "key": "Onu kullanan programı ya da pencereyi kapatıp yeniden deneyin.",
+  "tr": "Onu kullanan programı ya da pencereyi kapatıp yeniden deneyin.",
+  "en": "Close the program or window that uses it, then try again."
+ },
+ {
+  "id": "741aab0c",
+  "key": "Programları kapat",
+  "tr": "Programları kapat",
+  "en": "Close the programs"
+ },
+ {
+  "id": "4148470a",
+  "key": "Zorla kapat",
+  "tr": "Zorla kapat",
+  "en": "Force close"
+ },
+ {
+  "id": "5a520a49",
+  "key": "Ctrl+1–9 ile sekmeler arasında geç",
+  "tr": "Ctrl+1–9 ile sekmeler arasında geç",
+  "en": "Switch tabs with Ctrl+1–9"
+ },
+ {
+  "id": "67c42259",
+  "key": "Ctrl+1–8 ilgili sekmeye geçer; Ctrl+9 son ya da 9. sekmeye geçer.",
+  "tr": "Ctrl+1–8 ilgili sekmeye geçer; Ctrl+9 son ya da 9. sekmeye geçer.",
+  "en": "Ctrl+1–8 jumps to that tab; Ctrl+9 jumps to the last or 9th tab."
+ },
+ {
+  "id": "6c618e39",
+  "key": "Ctrl+9 son sekmeye geçsin",
+  "tr": "Ctrl+9 son sekmeye geçsin",
+  "en": "Ctrl+9 switches to the last tab"
+ },
+ {
+  "id": "b1ad206c",
+  "key": "Kapalıyken Ctrl+9, 9. sekmeye geçer.",
+  "tr": "Kapalıyken Ctrl+9, 9. sekmeye geçer.",
+  "en": "When off, Ctrl+9 switches to the 9th tab."
+ },
+ {
+  "id": "e7db6e82",
+  "key": "Eklemek için klasörleri buraya sürükleyin",
+  "tr": "Eklemek için klasörleri buraya sürükleyin",
+  "en": "Drag folders here to add them"
+ },
+ {
+  "id": "15cb6b4b",
+  "key": "Diğer sık kullanılanlar",
+  "tr": "Diğer sık kullanılanlar",
+  "en": "Other favorites"
+ },
+ {
+  "id": "1e8540fa",
+  "key": "Sık kullanılanlar çubuğundan kaldır",
+  "tr": "Sık kullanılanlar çubuğundan kaldır",
+  "en": "Remove from favorites bar"
+ },
+ {
+  "id": "678eb3dc",
+  "key": "Sık kullanılanlar çubuğunu gizle",
+  "tr": "Sık kullanılanlar çubuğunu gizle",
+  "en": "Hide favorites bar"
+ },
+ {
+  "id": "e604529c",
+  "key": "Bu klasörü sık kullanılanlar çubuğuna ekle",
+  "tr": "Bu klasörü sık kullanılanlar çubuğuna ekle",
+  "en": "Add this folder to favorites bar"
+ },
+ {
+  "id": "a643d145",
+  "key": "Bu klasörü ana sayfa yap",
+  "tr": "Bu klasörü ana sayfa yap",
+  "en": "Set this folder as Home"
+ },
+ {
+  "id": "98dc0229",
+  "key": "Ana sayfayı sıfırla",
+  "tr": "Ana sayfayı sıfırla",
+  "en": "Reset Home"
+ },
+ {
+  "id": "2b0201a9",
+  "key": "Sık kullanılanlar çubuğunu göster",
+  "tr": "Sık kullanılanlar çubuğunu göster",
+  "en": "Show favorites bar"
+ },
+ {
+  "id": "0b41141c",
+  "key": "Sık kullanılanlar çubuğu",
+  "tr": "Sık kullanılanlar çubuğu",
+  "en": "Favorites bar"
+ },
+ {
+  "id": "6bee4cd4",
+  "key": "Sık kullanılanlar çubuğuna ekle",
+  "tr": "Sık kullanılanlar çubuğuna ekle",
+  "en": "Add to favorites bar"
+ },
+ {
+  "id": "1524fa85",
+  "key": "Ana sayfa  (Alt+Home)",
+  "tr": "Ana sayfa  (Alt+Home)",
+  "en": "Home  (Alt+Home)"
+ },
+ {
+  "id": "e330f105",
+  "key": "Kenar çubuğu  (Ctrl+B)",
+  "tr": "Kenar çubuğu  (Ctrl+B)",
+  "en": "Sidebar  (Ctrl+B)"
+ },
+ {
+  "id": "26a83a70",
+  "key": "Bu bilgisayar ve sürücüler",
+  "tr": "Bu bilgisayar ve sürücüler",
+  "en": "This PC and drives"
+ },
+ {
+  "id": "6afbe835",
+  "key": "Detaylar görünümünde genişletilebilir klasörler",
+  "tr": "Detaylar görünümünde genişletilebilir klasörler",
+  "en": "Expandable folders in Details view"
+ },
+ {
+  "id": "19b69b66",
+  "key": "Klasörlerin yanındaki okla alt klasörleri liste içinde doğrudan açın (Sağ/Sol ok tuşlarıyla da)",
+  "tr": "Klasörlerin yanındaki okla alt klasörleri liste içinde doğrudan açın (Sağ/Sol ok tuşlarıyla da)",
+  "en": "Expand sub-folders inline with the arrow beside each folder (or Left/Right arrow keys)"
+ },
+ {
+  "id": "90a22980",
+  "key": "Tüm klasörleri genişlet / daralt",
+  "tr": "Tüm klasörleri genişlet / daralt",
+  "en": "Expand / collapse all folders"
+ },
+ {
+  "id": "a659aac8",
+  "key": "Genişletilebilir klasörler",
+  "tr": "Genişletilebilir klasörler",
+  "en": "Expandable folders"
+ },
+ {
+  "id": "1775583a",
+  "key": "Klasörü genişlet",
+  "tr": "Klasörü genişlet",
+  "en": "Expand folder"
+ },
+ {
+  "id": "eb11f446",
+  "key": "Klasörü daralt",
+  "tr": "Klasörü daralt",
+  "en": "Collapse folder"
+ },
+ {
+  "id": "f1769221",
+  "key": "Tüm klasörleri daralt",
+  "tr": "Tüm klasörleri daralt",
+  "en": "Collapse all folders"
+ },
+ {
+  "id": "4d39066d",
+  "key": "Gezinme çubuğunda Ana sayfa düğmesi",
+  "tr": "Gezinme çubuğunda Ana sayfa düğmesi",
+  "en": "Home button in navigation bar"
+ },
+ {
+  "id": "942a1ed3",
+  "key": "Yenile'nin yanında Ana sayfa düğmesini gösterir (sağ tıklayarak geçerli klasörü ana sayfa yapabilirsiniz)",
+  "tr": "Yenile'nin yanında Ana sayfa düğmesini gösterir (sağ tıklayarak geçerli klasörü ana sayfa yapabilirsiniz)",
+  "en": "Shows a Home button next to Refresh (right-click it to set the current folder as Home)"
+ },
+ {
+  "id": "e62ebff8",
+  "key": "İsteğe bağlı (aramada yüklenir, boştayken bellekten boşaltılır)",
+  "tr": "İsteğe bağlı (aramada yüklenir, boştayken bellekten boşaltılır)",
+  "en": "On demand (loads when searching, frees memory when idle)"
+ },
+ {
+  "id": "61f382f2",
+  "key": "Başlatma ve tümleştirme",
+  "tr": "Başlatma ve tümleştirme",
+  "en": "Launching & integration"
+ },
+ {
+  "id": "11d06b6b",
+  "key": "Başlatma",
+  "tr": "Başlatma",
+  "en": "Startup"
+ },
+ {
+  "id": "27386b50",
+  "key": "Başlangıç kipi",
+  "tr": "Başlangıç kipi",
+  "en": "Startup mode"
+ },
+ {
+  "id": "6c98361e",
+  "key": "Arka planda başladığında pencere açılmaz; tepsi simgesi ve kısayollar hemen hazır olur.",
+  "tr": "Arka planda başladığında pencere açılmaz; tepsi simgesi ve kısayollar hemen hazır olur.",
+  "en": "Starts silently in the background with no window; tray icon and triggers are ready immediately."
+ },
+ {
+  "id": "1805cbdd",
+  "key": "Arka planda sessiz başlat",
+  "tr": "Arka planda sessiz başlat",
+  "en": "Start silently in background"
+ },
+ {
+  "id": "a949598e",
+  "key": "Pencereyi aç",
+  "tr": "Pencereyi aç",
+  "en": "Open main window"
+ },
+ {
+  "id": "9ed4b406",
+  "key": "Kapanış ve arka plan",
+  "tr": "Kapanış ve arka plan",
+  "en": "Shutdown"
+ },
+ {
+  "id": "cc6f0938",
+  "key": "Son pencere kapatılınca",
+  "tr": "Son pencere kapatılınca",
+  "en": "When the last window closes"
+ },
+ {
+  "id": "55128359",
+  "key": "Arka planda kalmak yeni pencereyi anında açar; Win+E, masaüstü çift tıklaması ve Explorer yakalama pencere yokken de çalışır.",
+  "tr": "Arka planda kalmak yeni pencereyi anında açar; Win+E, masaüstü çift tıklaması ve Explorer yakalama pencere yokken de çalışır.",
+  "en": "Staying in the background reopens windows instantly and keeps Win+E, desktop double-click, and Explorer interception active even when all windows are closed."
+ },
+ {
+  "id": "c9940a2f",
+  "key": "Uygulamadan çık",
+  "tr": "Uygulamadan çık",
+  "en": "Quit rustyfiles"
+ },
+ {
+  "id": "d8508f25",
+  "key": "Arka planda çalışmaya devam et (tepsi simgesi)",
+  "tr": "Arka planda çalışmaya devam et (tepsi simgesi)",
+  "en": "Stay in background (tray icon)"
+ },
+ {
+  "id": "4dc57fcb",
+  "key": "Win + E kısayolundan",
+  "tr": "Win + E kısayolundan",
+  "en": "From the Win + E hotkey"
+ },
+ {
+  "id": "b286eb44",
+  "key": "Win + E ile rustyfiles'ı aç",
+  "tr": "Win + E ile rustyfiles'ı aç",
+  "en": "Open rustyfiles with Win + E"
+ },
+ {
+  "id": "1da2068d",
+  "key": "Varsayılan dosya yöneticisi olmadan da Win+E kısayolunu yakalayabilir ya da Windows Dosya Gezgini'ne bırakabilirsiniz.",
+  "tr": "Varsayılan dosya yöneticisi olmadan da Win+E kısayolunu yakalayabilir ya da Windows Dosya Gezgini'ne bırakabilirsiniz.",
+  "en": "Intercept Win+E even without replacing File Explorer, follow the default file manager setting, or leave Win+E to Windows."
+ },
+ {
+  "id": "604ac0c4",
+  "key": "Varsayılan dosya yöneticisini izle",
+  "tr": "Varsayılan dosya yöneticisini izle",
+  "en": "Follow default file manager"
+ },
+ {
+  "id": "b6ca7c18",
+  "key": "Her zaman rustyfiles'ı aç",
+  "tr": "Her zaman rustyfiles'ı aç",
+  "en": "Always open rustyfiles"
+ },
+ {
+  "id": "53cee987",
+  "key": "Kapalı (Dosya Gezgini)",
+  "tr": "Kapalı (Dosya Gezgini)",
+  "en": "Off (File Explorer)"
+ },
+ {
+  "id": "d58aa82d",
+  "key": "Win + E davranışı",
+  "tr": "Win + E davranışı",
+  "en": "Win + E action"
+ },
+ {
+  "id": "c55d72a2",
+  "key": "Açık bir rustyfiles penceresi zaten varken Win+E basıldığında ne yapılacağı.",
+  "tr": "Açık bir rustyfiles penceresi zaten varken Win+E basıldığında ne yapılacağı.",
+  "en": "What to do when pressing Win+E while a rustyfiles window is already open."
+ },
+ {
+  "id": "607e4a4d",
+  "key": "Açık pencereyi öne getir",
+  "tr": "Açık pencereyi öne getir",
+  "en": "Bring existing window to front"
+ },
+ {
+  "id": "32cd45c8",
+  "key": "Açık pencerede yeni sekme aç",
+  "tr": "Açık pencerede yeni sekme aç",
+  "en": "Open a new tab in existing window"
+ },
+ {
+  "id": "42e32c31",
+  "key": "Yeni pencere aç",
+  "tr": "Yeni pencere aç",
+  "en": "Open a new window"
+ },
+ {
+  "id": "08ec4b9c",
+  "key": "Win + E klasörü",
+  "tr": "Win + E klasörü",
+  "en": "Win + E folder"
+ },
+ {
+  "id": "3540b586",
+  "key": "Varsayılan (Ana Sayfa / başlangıç oturumu)",
+  "tr": "Varsayılan (Ana Sayfa / başlangıç oturumu)",
+  "en": "Default (Home / startup session)"
+ },
+ {
+  "id": "102786c6",
+  "key": "Görev çubuğu ve tepsi simgesinden",
+  "tr": "Görev çubuğu ve tepsi simgesinden",
+  "en": "From the taskbar & tray icon"
+ },
+ {
+  "id": "da8012cb",
+  "key": "Simgeye tıklandığında",
+  "tr": "Simgeye tıklandığında",
+  "en": "When clicking the taskbar or tray icon"
+ },
+ {
+  "id": "a5bcb627",
+  "key": "Sabitlenmiş görev çubuğu simgesi, Başlat kısayolu ya da tepsi simgesi rustyfiles açıkken tıklandığında.",
+  "tr": "Sabitlenmiş görev çubuğu simgesi, Başlat kısayolu ya da tepsi simgesi rustyfiles açıkken tıklandığında.",
+  "en": "When launching from the pinned taskbar icon, Start shortcut, or system tray while rustyfiles is already running."
+ },
+ {
+  "id": "459b60b5",
+  "key": "Masaüstünden",
+  "tr": "Masaüstünden",
+  "en": "From the desktop"
+ },
+ {
+  "id": "a46379ab",
+  "key": "Masaüstü boş alanına çift tıklayınca",
+  "tr": "Masaüstü boş alanına çift tıklayınca",
+  "en": "Double-click blank desktop space"
+ },
+ {
+  "id": "6a17bb23",
+  "key": "Windows masaüstündeki boş bir alana çift tıklayarak rustyfiles'ı açar. Masaüstü simgeleri her zamanki gibi çalışır.",
+  "tr": "Windows masaüstündeki boş bir alana çift tıklayarak rustyfiles'ı açar. Masaüstü simgeleri her zamanki gibi çalışır.",
+  "en": "Double-click any empty area on the Windows desktop to open rustyfiles. Desktop icons continue to open normally."
+ },
+ {
+  "id": "18db754f",
+  "key": "Masaüstü çift tıklama klasörü",
+  "tr": "Masaüstü çift tıklama klasörü",
+  "en": "Desktop double-click folder"
+ },
+ {
+  "id": "bebf4b96",
+  "key": "Dosya Gezgini değiştirme",
+  "tr": "Dosya Gezgini değiştirme",
+  "en": "Explorer replacement"
+ },
+ {
+  "id": "9668c612",
+  "key": "Arka planda çalışma kapalı",
+  "tr": "Arka planda çalışma kapalı",
+  "en": "Background residency is off"
+ },
+ {
+  "id": "47af672d",
+  "key": "Son pencereyi kapattığınızda uygulama çıkar ve Win+E, masaüstü çift tıklaması ile Explorer yakalama durur.",
+  "tr": "Son pencereyi kapattığınızda uygulama çıkar ve Win+E, masaüstü çift tıklaması ile Explorer yakalama durur.",
+  "en": "Closing the last window exits the app, stopping Win+E, desktop double-click, and Explorer interception."
+ },
+ {
+  "id": "970d7f70",
+  "key": "Arka planda çalıştırmayı aç",
+  "tr": "Arka planda çalıştırmayı aç",
+  "en": "Enable background mode"
+ },
+ {
+  "id": "3ed0a1fe",
+  "key": "Ad + boyut",
+  "tr": "Ad + boyut",
+  "en": "Name + size"
+ },
+ {
+  "id": "b90c29e7",
+  "key": "Alt klasörler",
+  "tr": "Alt klasörler",
+  "en": "Subfolders"
+ },
+ {
+  "id": "4f63178c",
+  "key": "Aynı",
+  "tr": "Aynı",
+  "en": "Identical"
+ },
+ {
+  "id": "c5188ae4",
+  "key": "Aynı uzantılıları seç",
+  "tr": "Aynı uzantılıları seç",
+  "en": "Select same extension"
+ },
+ {
+  "id": "47a8b06e",
+  "key": "Belirli tarih",
+  "tr": "Belirli tarih",
+  "en": "Specific date"
+ },
+ {
+  "id": "ceec4c1a",
+  "key": "Belirli tarih için YYYY-AA-GG SS:DD:SN, kaydırma için +2h / -30m / +1d yazın.",
+  "tr": "Belirli tarih için YYYY-AA-GG SS:DD:SN, kaydırma için +2h / -30m / +1d yazın.",
+  "en": "Enter YYYY-MM-DD HH:MM:SS for a specific date, or +2h / -30m / +1d to shift."
+ },
+ {
+  "id": "76caea06",
+  "key": "Bir desen yazın.",
+  "tr": "Bir desen yazın.",
+  "en": "Enter a pattern."
+ },
+ {
+  "id": "d6a30a34",
+  "key": "Desene göre seç",
+  "tr": "Desene göre seç",
+  "en": "Select by pattern"
+ },
+ {
+  "id": "0b5f8ca0",
+  "key": "Desene göre seç…",
+  "tr": "Desene göre seç…",
+  "en": "Select by pattern…"
+ },
+ {
+  "id": "a4cfa9ad",
+  "key": "Detaylar görünümünde Boyut sütununun arkasında orantılı doluluk çubuğu gösterir",
+  "tr": "Detaylar görünümünde Boyut sütununun arkasında orantılı doluluk çubuğu gösterir",
+  "en": "Show proportional bars behind the Size column in Details view"
+ },
+ {
+  "id": "add3b3cb",
+  "key": "Detaylı TXT",
+  "tr": "Detaylı TXT",
+  "en": "Detailed TXT"
+ },
+ {
+  "id": "d32c747a",
+  "key": "Dosya listesini dışa aktar",
+  "tr": "Dosya listesini dışa aktar",
+  "en": "Export file list"
+ },
+ {
+  "id": "2b59175a",
+  "key": "Dosya listesini dışa aktar…",
+  "tr": "Dosya listesini dışa aktar…",
+  "en": "Export file list…"
+ },
+ {
+  "id": "da84b0a9",
+  "key": "Dosyaya kaydet…",
+  "tr": "Dosyaya kaydet…",
+  "en": "Save to file…"
+ },
+ {
+  "id": "ce6be7a3",
+  "key": "Düz görünüm",
+  "tr": "Düz görünüm",
+  "en": "Flat View"
+ },
+ {
+  "id": "45a36dca",
+  "key": "Düz görünüm (değiştir)",
+  "tr": "Düz görünüm (değiştir)",
+  "en": "Toggle Flat View"
+ },
+ {
+  "id": "dcc7ca53",
+  "key": "Düz görünüm: Karma",
+  "tr": "Düz görünüm: Karma",
+  "en": "Flat View: Mixed"
+ },
+ {
+  "id": "f5e13bbb",
+  "key": "Düz görünüm: Yalnızca dosyalar",
+  "tr": "Düz görünüm: Yalnızca dosyalar",
+  "en": "Flat View: Files only"
+ },
+ {
+  "id": "86a5735b",
+  "key": "Dışa aktarılacak öğe yok.",
+  "tr": "Dışa aktarılacak öğe yok.",
+  "en": "No items to export."
+ },
+ {
+  "id": "0ee68257",
+  "key": "En eskiyi koru",
+  "tr": "En eskiyi koru",
+  "en": "Keep oldest"
+ },
+ {
+  "id": "2ce3c5f6",
+  "key": "En kısa yolu koru",
+  "tr": "En kısa yolu koru",
+  "en": "Keep shortest path"
+ },
+ {
+  "id": "1bd0f992",
+  "key": "En yeniyi koru",
+  "tr": "En yeniyi koru",
+  "en": "Keep newest"
+ },
+ {
+  "id": "db06bd64",
+  "key": "Eşitleme arka planda başlatıldı (Durum Merkezi'nden izleyin).",
+  "tr": "Eşitleme arka planda başlatıldı (Durum Merkezi'nden izleyin).",
+  "en": "Synchronization started in the background (track it in Status Center)."
+ },
+ {
+  "id": "e9b49833",
+  "key": "Eşitlemeyi uygula",
+  "tr": "Eşitlemeyi uygula",
+  "en": "Apply sync"
+ },
+ {
+  "id": "3af9f478",
+  "key": "Eşleşme yok",
+  "tr": "Eşleşme yok",
+  "en": "Out of sync"
+ },
+ {
+  "id": "e271d033",
+  "key": "Fark bulunamadı.",
+  "tr": "Fark bulunamadı.",
+  "en": "No differences found."
+ },
+ {
+  "id": "6dd569de",
+  "key": "Farklar",
+  "tr": "Farklar",
+  "en": "Differences"
+ },
+ {
+  "id": "27f2b392",
+  "key": "Farklı",
+  "tr": "Farklı",
+  "en": "Different"
+ },
+ {
+  "id": "3716e748",
+  "key": "Gezinme kilidi",
+  "tr": "Gezinme kilidi",
+  "en": "Navigation lock"
+ },
+ {
+  "id": "e65daf29",
+  "key": "Gezinme kilidi  (Ctrl+Alt+L)",
+  "tr": "Gezinme kilidi  (Ctrl+Alt+L)",
+  "en": "Navigation lock  (Ctrl+Alt+L)"
+ },
+ {
+  "id": "5d4001df",
+  "key": "Gezinme kilidi senkronize değil (karşı panelde eşleşen alt klasör yok)",
+  "tr": "Gezinme kilidi senkronize değil (karşı panelde eşleşen alt klasör yok)",
+  "en": "Navigation lock is out of sync (partner pane has no matching subfolder)"
+ },
+ {
+  "id": "831d46b1",
+  "key": "Geçersiz desen",
+  "tr": "Geçersiz desen",
+  "en": "Invalid pattern"
+ },
+ {
+  "id": "83da6c2a",
+  "key": "Göreceli boyut çubuklarını göster",
+  "tr": "Göreceli boyut çubuklarını göster",
+  "en": "Show relative size bars"
+ },
+ {
+  "id": "c846c6a5",
+  "key": "Göreceli kaydır",
+  "tr": "Göreceli kaydır",
+  "en": "Relative shift"
+ },
+ {
+  "id": "bd152f6e",
+  "key": "Hedef daha yeni",
+  "tr": "Hedef daha yeni",
+  "en": "Destination newer"
+ },
+ {
+  "id": "81fe10b5",
+  "key": "Hedef klasör seç",
+  "tr": "Hedef klasör seç",
+  "en": "Select destination folder"
+ },
+ {
+  "id": "370204ef",
+  "key": "Her ikisi",
+  "tr": "Her ikisi",
+  "en": "Both"
+ },
+ {
+  "id": "ef4166e9",
+  "key": "Joker karakter (*, ?, noktalı virgülle ayırın) veya regex: öneki kullanın.",
+  "tr": "Joker karakter (*, ?, noktalı virgülle ayırın) veya regex: öneki kullanın.",
+  "en": "Use wildcards (*, ?, separated by ;) or prefix with regex: for regular expressions."
+ },
+ {
+  "id": "b7bb6e9a",
+  "key": "Kapsam",
+  "tr": "Kapsam",
+  "en": "Scope"
+ },
+ {
+  "id": "61065d67",
+  "key": "Karma",
+  "tr": "Karma",
+  "en": "Mixed"
+ },
+ {
+  "id": "032ad3df",
+  "key": "Karma (dosyalar ve klasörler)",
+  "tr": "Karma (dosyalar ve klasörler)",
+  "en": "Mixed (files and folders)"
+ },
+ {
+  "id": "11768a86",
+  "key": "Karşılaştır",
+  "tr": "Karşılaştır",
+  "en": "Compare"
+ },
+ {
+  "id": "d1e4e75c",
+  "key": "Karşılaştırmak için kaynak ve hedef klasör seçin.",
+  "tr": "Karşılaştırmak için kaynak ve hedef klasör seçin.",
+  "en": "Choose both a source and destination folder to compare."
+ },
+ {
+  "id": "ec05988e",
+  "key": "Karşılaştırılıyor",
+  "tr": "Karşılaştırılıyor",
+  "en": "Comparing"
+ },
+ {
+  "id": "be980478",
+  "key": "Kaydırma biçimi geçersiz (ör. +2h, -30m, +1d).",
+  "tr": "Kaydırma biçimi geçersiz (ör. +2h, -30m, +1d).",
+  "en": "Invalid shift offset (e.g. +2h, -30m, +1d)."
+ },
+ {
+  "id": "03a522f6",
+  "key": "Kaynak",
+  "tr": "Kaynak",
+  "en": "Source"
+ },
+ {
+  "id": "e408845d",
+  "key": "Kaynak daha yeni",
+  "tr": "Kaynak daha yeni",
+  "en": "Source newer"
+ },
+ {
+  "id": "51cc4110",
+  "key": "Kaynak klasör seç",
+  "tr": "Kaynak klasör seç",
+  "en": "Select source folder"
+ },
+ {
+  "id": "f64bc6d6",
+  "key": "Kaynak ve hedef klasör aynı olamaz.",
+  "tr": "Kaynak ve hedef klasör aynı olamaz.",
+  "en": "Source and destination folders cannot be the same."
+ },
+ {
+  "id": "5d43abcd",
+  "key": "Kaynak ve hedef klasörlerin ikisini de seçin.",
+  "tr": "Kaynak ve hedef klasörlerin ikisini de seçin.",
+  "en": "Choose both a source and destination folder."
+ },
+ {
+  "id": "1a3808dd",
+  "key": "Kilitli sekme (kilidi açmak için sağ tıklayın)",
+  "tr": "Kilitli sekme (kilidi açmak için sağ tıklayın)",
+  "en": "Locked tab (right-click to unlock)"
+ },
+ {
+  "id": "4feb553a",
+  "key": "Klasör karşılaştır ve eşitle",
+  "tr": "Klasör karşılaştır ve eşitle",
+  "en": "Compare & synchronize folders"
+ },
+ {
+  "id": "b7a1aa32",
+  "key": "Klasör karşılaştır ve eşitle  (Ctrl+Alt+Y)",
+  "tr": "Klasör karşılaştır ve eşitle  (Ctrl+Alt+Y)",
+  "en": "Compare & synchronize folders  (Ctrl+Alt+Y)"
+ },
+ {
+  "id": "02cf0f3d",
+  "key": "Klasör seçilmedi…",
+  "tr": "Klasör seçilmedi…",
+  "en": "No folder selected…"
+ },
+ {
+  "id": "01edcb8e",
+  "key": "Listeyi panoya kopyalayın veya TXT/CSV dosyası olarak kaydedin.",
+  "tr": "Listeyi panoya kopyalayın veya TXT/CSV dosyası olarak kaydedin.",
+  "en": "Copy the list to the clipboard or save it as a TXT/CSV file."
+ },
+ {
+  "id": "d74d0eb5",
+  "key": "Mevcut seçime ekle",
+  "tr": "Mevcut seçime ekle",
+  "en": "Add to selection"
+ },
+ {
+  "id": "44a37323",
+  "key": "Mod",
+  "tr": "Mod",
+  "en": "Mode"
+ },
+ {
+  "id": "6c94fe3d",
+  "key": "Panelleri yer değiştir",
+  "tr": "Panelleri yer değiştir",
+  "en": "Swap panes"
+ },
+ {
+  "id": "f0311404",
+  "key": "Panelleri yer değiştir  (Ctrl+Shift+U)",
+  "tr": "Panelleri yer değiştir  (Ctrl+Shift+U)",
+  "en": "Swap panes  (Ctrl+Shift+U)"
+ },
+ {
+  "id": "fdc98655",
+  "key": "Panoda yapıştırılabilecek bir resim veya metin yok.",
+  "tr": "Panoda yapıştırılabilecek bir resim veya metin yok.",
+  "en": "No image or text found on the clipboard."
+ },
+ {
+  "id": "88b9843f",
+  "key": "Panoyu dosya olarak yapıştır",
+  "tr": "Panoyu dosya olarak yapıştır",
+  "en": "Paste clipboard as file"
+ },
+ {
+  "id": "9786416c",
+  "key": "Rengi temizle",
+  "tr": "Rengi temizle",
+  "en": "Clear color"
+ },
+ {
+  "id": "a53b4668",
+  "key": "Sekme kilidini aç",
+  "tr": "Sekme kilidini aç",
+  "en": "Unlock tab"
+ },
+ {
+  "id": "239533fd",
+  "key": "Sekme rengi",
+  "tr": "Sekme rengi",
+  "en": "Tab color"
+ },
+ {
+  "id": "8d6c8f98",
+  "key": "Sekmeyi kilitle",
+  "tr": "Sekmeyi kilitle",
+  "en": "Lock tab"
+ },
+ {
+  "id": "8be5edb6",
+  "key": "Sekmeyi kilitle / kilidi aç",
+  "tr": "Sekmeyi kilitle / kilidi aç",
+  "en": "Lock / unlock tab"
+ },
+ {
+  "id": "a4decda1",
+  "key": "Seçili öğeler",
+  "tr": "Seçili öğeler",
+  "en": "Selected items"
+ },
+ {
+  "id": "b9752b29",
+  "key": "Seçimden çıkar",
+  "tr": "Seçimden çıkar",
+  "en": "Deselect"
+ },
+ {
+  "id": "cee47bec",
+  "key": "Tam yollar",
+  "tr": "Tam yollar",
+  "en": "Full paths"
+ },
+ {
+  "id": "9ced3ac7",
+  "key": "Tara",
+  "tr": "Tara",
+  "en": "Scan"
+ },
+ {
+  "id": "d405a2c3",
+  "key": "Taranacak bir klasör seçin.",
+  "tr": "Taranacak bir klasör seçin.",
+  "en": "Select a folder to scan."
+ },
+ {
+  "id": "fe8689b6",
+  "key": "Taranacak klasörü seç",
+  "tr": "Taranacak klasörü seç",
+  "en": "Select folder to scan"
+ },
+ {
+  "id": "f0a20d3b",
+  "key": "Tarih + boyut",
+  "tr": "Tarih + boyut",
+  "en": "Date + size"
+ },
+ {
+  "id": "5f553c50",
+  "key": "Tarih biçimi geçersiz (ör. 2026-05-01 14:30:00).",
+  "tr": "Tarih biçimi geçersiz (ör. 2026-05-01 14:30:00).",
+  "en": "Invalid date format (e.g. 2026-05-01 14:30:00)."
+ },
+ {
+  "id": "02e9582e",
+  "key": "Tarih ve saat düzenle",
+  "tr": "Tarih ve saat düzenle",
+  "en": "Edit timestamps"
+ },
+ {
+  "id": "91f9703e",
+  "key": "Tarih ve saat düzenle…",
+  "tr": "Tarih ve saat düzenle…",
+  "en": "Edit timestamps…"
+ },
+ {
+  "id": "9de9a72f",
+  "key": "Tek yönlü güncelle",
+  "tr": "Tek yönlü güncelle",
+  "en": "One-way update"
+ },
+ {
+  "id": "429f9bc2",
+  "key": "Tek yönlü yansıt",
+  "tr": "Tek yönlü yansıt",
+  "en": "One-way mirror"
+ },
+ {
+  "id": "7be3b43f",
+  "key": "Tüm öğeler",
+  "tr": "Tüm öğeler",
+  "en": "All items"
+ },
+ {
+  "id": "4fcb8741",
+  "key": "Yalnızca ad",
+  "tr": "Yalnızca ad",
+  "en": "Name only"
+ },
+ {
+  "id": "9041f6d0",
+  "key": "Yalnızca adlar",
+  "tr": "Yalnızca adlar",
+  "en": "Names only"
+ },
+ {
+  "id": "479a5a2b",
+  "key": "Yalnızca boyut",
+  "tr": "Yalnızca boyut",
+  "en": "Size only"
+ },
+ {
+  "id": "9e680daf",
+  "key": "Yalnızca dosyalar",
+  "tr": "Yalnızca dosyalar",
+  "en": "Files only"
+ },
+ {
+  "id": "33a270a2",
+  "key": "Yalnızca hedef",
+  "tr": "Yalnızca hedef",
+  "en": "Destination only"
+ },
+ {
+  "id": "7168285f",
+  "key": "Yalnızca kaynak",
+  "tr": "Yalnızca kaynak",
+  "en": "Source only"
+ },
+ {
+  "id": "34eefc34",
+  "key": "Yinelenen dosya bulunamadı.",
+  "tr": "Yinelenen dosya bulunamadı.",
+  "en": "No duplicate files found."
+ },
+ {
+  "id": "af4eb9ad",
+  "key": "Yinelenen dosyaları bul",
+  "tr": "Yinelenen dosyaları bul",
+  "en": "Find duplicate files"
+ },
+ {
+  "id": "271ff6e6",
+  "key": "Yinelenenler aranıyor",
+  "tr": "Yinelenenler aranıyor",
+  "en": "Scanning for duplicates"
+ },
+ {
+  "id": "38706f3b",
+  "key": "boşa harcanan",
+  "tr": "boşa harcanan",
+  "en": "wasted"
+ },
+ {
+  "id": "18f833fb",
+  "key": "dosya geri dönüşüm kutusuna taşındı.",
+  "tr": "dosya geri dönüşüm kutusuna taşındı.",
+  "en": "file(s) moved to the Recycle Bin."
+ },
+ {
+  "id": "9fc89431",
+  "key": "dosya seçildi",
+  "tr": "dosya seçildi",
+  "en": "file(s) selected"
+ },
+ {
+  "id": "077edffd",
+  "key": "fazla",
+  "tr": "fazla",
+  "en": "extra"
+ },
+ {
+  "id": "074fdc89",
+  "key": "geri dönüşüme taşınacak",
+  "tr": "geri dönüşüme taşınacak",
+  "en": "to recycle"
+ },
+ {
+  "id": "bb691861",
+  "key": "grup",
+  "tr": "grup",
+  "en": "groups"
+ },
+ {
+  "id": "3626d157",
+  "key": "kopya",
+  "tr": "kopya",
+  "en": "copies"
+ },
+ {
+  "id": "78581d7a",
+  "key": "kopyalanacak",
+  "tr": "kopyalanacak",
+  "en": "to copy"
+ },
+ {
+  "id": "3919eb6f",
+  "key": "İki yönlü eşitle",
+  "tr": "İki yönlü eşitle",
+  "en": "Two-way sync"
+ },
+ {
+  "id": "8a88426d",
+  "key": "İçerik (SHA-256)",
+  "tr": "İçerik (SHA-256)",
+  "en": "Content (SHA-256)"
+ },
+ {
+  "id": "25193603",
+  "key": "Şimdi",
+  "tr": "Şimdi",
+  "en": "Now"
  }
 ]

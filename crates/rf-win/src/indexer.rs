@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -78,6 +78,14 @@ fn wait_until_idle(root: &Path, cancel: &AtomicBool) -> bool {
     false
 }
 
+/// How long after the last search an on-demand (lazy) index stays in memory before being saved and unloaded.
+const IDLE_UNLOAD: Duration = Duration::from_secs(120);
+
+struct LazyConfig {
+    roots: Vec<PathBuf>,
+    dir: PathBuf,
+}
+
 struct Service {
     slots: Vec<Arc<Slot>>,
     cancel: Arc<AtomicBool>,
@@ -85,9 +93,36 @@ struct Service {
 }
 
 static SERVICE: OnceLock<Mutex<Option<Service>>> = OnceLock::new();
+static LAZY: OnceLock<Mutex<Option<LazyConfig>>> = OnceLock::new();
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+static LAST_USED_SECS: AtomicU64 = AtomicU64::new(0);
 
 fn service() -> &'static Mutex<Option<Service>> {
     SERVICE.get_or_init(|| Mutex::new(None))
+}
+
+fn lazy_cfg() -> &'static Mutex<Option<LazyConfig>> {
+    LAZY.get_or_init(|| Mutex::new(None))
+}
+
+fn now_secs() -> u64 {
+    EPOCH.get_or_init(Instant::now).elapsed().as_secs()
+}
+
+fn touch_used() {
+    LAST_USED_SECS.store(now_secs(), Ordering::Relaxed);
+}
+
+fn idle_since_used() -> Duration {
+    Duration::from_secs(now_secs().saturating_sub(LAST_USED_SECS.load(Ordering::Relaxed)))
+}
+
+fn trim_working_set() {
+    unsafe {
+        use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let _ = EmptyWorkingSet(GetCurrentProcess());
+    }
 }
 
 fn file_for(dir: &Path, root: &Path) -> PathBuf {
@@ -95,9 +130,60 @@ fn file_for(dir: &Path, root: &Path) -> PathBuf {
     dir.join(format!("{}.rfidx", tag.trim_matches('_')))
 }
 
-/// Indexes `roots`, saving the indexes in `dir`. Replaces a running set.
+/// Indexes `roots`, saving the indexes in `dir`. Replaces a running set (eager mode).
 pub fn start(roots: Vec<PathBuf>, dir: PathBuf) {
-    stop();
+    *lazy_cfg().lock() = None;
+    start_internal(roots, dir, false);
+}
+
+/// Configures `roots` for on-demand indexing: nothing is loaded into memory until a search calls [`ensure_started`], and once
+/// searches stop for [`IDLE_UNLOAD`], the in-memory indexes are saved and unloaded to keep idle RAM low.
+pub fn start_lazy(roots: Vec<PathBuf>, dir: PathBuf) {
+    stop_service_only();
+    *lazy_cfg().lock() = Some(LazyConfig { roots, dir });
+}
+
+/// True when on-demand indexing is configured and currently asleep (holding 0 bytes of index RAM).
+pub fn is_lazy_standby() -> bool {
+    lazy_cfg().lock().is_some() && service().lock().is_none()
+}
+
+/// Wakes a lazily configured indexer when a search needs it. Returns whether an indexer is active.
+pub fn ensure_started() -> bool {
+    touch_used();
+    if service().lock().is_some() {
+        return true;
+    }
+    let cfg = lazy_cfg().lock().as_ref().map(|c| (c.roots.clone(), c.dir.clone()));
+    if let Some((roots, dir)) = cfg {
+        start_internal(roots, dir, true);
+        true
+    } else {
+        false
+    }
+}
+
+/// Waits up to `limit` for any slot with a saved index file on disk to finish loading from disk.
+pub fn wait_ready(limit: Duration) {
+    let deadline = Instant::now() + limit;
+    loop {
+        let pending = {
+            let g = service().lock();
+            match g.as_ref() {
+                Some(s) => s.slots.iter().any(|slot| slot.state.load(Ordering::Relaxed) == State::Building as u8 && slot.file.exists()),
+                None => false,
+            }
+        };
+        if !pending || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn start_internal(roots: Vec<PathBuf>, dir: PathBuf, auto_unload: bool) {
+    stop_service_only();
+    touch_used();
     let _ = std::fs::create_dir_all(&dir);
     let cancel = Arc::new(AtomicBool::new(false));
     let mut slots = Vec::new();
@@ -155,17 +241,59 @@ pub fn start(roots: Vec<PathBuf>, dir: PathBuf) {
         let (slot, cancel) = (slot.clone(), cancel.clone());
         let _ = std::thread::Builder::new().name("rf-indexer".into()).spawn(move || run(slot, cancel));
     }
+    if auto_unload {
+        let watch_cancel = cancel.clone();
+        let _ = std::thread::Builder::new().name("rf-indexer-idle".into()).spawn(move || idle_watchdog(watch_cancel));
+    }
     *service().lock() = Some(Service { slots, cancel, _watchers: watchers });
 }
 
-/// Stops indexing (the indexes are dropped; saved files stay).
-pub fn stop() {
+fn idle_watchdog(cancel: Arc<AtomicBool>) {
+    while !cancel.load(Ordering::Relaxed) {
+        for _ in 0..10 {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        if idle_since_used() < IDLE_UNLOAD {
+            continue;
+        }
+        let unloaded = {
+            let mut g = service().lock();
+            match g.as_ref() {
+                Some(s) if Arc::ptr_eq(&s.cancel, &cancel) && s.slots.iter().all(|sl| sl.state.load(Ordering::Relaxed) != State::Building as u8) => g.take(),
+                _ => None,
+            }
+        };
+        if let Some(s) = unloaded {
+            s.cancel.store(true, Ordering::Relaxed);
+            for slot in &s.slots {
+                save(slot);
+            }
+            drop(s);
+            trim_working_set();
+            log::info!("indexer: idle for {}s, unloaded indexes to free memory", IDLE_UNLOAD.as_secs());
+            return;
+        }
+    }
+}
+
+fn stop_service_only() {
     if let Some(s) = service().lock().take() {
         s.cancel.store(true, Ordering::Relaxed);
         for slot in &s.slots {
             save(slot);
         }
+        drop(s);
+        trim_working_set();
     }
+}
+
+/// Stops indexing (the indexes are dropped; saved files stay; lazy config is cleared).
+pub fn stop() {
+    *lazy_cfg().lock() = None;
+    stop_service_only();
 }
 
 fn save(slot: &Slot) {
@@ -288,13 +416,21 @@ fn follow(slot: &Slot, cancel: &AtomicBool) {
 const SEARCH_WAIT: Duration = Duration::from_secs(2);
 
 /// Searches the index whose root holds `under`: `None` when no ready index covers it (search
-/// the disk then).
+/// the disk then). Wakes a lazily configured index on demand.
 pub fn search(pattern: &str, under: &Path, include_hidden: bool, max: usize) -> Option<Vec<PathBuf>> {
+    ensure_started();
     let slot = {
         let g = service().lock();
         let s = g.as_ref()?;
         s.slots.iter().find(|s| under.starts_with(&s.root) || under.to_string_lossy().to_lowercase().starts_with(&s.root.to_string_lossy().to_lowercase())).cloned()?
     };
+    // If a saved index exists on disk and is still loading after a lazy wake, wait briefly so the first search gets instant hits.
+    if slot.state.load(Ordering::Relaxed) == State::Building as u8 && slot.file.exists() {
+        let deadline = Instant::now() + SEARCH_WAIT;
+        while slot.state.load(Ordering::Relaxed) == State::Building as u8 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     if slot.state.load(Ordering::Relaxed) != State::Ready as u8 {
         return None;
     }
@@ -304,11 +440,18 @@ pub fn search(pattern: &str, under: &Path, include_hidden: bool, max: usize) -> 
 
 /// [`search`] with the best matches first ([`Index::search_ranked`]): `rank` scores a name.
 pub fn search_ranked(pattern: &str, under: &Path, include_hidden: bool, max: usize, rank: &(dyn Fn(&str) -> Option<i32> + Sync)) -> Option<Vec<(i32, PathBuf)>> {
+    ensure_started();
     let slot = {
         let g = service().lock();
         let s = g.as_ref()?;
         s.slots.iter().find(|s| under.starts_with(&s.root) || under.to_string_lossy().to_lowercase().starts_with(&s.root.to_string_lossy().to_lowercase())).cloned()?
     };
+    if slot.state.load(Ordering::Relaxed) == State::Building as u8 && slot.file.exists() {
+        let deadline = Instant::now() + SEARCH_WAIT;
+        while slot.state.load(Ordering::Relaxed) == State::Building as u8 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     if slot.state.load(Ordering::Relaxed) != State::Ready as u8 {
         return None;
     }
@@ -444,6 +587,34 @@ mod tests {
         }
         cancel.store(true, Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(1200));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lazy_indexer_stays_asleep_until_searched_then_wakes_and_answers() {
+        let dir = std::env::temp_dir().join(format!("rf-indexer-lazy-{}", std::process::id()));
+        let root = dir.join("tree");
+        let idx_dir = dir.join("idx");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&idx_dir).unwrap();
+        std::fs::write(root.join("lazy_needle.txt"), b"ok").unwrap();
+        Index::build(&root, &AtomicBool::new(false)).save(&file_for(&idx_dir, &root)).unwrap();
+
+        start_lazy(vec![root.clone()], idx_dir.clone());
+        assert!(is_lazy_standby());
+        assert!(!running());
+        assert!(status().is_empty());
+
+        let hits = search("lazy_needle", &root, false, 10).expect("lazy search should wake and answer");
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].ends_with("lazy_needle.txt"));
+        assert!(!is_lazy_standby());
+        assert!(running());
+
+        stop();
+        assert!(!running());
+        assert!(!is_lazy_standby());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

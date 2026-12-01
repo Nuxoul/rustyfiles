@@ -10,7 +10,7 @@ use std::time::Duration;
 use velopack::sources::GithubSource;
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
-pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
+pub const REPO: &str = "https://github.com/Nuxoul/rustyfiles";
 /// AppUserModelID of the installed app (Velopack names shortcuts "velopack.<pack id>").
 pub const APP_ID: &str = "velopack.rustyfiles";
 
@@ -52,9 +52,10 @@ fn after_install_or_update() {
     if rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES) {
         let _ = rf_win::default_fm::enable(&me.display().to_string(), rf_win::default_fm::CLASSES);
     }
-    // the start at sign-in written by an older version opened a window: it starts in the background now
+    // preserve the user's startup mode (silent background vs normal window) across updates
     if rf_win::dialogs::starts_with_windows() {
-        let _ = rf_win::dialogs::set_start_with_windows(&me, true);
+        let bg = rf_win::dialogs::starts_with_windows_background();
+        let _ = rf_win::dialogs::set_start_with_windows_mode(&me, true, bg);
     }
     if rf_win::dialogs::starts_with_windows_as("DirectLook") {
         let _ = rf_win::dialogs::set_start_with_windows_as("DirectLook", &me.with_file_name("directlook.exe"), &["--background"], true);
@@ -81,6 +82,7 @@ fn before_uninstall() {
     if rf_win::default_fm::is_enabled(classes) {
         let _ = rf_win::default_fm::disable(classes);
     }
+    let _ = rf_win::default_fm::set_win_e_registry("", false, classes);
     let _ = rf_win::dialog_reg::disable(rf_win::dialog_reg::CLASSES);
     let none = Path::new("");
     let _ = rf_win::dialogs::set_start_with_windows_as("DirectLook", none, &[], false);
@@ -94,7 +96,8 @@ fn before_uninstall() {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
-    /// Not installed by Velopack: no updates.
+    /// Not installed by Velopack: kept for compatibility; non-Velopack installs now check GitHub Releases directly.
+    #[allow(dead_code)]
     NotInstalled,
     Idle,
     Checking,
@@ -138,13 +141,30 @@ fn any_important(releases: &[(String, String)], current: &str, target: &str) -> 
     releases.iter().any(|(tag, notes)| version_parts(tag).is_some_and(|v| v > cur && v <= tgt) && notes.contains(IMPORTANT_MARK))
 }
 
+/// Builds a `ureq` client using Windows' native certificate store (issue 121).
+fn github_agent(timeout: Option<Duration>) -> ureq::Agent {
+    let mut cfg = ureq::Agent::config_builder()
+        .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
+        .http_status_as_error(false);
+    if let Some(t) = timeout {
+        cfg = cfg.timeout_global(Some(t));
+    } else {
+        cfg = cfg.timeout_connect(Some(Duration::from_secs(15))).timeout_recv_body(Some(Duration::from_secs(60)));
+    }
+    cfg.build().into()
+}
+
+fn github_releases_api() -> String {
+    REPO.replace("https://github.com/", "https://api.github.com/repos/") + "/releases?per_page=15"
+}
+
 /// Reads the latest releases' notes from GitHub and remembers whether the update to `target` is an important one. One request, only
 /// when an update was downloaded; on any failure the update is an ordinary one. Blocking.
 fn learn_importance(target: &str) {
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).http_status_as_error(false).build().into();
-    let api = REPO.replace("https://github.com/", "https://api.github.com/repos/") + "/releases?per_page=15";
+    let agent = github_agent(Some(Duration::from_secs(8)));
+    let api = github_releases_api();
     let releases: Vec<(String, String)> = agent
-        .get(api)
+        .get(&api)
         .header("User-Agent", format!("rustyfiles/{}", version()))
         .header("Accept", "application/vnd.github+json")
         .call()
@@ -164,9 +184,103 @@ fn learn_importance(target: &str) {
     }
     *IMPORTANT.lock().unwrap_or_else(|p| p.into_inner()) = important.then(|| target.to_string());
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GithubReleaseUpdate {
+    version: String,
+    download_url: Option<String>,
+    asset_name: Option<String>,
+    size: u64,
+    html_url: String,
+    important: bool,
+}
+
 static PENDING: Mutex<Option<UpdateInfo>> = Mutex::new(None);
 /// The update a check found and did not download (`State::Available`), for the About page's Download button.
 static AVAILABLE: Mutex<Option<UpdateInfo>> = Mutex::new(None);
+/// GitHub Releases fallback update found for non-Velopack (e.g. Inno Setup) installations.
+static AVAILABLE_GH: Mutex<Option<GithubReleaseUpdate>> = Mutex::new(None);
+/// Downloaded Inno Setup installer ready to launch on restart: `(version, installer_path)`.
+static READY_INSTALLER: Mutex<Option<(String, std::path::PathBuf)>> = Mutex::new(None);
+
+fn pre_release_part(s: &str) -> Option<&str> {
+    let no_build = s.trim().trim_start_matches('v').split('+').next()?;
+    no_build.split_once('-').map(|(_, pre)| pre)
+}
+
+/// True when `candidate` is strictly newer than `current` (semver core + pre-release ordering).
+fn is_newer_version(candidate: &str, current: &str) -> bool {
+    let (Some(cand_core), Some(cur_core)) = (version_parts(candidate), version_parts(current)) else {
+        return false;
+    };
+    if cand_core != cur_core {
+        return cand_core > cur_core;
+    }
+    match (pre_release_part(candidate), pre_release_part(current)) {
+        (None, Some(_)) => true,  // stable beats pre-release of the same core version
+        (Some(_), None) => false, // pre-release never beats stable of the same core version
+        (Some(a), Some(b)) => a > b,
+        (None, None) => false,
+    }
+}
+
+/// Picks the newest Windows installer release from GitHub Releases JSON that is newer than `current`. Pure.
+fn pick_github_update(releases: &[serde_json::Value], current: &str, include_betas: bool) -> Option<GithubReleaseUpdate> {
+    let notes: Vec<(String, String)> = releases
+        .iter()
+        .filter(|r| !r["draft"].as_bool().unwrap_or(false))
+        .filter_map(|r| Some((r["tag_name"].as_str()?.to_string(), r["body"].as_str().unwrap_or("").to_string())))
+        .collect();
+
+    let mut best: Option<(String, &serde_json::Value)> = None;
+    for r in releases {
+        if r["draft"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let Some(tag) = r["tag_name"].as_str() else { continue };
+        let prerelease = r["prerelease"].as_bool().unwrap_or(false) || is_beta(tag);
+        if prerelease && !include_betas {
+            continue;
+        }
+        if !is_newer_version(tag, current) {
+            continue;
+        }
+        let clean = tag.trim().trim_start_matches('v').to_string();
+        let take = match &best {
+            None => true,
+            Some((prev, _)) => is_newer_version(&clean, prev),
+        };
+        if take {
+            best = Some((clean, r));
+        }
+    }
+
+    let (ver, rel) = best?;
+    let assets = rel["assets"].as_array();
+    let pick_asset = |prefer_setup: bool| -> Option<(String, String, u64)> {
+        assets?.iter().find_map(|a| {
+            let name = a["name"].as_str()?;
+            let lower = name.to_lowercase();
+            if !lower.ends_with(".exe") {
+                return None;
+            }
+            if prefer_setup && !(lower.contains("setup") || lower.contains("installer")) {
+                return None;
+            }
+            let url = a["browser_download_url"].as_str()?.to_string();
+            let size = a["size"].as_u64().unwrap_or(0);
+            Some((url, name.to_string(), size))
+        })
+    };
+    let chosen = pick_asset(true).or_else(|| pick_asset(false));
+    let (download_url, asset_name, size) = match chosen {
+        Some((u, n, s)) => (Some(u), Some(n), s),
+        None => (None, None, 0),
+    };
+    let html_url = rel["html_url"].as_str().map(str::to_string).unwrap_or_else(|| format!("{REPO}/releases"));
+    let important = any_important(&notes, current, &ver);
+    Some(GithubReleaseUpdate { version: ver, download_url, asset_name, size, html_url, important })
+}
 
 pub fn state() -> State {
     STATE.lock().unwrap().clone().unwrap_or(State::Idle)
@@ -283,7 +397,7 @@ pub fn check(download: bool) {
         return fake_check(download);
     }
     let Some(um) = manager() else {
-        set(State::NotInstalled);
+        check_github(download);
         return;
     };
     if let Some(ready) = um.get_update_pending_restart() {
@@ -313,11 +427,174 @@ pub fn check(download: bool) {
     }
 }
 
+/// Checks GitHub Releases directly (used for Inno Setup and standalone installs without Velopack).
+fn check_github(download: bool) {
+    if let Some((ver, path)) = READY_INSTALLER.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        && path.is_file()
+    {
+        set(State::Ready(ver));
+        return;
+    }
+    set(State::Checking);
+    let agent = github_agent(Some(Duration::from_secs(12)));
+    let api = github_releases_api();
+    let resp = match agent
+        .get(&api)
+        .header("User-Agent", format!("rustyfiles/{}", version()))
+        .header("Accept", "application/vnd.github+json")
+        .call()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            set(State::Failed(e.to_string()));
+            return;
+        }
+    };
+    let status = resp.status().as_u16();
+    if status == 404 {
+        set(State::UpToDate);
+        return;
+    }
+    if status != 200 {
+        set(State::Failed(format!("GitHub HTTP {status}")));
+        return;
+    }
+    let mut resp = resp;
+    let text = match resp.body_mut().read_to_string() {
+        Ok(t) => t,
+        Err(e) => {
+            set(State::Failed(e.to_string()));
+            return;
+        }
+    };
+    let releases = match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(v) => v.as_array().cloned().unwrap_or_default(),
+        Err(e) => {
+            set(State::Failed(e.to_string()));
+            return;
+        }
+    };
+    let include_betas = takes_betas(BETAS.load(std::sync::atomic::Ordering::Relaxed), env!("CARGO_PKG_VERSION"));
+    let Some(upd) = pick_github_update(&releases, &version(), include_betas) else {
+        set(State::UpToDate);
+        return;
+    };
+    if !download {
+        let v = upd.version.clone();
+        *AVAILABLE_GH.lock().unwrap_or_else(|p| p.into_inner()) = Some(upd);
+        set(State::Available(v));
+        return;
+    }
+    download_github(upd);
+}
+
+fn download_github(upd: GithubReleaseUpdate) {
+    use std::io::{Read, Write};
+
+    let Some(url) = upd.download_url.clone() else {
+        let _ = rf_win::shell::open(Path::new(&upd.html_url));
+        set(State::Available(upd.version));
+        return;
+    };
+
+    let v = upd.version.clone();
+    set(State::Downloading(v.clone(), 0));
+
+    let agent = github_agent(None);
+    let mut resp = match agent.get(&url).header("User-Agent", format!("rustyfiles/{}", version())).call() {
+        Ok(r) if r.status() == 200 => r,
+        Ok(r) => {
+            set(State::Failed(format!("HTTP {}", r.status().as_u16())));
+            return;
+        }
+        Err(e) => {
+            set(State::Failed(e.to_string()));
+            return;
+        }
+    };
+
+    let total = resp
+        .headers()
+        .get("content-length")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(upd.size);
+
+    let safe_name = upd
+        .asset_name
+        .as_deref()
+        .map(|n| n.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("rustyfiles-{v}-Setup.exe"));
+    let final_path = std::env::temp_dir().join(&safe_name);
+    let part_path = std::env::temp_dir().join(format!("{safe_name}.part"));
+
+    let mut file = match std::fs::File::create(&part_path) {
+        Ok(f) => f,
+        Err(e) => {
+            set(State::Failed(e.to_string()));
+            return;
+        }
+    };
+
+    let mut reader = resp.body_mut().as_reader();
+    let mut buf = [0u8; 64 * 1024];
+    let mut done = 0u64;
+    let mut last_pct = 0u8;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Err(e) = file.write_all(&buf[..n]) {
+                    let _ = std::fs::remove_file(&part_path);
+                    set(State::Failed(e.to_string()));
+                    return;
+                }
+                done += n as u64;
+                if total > 0 {
+                    let pct = ((done.saturating_mul(100)) / total).min(100) as u8;
+                    if pct != last_pct {
+                        last_pct = pct;
+                        set(State::Downloading(v.clone(), pct));
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&part_path);
+                set(State::Failed(e.to_string()));
+                return;
+            }
+        }
+    }
+    if let Err(e) = file.flush() {
+        let _ = std::fs::remove_file(&part_path);
+        set(State::Failed(e.to_string()));
+        return;
+    }
+    drop(file);
+    let _ = std::fs::remove_file(&final_path);
+    if let Err(e) = std::fs::rename(&part_path, &final_path) {
+        let _ = std::fs::remove_file(&part_path);
+        set(State::Failed(e.to_string()));
+        return;
+    }
+
+    if upd.important {
+        *IMPORTANT.lock().unwrap_or_else(|p| p.into_inner()) = Some(v.clone());
+    }
+    *READY_INSTALLER.lock().unwrap_or_else(|p| p.into_inner()) = Some((v.clone(), final_path));
+    set(State::Ready(v));
+}
+
 /// Downloads the update a check found and left (`State::Available`), or looks again and downloads when there is none kept.
 /// Blocking: call off the UI thread.
 pub fn download_available() {
     if std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some() {
         return fake_download();
+    }
+    if let Some(upd) = AVAILABLE_GH.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        download_github(upd);
+        return;
     }
     let kept = AVAILABLE.lock().unwrap_or_else(|p| p.into_inner()).take();
     match (kept, manager()) {
@@ -394,6 +671,23 @@ pub async fn redraw_while_busy(cx: &mut gpui_kit::AsyncApp) {
 
 /// Restarts into the downloaded update. DirectLook is asked to quit first (its exe is replaced).
 pub fn restart_to_update() {
+    if let Some((_, installer_path)) = READY_INSTALLER.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        && installer_path.is_file()
+    {
+        rf_win::single_instance::send_to(&crate::look::ipc::app_name(), &crate::look::ipc::Msg::Quit.encode());
+        std::thread::sleep(Duration::from_millis(300));
+        crate::dock::control::stop_for_update();
+        match std::process::Command::new(&installer_path).args(["/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"]).spawn() {
+            Ok(_) => {
+                rf_win::handover::GATE.leave_now();
+                std::process::exit(0);
+            }
+            Err(e) => {
+                set(State::Failed(e.to_string()));
+                return;
+            }
+        }
+    }
     let Some(um) = manager() else { return };
     let pending = PENDING.lock().unwrap().clone();
     rf_win::single_instance::send_to(&crate::look::ipc::app_name(), &crate::look::ipc::Msg::Quit.encode());
@@ -481,9 +775,65 @@ mod tests {
             .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
             .build()
             .into();
-        let body = agent.get("https://api.github.com/repos/gelenmedya/rustyfiles/releases?per_page=1").call().unwrap().body_mut().read_to_string().unwrap();
+        let body = agent.get("https://api.github.com/repos/Nuxoul/rustyfiles/releases?per_page=1").call().unwrap().body_mut().read_to_string().unwrap();
         println!("{} bytes", body.len());
-        assert!(body.contains("releases.win.json"));
+        assert!(body.starts_with('['));
+    }
+
+    #[test]
+    fn github_release_picker_selects_newer_setup_exe_and_respects_betas() {
+        use super::{is_newer_version, pick_github_update};
+        assert!(is_newer_version("v1.0.7", "1.0.6"));
+        assert!(!is_newer_version("v1.0.6", "1.0.6"));
+        assert!(!is_newer_version("v1.0.5", "1.0.6"));
+        assert!(is_newer_version("1.0.7", "1.0.7-beta.1"));
+        assert!(!is_newer_version("1.0.7-beta.1", "1.0.7"));
+        assert!(is_newer_version("1.0.7-beta.2", "1.0.7-beta.1"));
+
+        let json: serde_json::Value = serde_json::json!([
+            {
+                "tag_name": "v1.0.8-beta.1",
+                "draft": false,
+                "prerelease": true,
+                "html_url": "https://github.com/Nuxoul/rustyfiles/releases/tag/v1.0.8-beta.1",
+                "body": "",
+                "assets": [
+                    { "name": "rustyfiles-1.0.8-beta.1-Setup.exe", "browser_download_url": "https://example.invalid/beta.exe", "size": 1000 }
+                ]
+            },
+            {
+                "tag_name": "v1.0.7",
+                "draft": false,
+                "prerelease": false,
+                "html_url": "https://github.com/Nuxoul/rustyfiles/releases/tag/v1.0.7",
+                "body": "<!-- rustyfiles: important -->\nFix",
+                "assets": [
+                    { "name": "notes.txt", "browser_download_url": "https://example.invalid/notes.txt", "size": 10 },
+                    { "name": "rustyfiles-1.0.7-Setup.exe", "browser_download_url": "https://example.invalid/setup.exe", "size": 25000000 }
+                ]
+            },
+            {
+                "tag_name": "v1.0.6",
+                "draft": false,
+                "prerelease": false,
+                "html_url": "https://github.com/Nuxoul/rustyfiles/releases/tag/v1.0.6",
+                "body": "",
+                "assets": []
+            }
+        ]);
+        let arr = json.as_array().unwrap();
+
+        let stable = pick_github_update(arr, "1.0.6", false).expect("picks 1.0.7");
+        assert_eq!(stable.version, "1.0.7");
+        assert_eq!(stable.download_url.as_deref(), Some("https://example.invalid/setup.exe"));
+        assert_eq!(stable.asset_name.as_deref(), Some("rustyfiles-1.0.7-Setup.exe"));
+        assert!(stable.important);
+
+        let beta = pick_github_update(arr, "1.0.6", true).expect("picks 1.0.8-beta.1");
+        assert_eq!(beta.version, "1.0.8-beta.1");
+        assert_eq!(beta.download_url.as_deref(), Some("https://example.invalid/beta.exe"));
+
+        assert!(pick_github_update(arr, "1.0.7", false).is_none(), "already on latest stable");
     }
 
     #[test]

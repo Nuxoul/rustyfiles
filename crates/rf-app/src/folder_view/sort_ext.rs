@@ -311,7 +311,7 @@ impl FolderView {
     /// plain folder (it was chosen in a search or on a tag's page).
     pub(super) fn sortx_reset(&mut self) {
         self.sortx = SortxState::default();
-        self.sort.key = key_after_reset(self.sort.key, self.is_search());
+        self.sort.key = key_after_reset(self.sort.key, self.is_multi_folder());
     }
 
     /// Whether the sync column can show here: switched on in Settings and a folder with cloud files
@@ -337,13 +337,14 @@ impl FolderView {
         let key = self.sort.key;
         // (the sync test reads the settings and walks the entries once per listing: asked only when it can matter)
         let sync_possible = key != SortKey::Sync && self.sync_column_possible(cx);
-        offers_for(key, self.is_search(), self.location().path().is_some(), sync_possible)
+        offers_for(key, self.is_multi_folder(), self.location().path().is_some(), sync_possible)
     }
 
     /// A details header cell that sorts by `key` (the columns that did not sort before: tags, sync).
     pub(super) fn sortx_header(&self, id: &'static str, label: &'static str, width: f32, key: SortKey, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
-        let active = self.sort.key == key && !self.props.sort_active();
-        let arrow = if self.sort.dir == SortDir::Asc { L::ChevronUp } else { L::ChevronDown };
+        let badge = self.sort_badge(key);
+        let active = badge.is_some();
+        let multi = !self.secondary_sort.is_empty();
         h_flex()
             .id(id)
             .h_full()
@@ -358,8 +359,18 @@ impl FolderView {
             .hover(|s| s.bg(p.hover))
             .text_color(if active { p.text } else { p.text_secondary })
             .child(div().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis().child(label))
-            .when(active, |d| d.child(Icon::new(arrow).size(px(12.)).flex_shrink_0().text_color(p.text_secondary)))
-            .on_click(cx.listener(move |this, _, _, cx| this.set_sort(key, cx)))
+            .when_some(badge, |d, (rank, dir)| {
+                let arrow = if dir == SortDir::Asc { L::ChevronUp } else { L::ChevronDown };
+                d.child(Icon::new(arrow).size(px(12.)).flex_shrink_0().text_color(if rank == 1 { p.text_secondary } else { p.accent }))
+                    .when(multi, |d| d.child(div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(p.accent).child(rank.to_string())))
+            })
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                if ev.modifiers().control {
+                    this.add_or_toggle_secondary_sort(key, ev.modifiers().shift, cx);
+                } else {
+                    this.set_sort(key, cx);
+                }
+            }))
             .relative()
     }
 }

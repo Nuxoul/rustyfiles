@@ -246,6 +246,13 @@ impl FolderView {
         }
         // the commands of the file's own type go here, right below Open (see `raise`)
         let mut type_at = v.len();
+        if single_dir && self.view_mode == crate::folder_view::ViewMode::Details && cx.global::<crate::settings::Settings>().expandable_folders && !self.is_multi_folder() && !in_archive {
+            let d = target_dir.clone();
+            let expanded = self.is_folder_expanded(&d);
+            let label = if expanded { t!("Klasörü daralt") } else { t!("Klasörü genişlet") };
+            let ic = if expanded { icon(L::ChevronDown) } else { icon(L::ChevronRight) };
+            v.push(Item::action(label, ic, act(me, move |v, _, cx| v.toggle_expand_path(d.clone(), cx))));
+        }
         if single_dir || single_archive {
             let opened = if single_archive { items[0].clone() } else { target_dir.clone() };
             let (a, bg, b) = (opened.clone(), opened.clone(), opened);
@@ -302,7 +309,7 @@ impl FolderView {
         if send_to_fits(items, cx) {
             v.push(Item::Sub { hint: None, label: t!("Gönder").into(), icon: icon(L::Send), items: Sub::Pending { key: "sendto", fallback: None }, click: None });
         }
-        if self.is_search() && items.len() == 1 {
+        if (self.is_multi_folder() || self.selected_is_nested()) && items.len() == 1 {
             let p = items[0].clone();
             v.push(Item::action(t!("Dosya konumunu aç"), icon(L::FolderOpen), act(me, move |v, _, cx| {
                 if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
@@ -314,6 +321,21 @@ impl FolderView {
         v.push(Item::Separator);
         if mp.copy_path {
             v.push(Item::action(t!("Öğe yolunu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx))).hint("Ctrl+Shift+C"));
+        }
+        if !in_archive && !items.is_empty() && !items.iter().any(|p| rf_win::ftp::is_ftp(p)) {
+            let ts_items = items.to_vec();
+            let me_ts = me.clone();
+            v.push(Item::action(t!("Tarih ve saat düzenle…"), icon(L::Clock), move |w, cx| {
+                crate::file_tools::open_edit_timestamps(me_ts.clone(), ts_items.clone(), w, cx);
+            }));
+        }
+        if !items.is_empty() {
+            v.push(Item::action(t!("Aynı uzantılıları seç"), icon(L::ListFilter), act(me, |v, _, cx| {
+                crate::file_tools::select_same_extension(v, cx);
+            })));
+            v.push(Item::action(t!("Dosya listesini dışa aktar…"), icon(L::FileText), act(me, |v, w, cx| {
+                crate::file_tools::open_export_file_list(v, w, cx);
+            })));
         }
         // The commands seldom needed come with Shift held (Shift+right click, Shift+F10), as Explorer's extended commands do, or always
         // with Settings › General › "Always show every command" (the user, 2026-11-30: the menus were too long).
@@ -343,6 +365,10 @@ impl FolderView {
         if single_dir && mp.pin {
             let d = target_dir.clone();
             v.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(me, move |v, _, cx| v.pin(d.clone(), cx))));
+            let d = target_dir.clone();
+            v.push(Item::action(t!("Sık kullanılanlar çubuğuna ekle"), icon(L::StarPlus), move |_, cx| {
+                crate::workspace::favorites_bar::add_folders([d.clone()], cx);
+            }));
         }
         // a folder of the user's own in the sidebar's Drives section (issue 408)
         if full && single_dir && crate::archive_view::split(&target_dir).is_none() && target_dir.parent().is_some() {
@@ -648,6 +674,16 @@ impl FolderView {
         let in_archive = crate::archive_view::split(dir).is_some() && !dir.is_dir();
         if !in_archive {
             v.push(Item::action(t!("Kısayol yapıştır"), icon(L::ClipboardPaste), act(me, |v, w, cx| v.paste_shortcuts(w, cx))).enabled(rf_win::clipboard::has_files()));
+            if !rf_win::ftp::is_ftp(dir) && rf_win::clipboard::has_image_or_text() {
+                let d = dir.to_path_buf();
+                let me2 = me.clone();
+                v.push(
+                    Item::action(t!("Panoyu dosya olarak yapıştır"), icon(L::ClipboardPaste), move |w, cx| {
+                        crate::file_tools::paste_clipboard_as_file(me2.clone(), d.clone(), w, cx);
+                    })
+                    .hint("Ctrl+Alt+V"),
+                );
+            }
         }
         // HyperDownload installed: a link downloaded into this folder (it was only in the command palette)
         if !in_archive && !rf_win::ftp::is_ftp(dir) && crate::addons::installed(crate::hyperdownload::ID).is_some() {
@@ -655,16 +691,52 @@ impl FolderView {
         }
         let d = dir.to_path_buf();
         v.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(me, move |v, _, cx| v.pin(d.clone(), cx))));
+        let d = dir.to_path_buf();
+        v.push(Item::action(t!("Sık kullanılanlar çubuğuna ekle"), icon(L::StarPlus), move |_, cx| {
+            crate::workspace::favorites_bar::add_folders([d.clone()], cx);
+        }));
         v.push(Item::action(t!("Yolu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx))));
+        v.push(Item::action(t!("Dosya listesini dışa aktar…"), icon(L::FileText), act(me, |v, w, cx| {
+            crate::file_tools::open_export_file_list(v, w, cx);
+        })));
         if !self.is_search() && !crate::archive_view::is_browsable_path(dir) && !rf_win::ftp::is_ftp(dir) {
             let d = dir.to_path_buf();
             v.push(Item::action(t!("Disk kullanımını göster"), icon(L::ChartPie), act(me, move |_, _, cx| {
                 cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
             })));
+            let fm = self.flat_mode;
+            v.push(Item::sub(
+                t!("Düz görünüm"),
+                icon(L::Layers),
+                vec![
+                    Item::action(t!("Kapalı"), MenuIcon::None, act(me, |v, _, cx| v.set_flat_mode(crate::folder_view::FlatViewMode::Off, cx)))
+                        .checked(fm == crate::folder_view::FlatViewMode::Off),
+                    Item::action(t!("Karma (dosyalar ve klasörler)"), MenuIcon::None, act(me, |v, _, cx| v.set_flat_mode(crate::folder_view::FlatViewMode::Mixed, cx)))
+                        .checked(fm == crate::folder_view::FlatViewMode::Mixed)
+                        .hint("Ctrl+Shift+F"),
+                    Item::action(t!("Yalnızca dosyalar"), MenuIcon::None, act(me, |v, _, cx| v.set_flat_mode(crate::folder_view::FlatViewMode::FilesOnly, cx)))
+                        .checked(fm == crate::folder_view::FlatViewMode::FilesOnly),
+                ],
+            ));
+            v.push(
+                Item::action(t!("Klasör karşılaştır ve eşitle"), icon(L::RefreshCw), |w, cx| {
+                    w.dispatch_action(Box::new(crate::actions::OpenSyncTool), cx);
+                })
+                .hint("Ctrl+Alt+Y"),
+            );
+            v.push(
+                Item::action(t!("Yinelenen dosyaları bul"), icon(L::Copy), |w, cx| {
+                    w.dispatch_action(Box::new(crate::actions::OpenDupFinder), cx);
+                })
+                .hint("Ctrl+Alt+F"),
+            );
         }
         let show_hidden = self.filter.show_hidden;
         if mp.show_hidden {
             v.push(Item::action(t!("Gizli öğeleri göster"), icon(L::Eye), act(me, |v, _, cx| v.toggle_hidden(cx))).checked(show_hidden).hint("Ctrl+H"));
+        }
+        if self.has_expanded_folders() {
+            v.push(Item::action(t!("Tüm klasörleri daralt"), icon(L::ChevronsDownUp), act(me, |v, _, cx| v.collapse_all_folders(cx))).hint("Ctrl+Alt+E"));
         }
         v.push(Item::Separator);
         if can_open_terminal(dir) {
@@ -1022,10 +1094,18 @@ fn new_menu_order(labels: &[&str], text_label: &str) -> Vec<Option<usize>> {
 
 /// "Seç": select all, select none, invert (the same commands as the toolbar's "..." menu); `has_selection` enables "Hiçbirini seçme".
 fn select_items(me: &Me, has_selection: bool) -> Vec<Item> {
+    let me_pat = me.clone();
     vec![
         Item::action(t!("Tümünü seç"), icon(L::SquareCheck), act(me, |v, _, cx| v.select_all_items(cx))).hint("Ctrl+A"),
         Item::action(t!("Hiçbirini seçme"), icon(L::Square), act(me, |v, _, cx| v.select_no_items(cx))).enabled(has_selection),
         Item::action(t!("Seçimi tersine çevir"), icon(L::ArrowLeftRight), act(me, |v, _, cx| v.invert_selected_items(cx))),
+        Item::Separator,
+        Item::action(t!("Aynı uzantılıları seç"), icon(L::ListFilter), act(me, |v, _, cx| crate::file_tools::select_same_extension(v, cx)))
+            .enabled(has_selection),
+        Item::action(t!("Desene göre seç…"), icon(L::ListFilter), move |w, cx| {
+            crate::file_tools::open_select_by_pattern(me_pat.clone(), w, cx);
+        })
+        .hint("Ctrl+Alt+M"),
     ]
 }
 
@@ -1247,8 +1327,10 @@ pub(crate) fn can_open_terminal(dir: &std::path::Path) -> bool {
 
 pub(crate) fn open_terminal(d: PathBuf) {
     std::thread::spawn(move || {
-        if can_open_terminal(&d) {
-            let _ = rf_win::shell::open_terminal(&d);
+        if can_open_terminal(&d)
+            && let Err(e) = rf_win::shell::open_terminal(&d)
+        {
+            log::warn!("terminal: {e:#}");
         }
     });
 }

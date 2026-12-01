@@ -173,3 +173,140 @@ pub fn set_image(owner: HWND, w: u32, h: u32, rgba: &[u8], png: &[u8]) -> anyhow
     }
     Ok(())
 }
+
+/// Non-file clipboard content that can be pasted directly into a new file (`PasteAsFile`).
+#[derive(Debug, Clone)]
+pub enum ClipboardPayload {
+    /// PNG-encoded image bytes (copied screenshots / browser images / DIB bitmaps).
+    Png(Vec<u8>),
+    /// Plain UTF-8 text from `CF_UNICODETEXT`.
+    Text(String),
+}
+
+/// True when the clipboard holds an image (PNG or DIB) or Unicode text.
+pub fn has_image_or_text() -> bool {
+    use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
+    unsafe {
+        let png = RegisterClipboardFormatW(w!("PNG"));
+        (png != 0 && IsClipboardFormatAvailable(png).is_ok())
+            || IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok()
+            || IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok()
+    }
+}
+
+/// Reads raw bytes from a clipboard global memory handle while clipboard is open.
+unsafe fn read_global(fmt: u32) -> Option<Vec<u8>> {
+    unsafe {
+        let h = GetClipboardData(fmt).ok()?;
+        let hg = HGLOBAL(h.0);
+        let len = GlobalSize(hg);
+        if len == 0 {
+            return None;
+        }
+        let ptr = GlobalLock(hg) as *const u8;
+        if ptr.is_null() {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(ptr, len).to_vec();
+        let _ = GlobalUnlock(hg);
+        Some(bytes)
+    }
+}
+
+/// Wraps a Windows `CF_DIB` payload with a 14-byte `BITMAPFILEHEADER` and encodes it to PNG.
+pub(crate) fn dib_to_png(dib: &[u8]) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(dib.len() >= 40, "DIB header too short");
+    let header_size = u32::from_le_bytes(dib[0..4].try_into()?);
+    let bit_count = u16::from_le_bytes(dib[14..16].try_into()?);
+    let compression = u32::from_le_bytes(dib[16..20].try_into()?);
+    let clr_used = u32::from_le_bytes(dib[32..36].try_into()?);
+    let palette_entries = if clr_used > 0 {
+        clr_used
+    } else if bit_count <= 8 {
+        1u32 << bit_count
+    } else {
+        0
+    };
+    // BI_BITFIELDS (3) with BITMAPINFOHEADER (40 bytes) appends 3 DWORD color masks.
+    let masks = if compression == 3 && header_size == 40 { 12u32 } else { 0 };
+    let pixel_offset = 14u32.saturating_add(header_size).saturating_add(masks).saturating_add(palette_entries * 4);
+    let file_size = 14u32.saturating_add(dib.len() as u32);
+
+    let mut bmp = Vec::with_capacity(14 + dib.len());
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&file_size.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&pixel_offset.to_le_bytes());
+    bmp.extend_from_slice(dib);
+
+    let img = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png)?;
+    Ok(out.into_inner())
+}
+
+/// Reads an image (preferred as PNG, falling back to DIB→PNG) or Unicode text from the clipboard.
+pub fn get_image_or_text(owner: HWND) -> anyhow::Result<Option<ClipboardPayload>> {
+    use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
+    let _g = open(owner)?;
+    unsafe {
+        let png_fmt = RegisterClipboardFormatW(w!("PNG"));
+        if png_fmt != 0 && IsClipboardFormatAvailable(png_fmt).is_ok() {
+            if let Some(bytes) = read_global(png_fmt)
+                && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+            {
+                return Ok(Some(ClipboardPayload::Png(bytes)));
+            }
+        }
+        if IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok() {
+            if let Some(dib) = read_global(CF_DIB.0 as u32) {
+                if let Ok(png) = dib_to_png(&dib) {
+                    return Ok(Some(ClipboardPayload::Png(png)));
+                }
+            }
+        }
+        if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() {
+            if let Some(raw) = read_global(CF_UNICODETEXT.0 as u32) {
+                let units: Vec<u16> = raw
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .take_while(|&u| u != 0)
+                    .collect();
+                let text = String::from_utf16_lossy(&units);
+                if !text.is_empty() {
+                    return Ok(Some(ClipboardPayload::Text(text)));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dib_to_png_roundtrips_2x2_bgra_bitmap() {
+        use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER};
+        let header = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: 2,
+            biHeight: 2,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: 16,
+            ..Default::default()
+        };
+        let mut dib = Vec::new();
+        dib.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(&header as *const _ as *const u8, std::mem::size_of::<BITMAPINFOHEADER>())
+        });
+        dib.extend_from_slice(&[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]);
+        let png = dib_to_png(&dib).unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = image::load_from_memory(&png).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (2, 2));
+    }
+}

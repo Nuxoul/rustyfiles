@@ -124,6 +124,8 @@ pub struct Ops {
     unseen_failure: bool,
     /// The window whose button opened the flyout (it is anchored there).
     owner: Option<AnyWindowHandle>,
+    /// The vertical anchor of the button that opened the flyout (layout-dependent).
+    anchor_top: Option<Pixels>,
     /// The Acrylic popup could not be opened: draw the flyout inside the window instead.
     in_window: bool,
     /// When the popup closed itself (focus left it): a click on the button right after must
@@ -181,7 +183,7 @@ impl Ops {
     }
 
     fn blank() -> Self {
-        Self { ops: Vec::new(), next: 1, open: false, unseen_failure: false, owner: None, in_window: false, auto_closed: None, busy_since: None, pulse: None, pulse_count: 0, all_done: None, done_epoch: 0, ticking: false }
+        Self { ops: Vec::new(), next: 1, open: false, unseen_failure: false, owner: None, anchor_top: None, in_window: false, auto_closed: None, busy_since: None, pulse: None, pulse_count: 0, all_done: None, done_epoch: 0, ticking: false }
     }
 
     pub fn toggle(&mut self, owner: AnyWindowHandle, cx: &mut Context<Self>) {
@@ -1501,7 +1503,12 @@ pub fn sync_taskbar(ops: &Entity<Ops>, cx: &mut App) {
     }
 }
 
+#[allow(dead_code)]
 pub fn render_button(ops: &Entity<Ops>, p: &Palette, cx: &App) -> AnyElement {
+    render_button_at(ops, p, theme::titlebar_h() + px(theme::address_row_h(false) - 4.), cx)
+}
+
+pub fn render_button_at(ops: &Entity<Ops>, p: &Palette, anchor_top: Pixels, cx: &App) -> AnyElement {
     let o = ops.read(cx);
     let running = o.running();
     let ring = o.ring_state();
@@ -1574,7 +1581,10 @@ pub fn render_button(ops: &Entity<Ops>, p: &Palette, cx: &App) -> AnyElement {
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, cx| {
             let owner = window.window_handle();
-            ops.update(cx, |o, cx| o.toggle(owner, cx))
+            ops.update(cx, |o, cx| {
+                o.anchor_top = Some(anchor_top);
+                o.toggle(owner, cx);
+            })
         })
         .into_any_element()
 }
@@ -2201,7 +2211,7 @@ fn open_popup(ops: &Entity<Ops>, owner: AnyWindowHandle, cx: &mut App) -> Option
     let (liquid, bg) = material.resolve(crate::glass::liquid(owner_hwnd), explorer_style, crate::settings::materials_available());
     let explorer_style = bg == WindowBackgroundAppearance::Opaque;
     let backdrop = if bg == WindowBackgroundAppearance::Blurred { crate::theme::window_material(bg) } else { bg };
-    let top = theme::titlebar_h() + px(theme::address_row_h(false) - 4.);
+    let top = ops.read(cx).anchor_top.unwrap_or_else(|| theme::titlebar_h() + px(theme::address_row_h(false) - 4.));
     let x = origin.x + width - px(8. + FLYOUT_W);
     let bounds = Bounds::new(point(x, origin.y + top), size(px(FLYOUT_W), px(120.)));
     let opts = WindowOptions {

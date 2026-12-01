@@ -60,11 +60,7 @@ impl SortSpec {
         if self.key == key {
             Self { dir: self.dir.flip(), ..self }
         } else {
-            let dir = match key {
-                SortKey::Modified | SortKey::Created | SortKey::Size => SortDir::Desc,
-                _ => SortDir::Asc,
-            };
-            Self { key, dir, ..self }
+            Self { key, dir: default_dir_for(key), ..self }
         }
     }
 
@@ -80,45 +76,68 @@ impl SortSpec {
     }
 
     fn directed(&self, ord: Ordering) -> Ordering {
-        match self.dir {
-            SortDir::Asc => ord,
-            SortDir::Desc => ord.reverse(),
-        }
+        apply_dir(self.dir, ord)
     }
 
     /// Compares two entries by their own fields. The keys that need a value made beforehand
     /// (`Tag`, `Path`: see [`SortSpec::compare_ranked`]) fall back to the name here.
     pub fn compare(&self, a: &Entry, b: &Entry) -> Ordering {
+        self.compare_with_secondary(&[], a, b)
+    }
+
+    /// Multi-column comparison: primary `self.key` followed by `secondary` tie-breakers,
+    /// then natural filename order.
+    pub fn compare_with_secondary(&self, secondary: &[(SortKey, SortDir)], a: &Entry, b: &Entry) -> Ordering {
         if let Some(o) = self.folder_order(a, b) {
             return o;
         }
-        let primary = match self.key {
-            SortKey::Name | SortKey::Tag | SortKey::Path => Ordering::Equal,
-            SortKey::Modified => a.modified_ms.cmp(&b.modified_ms),
-            SortKey::Created => a.created_ms.cmp(&b.created_ms),
-            SortKey::Size => a.size.cmp(&b.size),
-            SortKey::Type => a.ext.cmp(&b.ext),
-            SortKey::Sync => crate::sortkeys::sync_rank(a).cmp(&crate::sortkeys::sync_rank(b)),
-        };
-        self.directed(primary.then_with(|| natural_cmp(a.shown(), b.shown())))
+        let mut ord = apply_dir(self.dir, compare_field(self.key, a, b));
+        if ord != Ordering::Equal {
+            return ord;
+        }
+        for &(k, d) in secondary {
+            ord = apply_dir(d, compare_field(k, a, b));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        self.directed(natural_cmp(a.shown(), b.shown()))
     }
 
     /// [`compare`](Self::compare) for the keys that sort by a rank made beforehand (one `u32` per
     /// entry: `ra`, `rb`). A tag sort keeps the entries without a tag ([`crate::sortkeys::NO_RANK`])
     /// last in both directions, the way folders stay first; ties are broken by name.
     pub fn compare_ranked(&self, a: &Entry, ra: u32, b: &Entry, rb: u32) -> Ordering {
+        self.compare_ranked_with_secondary(&[], a, ra, b, rb)
+    }
+
+    /// Multi-column ranked comparison (`Tag` / `Path` primary key + optional secondary keys).
+    pub fn compare_ranked_with_secondary(
+        &self,
+        secondary: &[(SortKey, SortDir)],
+        a: &Entry,
+        ra: u32,
+        b: &Entry,
+        rb: u32,
+    ) -> Ordering {
         if !self.key.needs_ranks() {
-            return self.compare(a, b);
+            return self.compare_with_secondary(secondary, a, b);
         }
         if self.key == SortKey::Path {
-            // The folder of the hit comes first, so every folder's hits stay one run. "Folders
-            // first" then applies inside a folder (a directory leads its own folder's hits);
-            // putting every directory before every file would split each folder's hits in two.
             let by_folder = self.directed(ra.cmp(&rb));
             if by_folder != Ordering::Equal {
                 return by_folder;
             }
-            return self.folder_order(a, b).unwrap_or_else(|| self.directed(natural_cmp(a.shown(), b.shown())));
+            if let Some(o) = self.folder_order(a, b) {
+                return o;
+            }
+            for &(k, d) in secondary {
+                let ord = apply_dir(d, compare_field(k, a, b));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            return self.directed(natural_cmp(a.shown(), b.shown()));
         }
         if let Some(o) = self.folder_order(a, b) {
             return o;
@@ -131,7 +150,17 @@ impl SortSpec {
                 _ => {}
             }
         }
-        self.directed(ra.cmp(&rb).then_with(|| natural_cmp(a.shown(), b.shown())))
+        let primary = self.directed(ra.cmp(&rb));
+        if primary != Ordering::Equal {
+            return primary;
+        }
+        for &(k, d) in secondary {
+            let ord = apply_dir(d, compare_field(k, a, b));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        self.directed(natural_cmp(a.shown(), b.shown()))
     }
 
     /// Sorts indices into `entries` (we sort indices, not entries, so re-sorting is cheap).
@@ -139,14 +168,92 @@ impl SortSpec {
         idx.sort_unstable_by(|&x, &y| self.compare(&entries[x as usize], &entries[y as usize]));
     }
 
+    /// Sorts indices using primary `self` plus `secondary` tie-breaker columns.
+    pub fn sort_indices_multi(&self, secondary: &[(SortKey, SortDir)], entries: &[Entry], idx: &mut [u32]) {
+        if secondary.is_empty() {
+            return self.sort_indices(entries, idx);
+        }
+        idx.sort_unstable_by(|&x, &y| self.compare_with_secondary(secondary, &entries[x as usize], &entries[y as usize]));
+    }
+
     /// [`sort_indices`](Self::sort_indices) with one rank per entry (`ranks[i]` for `entries[i]`;
     /// a missing rank counts as none). Keys that need no rank sort as usual.
     pub fn sort_indices_ranked(&self, entries: &[Entry], ranks: &[u32], idx: &mut [u32]) {
+        self.sort_indices_ranked_multi(&[], entries, ranks, idx);
+    }
+
+    /// Multi-column ranked sort.
+    pub fn sort_indices_ranked_multi(&self, secondary: &[(SortKey, SortDir)], entries: &[Entry], ranks: &[u32], idx: &mut [u32]) {
         if !self.key.needs_ranks() {
-            return self.sort_indices(entries, idx);
+            return self.sort_indices_multi(secondary, entries, idx);
         }
         let rank = |i: u32| ranks.get(i as usize).copied().unwrap_or(crate::sortkeys::NO_RANK);
-        idx.sort_unstable_by(|&x, &y| self.compare_ranked(&entries[x as usize], rank(x), &entries[y as usize], rank(y)));
+        idx.sort_unstable_by(|&x, &y| {
+            self.compare_ranked_with_secondary(secondary, &entries[x as usize], rank(x), &entries[y as usize], rank(y))
+        });
+    }
+}
+
+/// Natural default direction when selecting a column for the first time.
+pub fn default_dir_for(key: SortKey) -> SortDir {
+    match key {
+        SortKey::Modified | SortKey::Created | SortKey::Size => SortDir::Desc,
+        _ => SortDir::Asc,
+    }
+}
+
+fn apply_dir(dir: SortDir, ord: Ordering) -> Ordering {
+    match dir {
+        SortDir::Asc => ord,
+        SortDir::Desc => ord.reverse(),
+    }
+}
+
+fn compare_field(key: SortKey, a: &Entry, b: &Entry) -> Ordering {
+    match key {
+        SortKey::Name => natural_cmp(a.shown(), b.shown()),
+        SortKey::Tag | SortKey::Path => Ordering::Equal,
+        SortKey::Modified => a.modified_ms.cmp(&b.modified_ms),
+        SortKey::Created => a.created_ms.cmp(&b.created_ms),
+        SortKey::Size => a.size.cmp(&b.size),
+        SortKey::Type => a.ext.cmp(&b.ext),
+        SortKey::Sync => crate::sortkeys::sync_rank(a).cmp(&crate::sortkeys::sync_rank(b)),
+    }
+}
+
+/// Ctrl+click (or Ctrl+Shift+click to remove) multi-column sort transition.
+///
+/// - Clicking the primary key flips its direction without clearing secondary keys (or, if `remove`
+///   is set and a secondary key exists, promotes the first secondary key to primary).
+/// - Clicking an existing secondary key flips its direction (or removes it when `remove` is true).
+/// - Clicking a new key appends it up to `max_secondary` (replacing the last secondary if full).
+pub fn apply_ctrl_sort(primary: &mut SortSpec, secondary: &mut Vec<(SortKey, SortDir)>, key: SortKey, remove: bool, max_secondary: usize) {
+    if key == primary.key {
+        if remove && !secondary.is_empty() {
+            let (nk, nd) = secondary.remove(0);
+            primary.key = nk;
+            primary.dir = nd;
+        } else {
+            primary.dir = primary.dir.flip();
+        }
+        return;
+    }
+    if let Some(pos) = secondary.iter().position(|&(k, _)| k == key) {
+        if remove {
+            secondary.remove(pos);
+        } else {
+            secondary[pos].1 = secondary[pos].1.flip();
+        }
+        return;
+    }
+    if remove || max_secondary == 0 {
+        return;
+    }
+    let dir = default_dir_for(key);
+    if secondary.len() < max_secondary {
+        secondary.push((key, dir));
+    } else if let Some(last) = secondary.last_mut() {
+        *last = (key, dir);
     }
 }
 
@@ -414,5 +521,33 @@ mod tests {
         assert_eq!(idx, vec![1, 2, 0]);
         let s = s.toggled(SortKey::Size);
         assert_eq!(s.dir, SortDir::Asc);
+    }
+
+    #[test]
+    fn multi_column_sort_breaks_ties_in_order() {
+        let es = vec![
+            Entry::new("b.png", EntryKind::File, 100, 10, 0, 0),
+            Entry::new("a.png", EntryKind::File, 500, 20, 0, 0),
+            Entry::new("c.png", EntryKind::File, 500, 5, 0, 0),
+            Entry::new("a.jpg", EntryKind::File, 10, 1, 0, 0),
+        ];
+        // Primary: Type Asc (jpg before png), Secondary: Size Desc (500 before 100), Tertiary: Modified Asc (5 before 20)
+        let primary = SortSpec { key: SortKey::Type, dir: SortDir::Asc, dirs_first: true, files_first: false };
+        let secondary = vec![(SortKey::Size, SortDir::Desc), (SortKey::Modified, SortDir::Asc)];
+        let mut idx: Vec<u32> = (0..4).collect();
+        primary.sort_indices_multi(&secondary, &es, &mut idx);
+        assert_eq!(idx, vec![3, 2, 1, 0]);
+
+        // Ctrl+click transitions
+        let mut p = SortSpec::default();
+        let mut sec = Vec::new();
+        apply_ctrl_sort(&mut p, &mut sec, SortKey::Size, false, 2);
+        assert_eq!(sec, vec![(SortKey::Size, SortDir::Desc)]);
+        apply_ctrl_sort(&mut p, &mut sec, SortKey::Size, false, 2);
+        assert_eq!(sec, vec![(SortKey::Size, SortDir::Asc)]);
+        apply_ctrl_sort(&mut p, &mut sec, SortKey::Modified, false, 2);
+        assert_eq!(sec, vec![(SortKey::Size, SortDir::Asc), (SortKey::Modified, SortDir::Desc)]);
+        apply_ctrl_sort(&mut p, &mut sec, SortKey::Size, true, 2);
+        assert_eq!(sec, vec![(SortKey::Modified, SortDir::Desc)]);
     }
 }

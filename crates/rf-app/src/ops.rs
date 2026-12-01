@@ -968,6 +968,23 @@ impl FolderView {
         cx.notify();
     }
 
+    /// DOpus 13 style F2 cycling while inline renaming: cycles selection between stem, extension, and full name.
+    pub fn cycle_rename_selection(&mut self, cx: &mut Context<Self>) {
+        if self.multi.is_some() {
+            return;
+        }
+        let Some((ei, input)) = self.renaming.as_ref().map(|(i, inp)| (*i, inp.clone())) else {
+            return;
+        };
+        let is_dir = self.entry(ei).is_dir();
+        input.update(cx, |s, cx| {
+            let text = s.value().to_string();
+            let cur = s.selected_range();
+            let next = crate::tab_extras::next_rename_selection(&text, is_dir, cur);
+            s.set_selected_range(next, cx);
+        });
+    }
+
     /// Applies the name in the rename box, when one is open (a press outside it).
     pub fn commit_rename_if_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.multi.is_some() {

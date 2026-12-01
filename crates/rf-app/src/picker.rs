@@ -578,6 +578,45 @@ pub(crate) fn picked(ws: &mut Workspace, paths: Vec<PathBuf>, window: &mut Windo
     }
 }
 
+/// Accepts or navigates to an existing file requested over the external automation control pipe.
+pub(crate) fn open_file_from_automation(
+    ws: &mut Workspace,
+    file: PathBuf,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> bool {
+    let Some(s) = ws.picker() else {
+        return false;
+    };
+    match s.req.mode {
+        Mode::Open => {
+            finish(ws, vec![file], window);
+            true
+        }
+        Mode::Save => {
+            if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
+                ws.active_view().update(cx, |v, cx| v.navigate(Location::Path(parent.to_path_buf()), cx));
+            }
+            let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if name.is_empty() {
+                return false;
+            }
+            s.touched.set(true);
+            s.name.update(cx, |st, cx| st.set_value(name, window, cx));
+            accept(ws, window, cx);
+            true
+        }
+        Mode::Folder => {
+            if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
+                ws.active_view().update(cx, |v, cx| v.navigate(Location::Path(parent.to_path_buf()), cx));
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
 /// OK button / Enter in the name box.
 pub(crate) fn accept(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
     let Some(s) = ws.picker() else { return };

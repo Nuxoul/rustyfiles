@@ -246,14 +246,15 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn open_files_window(&mut self) {
-        // in the file manager's own process: a window of its own, at the start place; in the dock: the program itself, as the dock's
-        // places do (the running rustyfiles takes it, none running starts one; "This PC" is a place we show ourselves, so this never
-        // goes to Explorer)
+        // in the file manager's own process: obey Win+E launch preferences (focus/tab/new window + optional folder);
+        // in the dock: start or message the file manager as the dock's places do.
         if ROLE.get() == Some(&Role::Main) {
-            // (in front: this program is not the one in front when the key comes, issue 367)
-            if let Some(rf_win::switcher::activate::Outcome::Flashed) = crate::open_main_window_in_front(None, self.cx) {
-                log::info!("win+e: Windows would not let the new window come to the front; its taskbar button flashes");
-            }
+            let (action, folder) = self
+                .cx
+                .try_global::<Settings>()
+                .map(|s| (s.win_e_action, s.win_e_folder.clone()))
+                .unwrap_or((crate::settings::LaunchAction::NewWindow, String::new()));
+            crate::workspace::trigger_launch(action, &folder, self.cx);
             return;
         }
         crate::dock::actions::run_rustyfiles(vec!["shell:MyComputerFolder".to_string()]);
@@ -325,13 +326,23 @@ pub enum Role {
 
 static ROLE: std::sync::OnceLock<Role> = std::sync::OnceLock::new();
 
+/// Whether this process takes Win+E alone, respecting the user's `WinEHook` mode (`Auto`, `Always`, `Off`).
+pub fn win_e_wanted_for(role: Role, hook: crate::settings::WinEHook, default_fm: bool, dock_enabled: bool) -> bool {
+    let enabled = match hook {
+        crate::settings::WinEHook::Auto => default_fm,
+        crate::settings::WinEHook::Always => true,
+        crate::settings::WinEHook::Off => false,
+    };
+    enabled && (role == Role::Dock || !dock_enabled)
+}
+
 /// Whether this process takes Win+E alone: rustyfiles is the default file manager, and (in the file manager's process) no dock runs.
 ///
 /// WHY (issue 44, and on the owner's PC too): Windows 11 26H2 and 25H2 are given a new Win+E path that starts File Explorer directly,
 /// without the registry key the default-file-manager setting writes (Directory Opus has the same trouble; their forum names a feature
 /// flag, 63202390). Catching the chord with the keyboard layer is what still works, as long as a rustyfiles process runs.
 pub fn win_e_wanted(role: Role, default_fm: bool, dock_enabled: bool) -> bool {
-    default_fm && (role == Role::Dock || !dock_enabled)
+    win_e_wanted_for(role, crate::settings::WinEHook::Auto, default_fm, dock_enabled)
 }
 
 /// The settings file was (re)read, or the host started: brings the layer in line with the two settings. Cheap when nothing changed.
@@ -339,7 +350,14 @@ pub fn on_settings(cx: &mut App) {
     apply(cx, Role::Dock);
 }
 
-/// The file manager's process: takes Win+E while rustyfiles is the default file manager and no dock runs, and looks again every few
+/// Re-applies the main process's Win+E keyboard hook immediately after settings or default-FM state change.
+pub fn sync_main(cx: &mut App) {
+    if ROLE.get() == Some(&Role::Main) {
+        apply(cx, Role::Main);
+    }
+}
+
+/// The file manager's process: takes Win+E while configured and no dock runs, and looks again every few
 /// seconds (the Settings switch writes the registry, not the settings file). Not for test copies.
 pub fn watch_main(cx: &mut App) {
     apply(cx, Role::Main);
@@ -353,7 +371,12 @@ pub fn watch(cx: &mut App, role: Role) {
         let mut last = None;
         loop {
             cx.background_executor().timer(Duration::from_secs(4)).await;
-            let now = cx.update(|cx| (rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES), cx.try_global::<Settings>().is_some_and(|s| s.dock_enabled)));
+            let now = cx.update(|cx| {
+                let (dock, hook) = cx
+                    .try_global::<Settings>()
+                    .map_or((false, crate::settings::WinEHook::Auto), |s| (s.dock_enabled, s.win_e_hook));
+                (rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES), dock, hook)
+            });
             if last.is_some_and(|l| l != now) {
                 cx.update(|cx| apply(cx, role));
             }
@@ -369,8 +392,10 @@ fn apply(cx: &mut App, role: Role) {
         Role::Dock => cx.try_global::<Settings>().map_or((false, false), wanted),
         Role::Main => (false, false),
     };
-    let dock_enabled = cx.try_global::<Settings>().is_some_and(|s| s.dock_enabled);
-    let win_e = win_e_wanted(role, rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES), dock_enabled);
+    let (dock_enabled, win_e_hook) = cx
+        .try_global::<Settings>()
+        .map_or((false, crate::settings::WinEHook::Auto), |s| (s.dock_enabled, s.win_e_hook));
+    let win_e = win_e_wanted_for(role, win_e_hook, rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES), dock_enabled);
     if !win && !alt && !win_e {
         stop_because(cx, "both settings are off");
         if role == Role::Dock {
@@ -488,7 +513,8 @@ fn on_posted(p: Posted, cx: &mut App) {
 
 #[cfg(test)]
 mod win_e_tests {
-    use super::{Role, win_e_wanted};
+    use super::{Role, win_e_wanted, win_e_wanted_for};
+    use crate::settings::WinEHook;
 
     #[test]
     fn win_e_is_taken_by_one_process_only_and_only_for_the_default_file_manager() {
@@ -496,6 +522,15 @@ mod win_e_tests {
         assert!(win_e_wanted(Role::Dock, true, true), "the dock runs: the dock takes it");
         assert!(!win_e_wanted(Role::Main, true, true), "... and the file manager leaves it to the dock");
         assert!(win_e_wanted(Role::Main, true, false), "no dock: the file manager takes it");
+    }
+
+    #[test]
+    fn win_e_hook_override_works_independently_of_default_file_manager() {
+        assert!(win_e_wanted_for(Role::Main, WinEHook::Always, false, false), "Always works without default FM");
+        assert!(!win_e_wanted_for(Role::Main, WinEHook::Always, false, true), "Dock still wins when enabled");
+        assert!(win_e_wanted_for(Role::Dock, WinEHook::Always, false, true));
+        assert!(!win_e_wanted_for(Role::Main, WinEHook::Off, true, false), "Off disables even with default FM");
+        assert!(!win_e_wanted_for(Role::Dock, WinEHook::Off, true, true));
     }
 }
 

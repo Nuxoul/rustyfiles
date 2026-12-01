@@ -15,7 +15,7 @@ use crate::fluent_menu::{self, Item, Menu, MenuIcon};
 use crate::select_box::{Choice, select_box};
 use crate::i18n::Lang;
 use crate::settings::{
-    self, AnimPref, BackdropPref, ClickPref, DatePref, DefaultView, DeletePref, IconThemePref, IdePref, RendererPref, Settings, StartupPref,
+    self, AnimPref, BackdropPref, ClickPref, DatePref, DefaultView, DeletePref, IconThemePref, IdePref, RendererPref, Settings,
     ThemePref,
 };
 use crate::t;
@@ -25,6 +25,7 @@ use crate::theme::{self, Palette};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     General,
+    Integration,
     Appearance,
     Dock,
     Desktop,
@@ -43,8 +44,9 @@ pub enum Page {
     About,
 }
 
-const PAGES: [(Page, L, &str); 17] = [
+const PAGES: [(Page, L, &str); 18] = [
     (Page::General, L::Settings, "Genel"),
+    (Page::Integration, L::Power, "Başlatma ve tümleştirme"),
     (Page::Appearance, L::Palette, "Görünüm"),
     (Page::Dock, L::PanelBottom, "Dock"),
     (Page::Desktop, L::Monitor, "Masaüstü"),
@@ -211,6 +213,7 @@ fn collect(p: &Palette, s: &Settings, cx: &mut App) -> Vec<Found> {
 fn build_page(page: Page, p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     match page {
         Page::General => general(p, s, cx),
+        Page::Integration => crate::integration_page::page(p, s, cx),
         Page::Appearance => appearance(p, s, cx),
         Page::Dock => {
             let size = crate::dock::size_slider::control(p, s, cx);
@@ -495,7 +498,7 @@ pub(crate) fn card(p: &Palette, icon: L, title: &str, desc: Option<&str>, contro
 }
 
 /// A card that opens to show `children` (state kept per `key`).
-fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&str>, control: Option<AnyElement>, children: impl FnOnce() -> Vec<AnyElement>, cx: &mut App) -> AnyElement {
+pub(crate) fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&str>, control: Option<AnyElement>, children: impl FnOnce() -> Vec<AnyElement>, cx: &mut App) -> AnyElement {
     let open = ui(cx).open.contains(key);
     let chevron = div()
         .id(SharedString::from(format!("exp-chev-{key}")))
@@ -536,7 +539,7 @@ fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&
 }
 
 /// A child row inside an expander (no icon, indented like Files).
-fn sub(p: &Palette, title: &str, desc: Option<&str>, control: AnyElement) -> AnyElement {
+pub(crate) fn sub(p: &Palette, title: &str, desc: Option<&str>, control: AnyElement) -> AnyElement {
     note_setting(title, desc);
     let row = h_flex()
         .min_h(px(48.))
@@ -897,59 +900,6 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             ),
         ),
     ];
-    let startup_dd = dropdown(
-        "startup",
-        p,
-        s.startup,
-        vec![
-            (StartupPref::Continue, t!("Kaldığınız yerden devam edin").into()),
-            (StartupPref::NewTab, t!("Yeni sekme aç").into()),
-            (StartupPref::Pages, t!("Belirli sayfaları aç").into()),
-        ],
-        |s, v| s.startup = v,
-    );
-    let pages = s.startup_pages.clone();
-    let pp = *p;
-    v.push(expander(
-        "startup",
-        p,
-        L::Power,
-        t!("Başlangıç ayarları"),
-        None,
-        Some(startup_dd),
-        move || {
-            let mut rows: Vec<AnyElement> = pages
-                .iter()
-                .enumerate()
-                .map(|(i, page)| {
-                    let shown = if page.is_empty() { t!("Ana Sayfa").to_string() } else { page.clone() };
-                    sub(
-                        &pp,
-                        &shown,
-                        None,
-                        button(("sp-del", i), &pp, t!("Kaldır"), move |_, cx| settings::update(cx, |s| {
-                            if i < s.startup_pages.len() {
-                                s.startup_pages.remove(i);
-                            }
-                        })),
-                    )
-                })
-                .collect();
-            rows.push(sub(
-                &pp,
-                t!("Belirli sayfalar"),
-                Some(t!("\"Belirli sayfaları aç\" seçiliyken açılır.")),
-                button("sp-use", &pp, t!("Şu an açık sekmeleri kullan"), |_, cx| {
-                    settings::update(cx, |s| {
-                        s.startup_pages = s.session_tabs.clone();
-                        s.startup = StartupPref::Pages;
-                    })
-                }),
-            ));
-            rows
-        },
-        cx,
-    ));
     v.push(card(
         p,
         L::Plus,
@@ -1055,13 +1005,6 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         t!("Ayarlar ve Geri Dönüşüm Kutusu yeni sekmede açılsın"),
         Some(t!("Açık klasör yerinde kalır. Giriş sayfasından ya da bu iki sayfadan birinden açılınca aynı sekmede açılırlar.")),
         sw("pages-new-tab", p, s.pages_in_new_tab, |s, v| s.pages_in_new_tab = v),
-    ));
-    v.push(card(
-        p,
-        L::AppWindow,
-        t!("Diğer programlardan açılan klasörler yeni pencerede açılsın"),
-        Some(t!("Win+E, masaüstü ya da başka bir program bir klasör açtığında açık pencerede yeni sekme yerine yeni bir pencere açılır.")),
-        sw("launch-newwin", p, s.launch_in_new_window, |s, v| s.launch_in_new_window = v),
     ));
     v.push(card(
         p,
@@ -2131,6 +2074,14 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let bar_looks = s.toolbar_look.clone();
     let icon_size = s.toolbar_icon_size;
     let windows_icons = s.toolbar_windows_icons;
+    v.push(card(p, L::Star, t!("Sık kullanılanlar çubuğunu göster"), Some("Ctrl+Alt+B"), sw("favorites-bar", p, s.show_favorites_bar, |s, v| s.show_favorites_bar = v)));
+    v.push(card(
+        p,
+        L::House,
+        t!("Gezinme çubuğunda Ana sayfa düğmesi"),
+        Some(t!("Yenile'nin yanında Ana sayfa düğmesini gösterir (sağ tıklayarak geçerli klasörü ana sayfa yapabilirsiniz)")),
+        sw("nav-extra-buttons", p, s.nav_extra_buttons, |s, v| s.nav_extra_buttons = v),
+    ));
     // the switch and the buttons it shows stand together (issue 111)
     v.push(card(p, L::PanelTop, t!("Araç çubuğunu göster"), Some("Ctrl+Shift+B"), sw("toolbar", p, s.show_toolbar, |s, v| s.show_toolbar = v)));
     v.push(expander(
@@ -2586,6 +2537,20 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         sw("overlays", p, s.show_overlays, |s, v| s.show_overlays = v),
     ));
     v.push(card(p, L::SquareCheck, t!("Seçerken onay kutularını göster"), None, sw("checkboxes", p, s.show_checkboxes, |s, v| s.show_checkboxes = v)));
+    v.push(card(
+        p,
+        L::FolderTree,
+        t!("Detaylar görünümünde genişletilebilir klasörler"),
+        Some(t!("Klasörlerin yanındaki okla alt klasörleri liste içinde doğrudan açın (Sağ/Sol ok tuşlarıyla da)")),
+        sw("expandable-folders", p, s.expandable_folders, |s, v| s.expandable_folders = v),
+    ));
+    v.push(card(
+        p,
+        L::ChartPie,
+        t!("Göreceli boyut çubuklarını göster"),
+        Some(t!("Detaylar görünümünde Boyut sütununun arkasında orantılı doluluk çubuğu gösterir")),
+        sw("size-bars", p, s.show_size_bars, |s, v| s.show_size_bars = v),
+    ));
 
     v.push(section(p, t!("Davranışlar")));
     v.push(card(
@@ -3556,7 +3521,6 @@ mod ext_tests {
 }
 
 fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
-    let start_on = rf_win::dialogs::starts_with_windows();
     let load = hybrid::load_snapshot();
     let pct = |v: Option<f32>| v.map(crate::i18n::pct).unwrap_or_else(|| "—".into());
     let live = format!(
@@ -3572,26 +3536,6 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         hybrid::switch_count(),
         t!("geçiş")
     );
-    let dfm_on = crate::DEFAULT_FM.load(std::sync::atomic::Ordering::Relaxed);
-    let dialogs_on = crate::FILE_DIALOGS.load(std::sync::atomic::Ordering::Relaxed);
-    // (only looks: the copy is made when the switch is turned on)
-    let has_dll = std::env::current_exe().is_ok_and(|e| e.with_file_name(rf_win::dialog_reg::DLL_NAME).exists());
-    // while rustyfiles is the default file manager: archives can be given to it too (only the
-    // user can pick the default app, in Windows' own page)
-    let archives = dfm_on.then(|| {
-        card(
-            p,
-            L::FileArchive,
-            t!("Arşivleri rustyfiles ile aç"),
-            Some(t!("Zip, 7z, rar, tar için varsayılan uygulama Windows'ta seçilir. Açılan sayfada rustyfiles'ı varsayılan yapın.")),
-            button("dfm-arch", p, t!("Varsayılan uygulamalar"), |_, _| {
-                let page = format!("ms-settings:defaultapps?registeredAppUser={}", rf_win::default_fm::APP_NAME);
-                if let Err(e) = rf_win::shell::open(std::path::Path::new(&page)) {
-                    log::warn!("default apps page: {e:#}");
-                }
-            }),
-        )
-    });
     let mut out = vec![
         link_row(p, "export", L::Upload, t!("Ayarları dışa aktar"), None, |window, cx| pick_into(window, cx, t!("Ayarları dışa aktar"), PickTarget::Export)),
         link_row(p, "import", L::Download, t!("Ayarları içe aktar"), None, |window, cx| pick_into(window, cx, t!("Ayarları içe aktar"), PickTarget::Import)),
@@ -3602,27 +3546,6 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 });
             }
         }),
-        card(
-            p,
-            L::Power,
-            t!("Windows başladığında rustyfiles'ı aç"),
-            None,
-            switch("start-win", p, start_on, move |window, _| {
-                if let Ok(exe) = std::env::current_exe() {
-                    if let Err(e) = rf_win::dialogs::set_start_with_windows(&exe, !start_on) {
-                        log::warn!("start with Windows: {e}");
-                    }
-                }
-                window.refresh();
-            }),
-        ),
-        card(
-            p,
-            L::PanelBottom,
-            t!("Pencere kapatılınca arka planda çalışmaya devam et"),
-            Some(t!("Bildirim alanında bir simge kalır; yeni pencere anında açılır")),
-            sw("background", p, s.run_in_background, |s, v| s.run_in_background = v),
-        ),
         card(
             p,
             L::Bell,
@@ -3725,138 +3648,6 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         section(p, t!("Deneysel")),
         card(
             p,
-            L::AppWindow,
-            t!("Varsayılan dosya yöneticisi olarak ayarla"),
-            Some(t!("Klasörler ve Win+E rustyfiles ile açılır. Yalnızca bu kullanıcı için; istediğiniz an geri alınır.")),
-            switch("dfm", p, dfm_on, move |window, _| {
-                let exe = std::env::current_exe().map(|e| e.display().to_string()).unwrap_or_default();
-                std::thread::spawn(move || {
-                    let classes = rf_win::default_fm::CLASSES;
-                    let r = if dfm_on { rf_win::default_fm::disable(classes) } else { rf_win::default_fm::enable(&exe, classes) };
-                    if let Err(e) = r {
-                        log::warn!("default file manager: {e:#}");
-                    }
-                    crate::DEFAULT_FM.store(rf_win::default_fm::is_enabled(classes), std::sync::atomic::Ordering::Relaxed);
-                });
-                window.refresh();
-            }),
-        ),
-        card(
-            p,
-            L::ExternalLink,
-            t!("Başka programların açtığı Explorer pencereleri"),
-            Some(t!("Bir program (örneğin bir indirme yöneticisi) Explorer'ı kendisi açarsa pencere kapanır ve aynı yer rustyfiles'ta açılır. rustyfiles çalışırken geçerlidir.")),
-            sw("catch-explorer", p, s.catch_explorer_windows, |s, v| s.catch_explorer_windows = v),
-        ),
-    ];
-    // another program is the folder handler for this user (Discord, 2026-11-29: File Pilot's leftover entry, its program gone, made
-    // every folder answer "Application not found", and it also wins over the switch above): said, with a way to take its place
-    if let Some(other) = rf_win::default_fm::other_folder_handler(rf_win::default_fm::CLASSES) {
-        let who = other.program.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| other.command.clone());
-        let mut text = t!("{program} klasörleri açan program olarak kayıtlı: Windows klasörleri onunla açar, rustyfiles'ın varsayılan dosya yöneticisi ayarı geçerli olmaz.").replace("{program}", &who);
-        if !other.program_exists {
-            text.push(' ');
-            text.push_str(t!("Bu program artık bulunamıyor, bu yüzden klasörler açılmıyor olabilir (\"Uygulama bulunamadı\")."));
-        }
-        let take = button("dfm-take-over", p, t!("Yine de rustyfiles kullansın"), |window, _| {
-            let exe = std::env::current_exe().map(|e| e.display().to_string()).unwrap_or_default();
-            std::thread::spawn(move || {
-                let classes = rf_win::default_fm::CLASSES;
-                // (its values are kept and put back when the default file manager is turned off)
-                let r = rf_win::default_fm::enable(&exe, classes).and_then(|_| rf_win::default_fm::take_over_folders(&exe, classes));
-                if let Err(e) = r {
-                    log::warn!("default file manager, taking over: {e:#}");
-                }
-                crate::DEFAULT_FM.store(rf_win::default_fm::is_enabled(classes), std::sync::atomic::Ordering::Relaxed);
-            });
-            window.refresh();
-        });
-        out.push(card(p, L::TriangleAlert, t!("Klasörleri başka bir program açıyor"), Some(&text), take));
-    }
-    out.extend(archives);
-    // other apps' Open / Save / folder dialogs show rustyfiles (needs rustyfiles_dialog.dll)
-    out.push(card(
-        p,
-        L::FolderOpen,
-        t!("Aç / Kaydet pencerelerinde rustyfiles"),
-        Some(if has_dll {
-            t!("Uygulamaların dosya açma, kaydetme ve klasör seçme pencereleri rustyfiles ile açılır. Pencereye kendi seçeneklerini ekleyen uygulamalarda Windows'un penceresi açılır. Açık uygulamalarda, yeniden başlatınca geçerli olur.")
-        } else {
-            t!("rustyfiles_dialog.dll bulunamadı: rustyfiles'ı kurulum betiğiyle kurun.")
-        }),
-        switch("dlg", p, dialogs_on, move |window, _| {
-            if !has_dll && !dialogs_on {
-                return;
-            }
-            std::thread::spawn(move || {
-                let classes = rf_win::dialog_reg::CLASSES;
-                let r = if dialogs_on { rf_win::dialog_reg::disable(classes) } else { crate::dialog_registration(crate::DialogReg::Enable).map(|_| ()) };
-                if let Err(e) = r {
-                    log::warn!("file dialogs: {e:#}");
-                }
-                crate::FILE_DIALOGS.store(rf_win::dialog_reg::is_enabled(classes), std::sync::atomic::Ordering::Relaxed);
-            });
-            window.refresh();
-        }),
-    ));
-    out.push(card(
-        p,
-        L::Sparkles,
-        t!("Aç / Kaydet penceresinde de HyperGlass"),
-        Some(t!("Kapalıyken pencere mattır: arkasındaki program görünmez, yazılar okunaklı kalır. Açıkken ana pencerenin malzemesi kullanılır.")),
-        sw("picker-glass", p, s.picker_see_through, |s, v| s.picker_see_through = v),
-    ));
-    // the folders some apps' Open / Save windows always start in (set with the pin button of the dialog)
-    for (i, (app, dir)) in s.dialog_folders.iter().enumerate() {
-        let key = app.clone();
-        out.push(card(
-            p,
-            L::Pin,
-            app.trim_end_matches(".exe"),
-            Some(&format!("{} {dir}", t!("Aç / Kaydet penceresi hep bu klasörde açılır:"))),
-            button(("dlg-folder", i), p, t!("Kaldır"), move |_, cx| {
-                let key = key.clone();
-                crate::settings::update(cx, move |s| {
-                    s.dialog_folders.remove(&key);
-                });
-            }),
-        ));
-    }
-    // the apps whose Open / Save windows stay Windows' own (added with the dialog's own button, issue 371), in a card of their own
-    // that opens: one card per program made the page long (the reporter: "a sub-section ... to keep the menu clean")
-    if !s.dialog_windows_apps.is_empty() {
-        let apps = s.dialog_windows_apps.clone();
-        let pp = *p;
-        out.push(expander(
-            "dlg-windows-apps",
-            p,
-            L::AppWindow,
-            t!("Windows'un Aç / Kaydet penceresini alan programlar"),
-            None,
-            None,
-            move || {
-                apps.iter()
-                    .enumerate()
-                    .map(|(i, app)| {
-                        let key = app.clone();
-                        sub(
-                            &pp,
-                            app.trim_end_matches(".exe"),
-                            Some(t!("Bu programda Windows'un Aç / Kaydet penceresi açılır.")),
-                            button(("dlg-windows", i), &pp, t!("Kaldır"), move |_, cx| {
-                                let key = key.clone();
-                                crate::settings::update(cx, move |s| s.dialog_windows_apps.retain(|a| *a != key));
-                            }),
-                        )
-                    })
-                    .collect()
-            },
-            cx,
-        ));
-    }
-    out.extend([
-        card(
-            p,
             L::FolderTree,
             t!("Düzleştirme seçeneğini göster"),
             Some(t!("Klasördeki tüm alt klasörlerin dosyalarını tek seviyeye taşır. Ctrl+Z ile geri alınır.")),
@@ -3873,7 +3664,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 }
             }),
         ),
-    ]);
+    ];
     // the thumbnail cache's limit and a clear button (thumb_cache.rs)
     out.push(section(p, t!("Önbellek")));
     out.extend(crate::thumb_cache::cards(p, s, cx));
@@ -4002,11 +3793,11 @@ fn download_update_now(cx: &mut App) {
     .detach();
 }
 
-const REPO_URL: &str = "https://github.com/gelenmedya/rustyfiles";
+const REPO_URL: &str = crate::installer::REPO;
 const SITE_URL: &str = "https://rustyfiles.com";
 const DISCORD_URL: &str = "https://discord.gg/K2banZ36zJ";
-const ISSUES_URL: &str = "https://github.com/gelenmedya/rustyfiles/issues/new";
-const RELEASES_URL: &str = "https://github.com/gelenmedya/rustyfiles/releases";
+const ISSUES_URL: &str = "https://github.com/Nuxoul/rustyfiles/issues/new";
+const RELEASES_URL: &str = "https://github.com/Nuxoul/rustyfiles/releases";
 
 fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     let ver = crate::installer::version_full();
@@ -4234,6 +4025,9 @@ fn name_index_status() -> String {
     if !parts.is_empty() {
         s.push_str(" · ");
         s.push_str(&parts.join(" · "));
+    } else if rf_win::indexer::is_lazy_standby() {
+        s.push_str(" · ");
+        s.push_str(t!("İsteğe bağlı (aramada yüklenir, boştayken bellekten boşaltılır)"));
     }
     s
 }

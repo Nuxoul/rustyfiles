@@ -25,6 +25,8 @@ mod disk_usage;
 pub mod dock;
 mod desktop_page;
 mod dock_page;
+mod dup_finder;
+mod file_tools;
 mod fluent_menu;
 mod flyout;
 mod glass;
@@ -49,6 +51,7 @@ mod layouts;
 pub mod look;
 mod image_cache;
 mod installer;
+mod integration_page;
 mod open_rules_page;
 mod ops;
 mod multi_rename;
@@ -62,6 +65,8 @@ mod settings_merge;
 mod shellless;
 pub mod shell;
 mod snip;
+mod sync_tool;
+mod tab_extras;
 mod shell_view;
 mod select_box;
 mod settings_view;
@@ -462,6 +467,7 @@ fn save_and_quit(cx: &mut App) {
         return;
     }
     rf_win::handover::trace("quit: leaving, requests are refused from now on");
+    rf_win::desktop_dblclick::set(false, || {});
     cx.global::<settings::Settings>().clone().save();
     // the search index keeps its place in the change journal (or its changes): the next start
     // then catches up instead of walking the drives; bounded, quitting must not hang on it
@@ -574,6 +580,17 @@ pub fn main() {
     // `--shell-probe`: what the shell host finds, windowless and read-only, before anything else is done (see shell::probe)
     if std::env::args().nth(1).as_deref() == Some(shell::probe::ARG) {
         std::process::exit(shell::probe::run());
+    }
+    // `--register-dialogs`: invoked by the Inno Setup installer to copy & register rustyfiles_dialog.dll per-user.
+    if std::env::args().nth(1).as_deref() == Some("--register-dialogs") {
+        let code = match dialog_registration(DialogReg::Enable) {
+            Ok(_) => 0,
+            Err(e) => {
+                eprintln!("register-dialogs: {e:#}");
+                1
+            }
+        };
+        std::process::exit(code);
     }
     // Velopack (installer / updater): first, it may run an install hook and exit
     installer::startup();
@@ -896,6 +913,28 @@ pub fn main() {
             let _ = launch_tx.unbounded_send((m, ack));
         });
     }
+    let serve_nav = !dock
+        && !snip_only
+        && !bar_preview
+        && !desktop_preview
+        && !switcher_preview
+        && !quick_search
+        && !no_window;
+    let (nav_tx, nav_rx) = futures::channel::mpsc::unbounded::<(
+        rf_win::nav_pipe::Request,
+        std::sync::mpsc::SyncSender<rf_win::nav_pipe::Reply>,
+    )>();
+    if serve_nav {
+        rf_win::nav_pipe::serve(move |req| {
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+            if nav_tx.unbounded_send((req, reply_tx)).is_err() {
+                return rf_win::nav_pipe::Reply::Err("unavailable".into());
+            }
+            reply_rx
+                .recv_timeout(std::time::Duration::from_millis(1_500))
+                .unwrap_or_else(|_| rf_win::nav_pipe::Reply::Err("timeout".into()))
+        });
+    }
 
     // a drag of files that live inside the source (a mail's attachment, a browser's image) is dropped as files (see rf_win::vfiles)
     gpui_windows::dnd_hint::set_virtual_reader(rf_win::vfiles::drag_paths);
@@ -938,6 +977,7 @@ pub fn main() {
                 match page.as_str() {
                     "speed" => settings_view::Page::Speed,
                     "general" => settings_view::Page::General,
+                    "integration" => settings_view::Page::Integration,
                     "appearance" => settings_view::Page::Appearance,
                     "dock" => settings_view::Page::Dock,
                     "filetypes" => settings_view::Page::FileTypes,
@@ -1060,6 +1100,15 @@ pub fn main() {
                 if quit_held_back {
                     cx.update(|cx| last_window::settle(cx, switcher_preview));
                 }
+            }
+        })
+        .detach();
+        let mut nav_rx = nav_rx;
+        cx.spawn(async move |cx| {
+            use futures::StreamExt;
+            while let Some((req, reply_tx)) = nav_rx.next().await {
+                let reply = cx.update(|cx| workspace::handle_nav_request(req, cx));
+                let _ = reply_tx.send(reply);
             }
         })
         .detach();

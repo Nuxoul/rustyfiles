@@ -117,23 +117,51 @@ pub fn selected_path(kind: TargetKind, hwnd: isize) -> Option<PathBuf> {
     first_selected(&view)
 }
 
+/// Probes an Explorer window's current view without conflating "still initializing" with "non-filesystem shell page"
+/// (This PC, Control Panel, Recycle Bin, Network). COM must be started on the calling thread.
+pub fn explorer_probe(hwnd: isize) -> crate::explorer_catch::ExplorerProbe {
+    use windows::Win32::UI::Shell::{IFolderView, IPersistFolder2, SHGetNameFromIDList};
+    let Ok(windows): Result<IShellWindows, _> = (unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) }) else {
+        return crate::explorer_catch::ExplorerProbe::Pending;
+    };
+    let Some(browser) = explorer_browser(&windows, HWND(hwnd as *mut _)) else {
+        return crate::explorer_catch::ExplorerProbe::Pending;
+    };
+    let Ok(view) = (unsafe { browser.QueryActiveShellView() }) else {
+        return crate::explorer_catch::ExplorerProbe::Pending;
+    };
+    let Ok(fv): Result<IFolderView, _> = view.cast() else {
+        return crate::explorer_catch::ExplorerProbe::NonFileSystem;
+    };
+    let Ok(pf): Result<IPersistFolder2, _> = (unsafe { fv.GetFolder() }) else {
+        return crate::explorer_catch::ExplorerProbe::Pending;
+    };
+    let Ok(pidl) = (unsafe { pf.GetCurFolder() }) else {
+        return crate::explorer_catch::ExplorerProbe::Pending;
+    };
+    let name = unsafe { SHGetNameFromIDList(pidl, SIGDN_FILESYSPATH) };
+    unsafe { CoTaskMemFree(Some(pidl as *const _)) };
+    let Ok(name) = name else {
+        return crate::explorer_catch::ExplorerProbe::NonFileSystem;
+    };
+    let folder = unsafe { name.to_string() }.ok();
+    unsafe { CoTaskMemFree(Some(name.0 as *const _)) };
+    let Some(folder) = folder.filter(|s| !s.is_empty()) else {
+        return crate::explorer_catch::ExplorerProbe::NonFileSystem;
+    };
+    crate::explorer_catch::ExplorerProbe::FileSystem(crate::explorer_catch::Caught {
+        folder: PathBuf::from(folder),
+        selected: first_selected(&view),
+    })
+}
+
 /// The folder an Explorer window shows (a file-system folder only) and the item selected in it (issue 37). COM must be started
 /// on the calling thread.
 pub fn explorer_place(hwnd: isize) -> Option<crate::explorer_catch::Caught> {
-    use windows::Win32::UI::Shell::{IFolderView, IPersistFolder2, SHGetNameFromIDList};
-    let windows: IShellWindows = unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) }.ok()?;
-    let browser = explorer_browser(&windows, HWND(hwnd as *mut _))?;
-    let view = unsafe { browser.QueryActiveShellView() }.ok()?;
-    let fv: IFolderView = view.cast().ok()?;
-    let pf: IPersistFolder2 = unsafe { fv.GetFolder() }.ok()?;
-    let pidl = unsafe { pf.GetCurFolder() }.ok()?;
-    let name = unsafe { SHGetNameFromIDList(pidl, SIGDN_FILESYSPATH) };
-    unsafe { CoTaskMemFree(Some(pidl as *const _)) };
-    let name = name.ok()?;
-    let folder = unsafe { name.to_string() }.ok();
-    unsafe { CoTaskMemFree(Some(name.0 as *const _)) };
-    let folder = PathBuf::from(folder.filter(|s| !s.is_empty())?);
-    Some(crate::explorer_catch::Caught { folder, selected: first_selected(&view) })
+    match explorer_probe(hwnd) {
+        crate::explorer_catch::ExplorerProbe::FileSystem(c) => Some(c),
+        _ => None,
+    }
 }
 
 /// The first selected item of a shell view, as a path.

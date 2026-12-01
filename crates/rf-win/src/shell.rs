@@ -132,7 +132,8 @@ fn terminal_dir_args(program: &str, dir: &str) -> Vec<String> {
     }
 }
 
-/// Opens a terminal in `dir`: the one chosen in Settings, else Windows Terminal if present, else PowerShell.
+/// Opens a terminal in `dir`: the one chosen in Settings, else Windows Terminal if present and responsive,
+/// else PowerShell 7 (`pwsh.exe`), else Windows PowerShell (`powershell.exe`).
 pub fn open_terminal(dir: &Path) -> anyhow::Result<()> {
     let chosen = TERMINAL.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if !chosen.is_empty() {
@@ -141,19 +142,302 @@ pub fn open_terminal(dir: &Path) -> anyhow::Result<()> {
         let args = terminal_dir_args(&name, &dir.to_string_lossy());
         match std::process::Command::new(&chosen).args(&args).current_dir(dir).spawn() {
             Ok(_) => return Ok(()),
-            // (a terminal that is gone: the automatic one rather than nothing)
-            Err(e) => log::warn!("terminal {chosen}: {e}"),
+            Err(e) => {
+                // Retry via ShellExecuteExW (handles .lnk, App Execution Aliases, and shell-registered terminals).
+                let joined = join_win_args(&args);
+                if run_program(Path::new(&chosen), &joined, Some(dir)).is_ok() {
+                    return Ok(());
+                }
+                // (a terminal that is gone: the automatic one rather than nothing)
+                log::warn!("terminal {chosen}: {e}");
+            }
         }
     }
-    let d = wt_escaped(&dir.to_string_lossy());
-    let wt = match windows_terminal() {
-        Some(wt) => std::process::Command::new(wt).args(["-d", &d]).spawn().is_ok(),
-        None => false,
-    };
-    if !wt {
-        std::process::Command::new(powershell()).current_dir(dir).spawn()?;
+    if let Some(wt) = windows_terminal()
+        && try_open_windows_terminal(&wt, dir)
+    {
+        return Ok(());
     }
-    Ok(())
+    open_fallback_shell(dir)
+}
+
+/// Quotes arguments for `ShellExecuteExW` (`lpParameters`).
+fn join_win_args(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            if !a.is_empty() && !a.chars().any(|c| matches!(c, ' ' | '\t' | '"')) {
+                a.clone()
+            } else {
+                let mut out = String::from("\"");
+                let mut slashes = 0usize;
+                for ch in a.chars() {
+                    match ch {
+                        '\\' => slashes += 1,
+                        '"' => {
+                            for _ in 0..(slashes * 2 + 1) {
+                                out.push('\\');
+                            }
+                            out.push('"');
+                            slashes = 0;
+                        }
+                        _ => {
+                            for _ in 0..slashes {
+                                out.push('\\');
+                            }
+                            out.push(ch);
+                            slashes = 0;
+                        }
+                    }
+                }
+                for _ in 0..(slashes * 2) {
+                    out.push('\\');
+                }
+                out.push('"');
+                out
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Launches Windows Terminal via `ShellExecuteExW` and verifies it actually opens or hands off a window.
+///
+/// Windows Terminal can deadlock silently at ~8 MB RAM / 0% CPU with no window when a non-elevated `wt.exe`
+/// collides with an elevated `WindowsTerminal.exe` Monarch or built-in Administrator UAC token filtering.
+/// When a newly spawned `WindowsTerminal.exe` stays headless and frozen, we clean up that stuck child and
+/// return `false` so [`open_terminal`] falls back to PowerShell immediately instead of doing nothing.
+fn try_open_windows_terminal(wt: &Path, dir: &Path) -> bool {
+    use std::collections::HashSet;
+    use std::time::{Duration, Instant};
+
+    let before: HashSet<u32> = windows_terminal_pids().into_iter().collect();
+    if let Err(e) = run_program(wt, &terminal_args(dir), Some(dir)) {
+        log::warn!("terminal wt.exe: {e:#}");
+        return false;
+    }
+
+    let start = Instant::now();
+    let mut tracked: Vec<(u32, Option<u64>, Instant)> = Vec::new();
+    let mut saw_new_pid = false;
+
+    loop {
+        std::thread::sleep(Duration::from_millis(100));
+        let now_pids: HashSet<u32> = windows_terminal_pids().into_iter().collect();
+
+        for &pid in &now_pids {
+            if !before.contains(&pid) && !tracked.iter().any(|(p, _, _)| *p == pid) {
+                saw_new_pid = true;
+                tracked.push((pid, process_cpu_100ns(pid), Instant::now()));
+            }
+        }
+
+        // Any newly spawned WT process that created a visible window succeeded.
+        if tracked.iter().any(|(pid, _, _)| now_pids.contains(pid) && pid_has_visible_window(*pid)) {
+            return true;
+        }
+
+        // If a newly spawned WT process exited cleanly, it handed off the tab to an existing WT window.
+        if saw_new_pid && tracked.iter().all(|(pid, _, _)| !now_pids.contains(pid)) {
+            return true;
+        }
+
+        let elapsed = start.elapsed();
+
+        // Detect a stalled headless WT process: still alive, 0 visible windows, and < 10 ms CPU progress over >= 600 ms.
+        if elapsed >= Duration::from_millis(900) && !tracked.is_empty() {
+            let mut all_stalled = true;
+            for (pid, baseline_cpu, seen_at) in &mut tracked {
+                if !now_pids.contains(pid) {
+                    continue;
+                }
+                if seen_at.elapsed() < Duration::from_millis(600) {
+                    all_stalled = false;
+                    continue;
+                }
+                let cur_cpu = process_cpu_100ns(*pid);
+                let delta = match (*baseline_cpu, cur_cpu) {
+                    (Some(a), Some(b)) => b.saturating_sub(a),
+                    _ => 0,
+                };
+                // 10 ms in 100-ns units = 100_000; an actively initializing WT uses tens of ms of CPU.
+                if delta >= 100_000 {
+                    *baseline_cpu = cur_cpu;
+                    *seen_at = Instant::now();
+                    all_stalled = false;
+                }
+            }
+            if all_stalled {
+                for (pid, _, _) in &tracked {
+                    if now_pids.contains(pid) && !pid_has_visible_window(*pid) {
+                        log::warn!(
+                            "Windows Terminal (pid {pid}) stalled with no window after {:?}; terminating zombie and falling back to PowerShell",
+                            elapsed
+                        );
+                        terminate_pid(*pid);
+                    }
+                }
+                return false;
+            }
+        }
+
+        // If no new WT process ever showed up after 700 ms: either WT delivered directly to an existing visible WT window,
+        // or the alias failed to start. Check if any pre-existing WT has a visible window.
+        if !saw_new_pid && elapsed >= Duration::from_millis(700) {
+            return before.iter().any(|pid| pid_has_visible_window(*pid));
+        }
+
+        // Hard cap for very slow cold starts.
+        if elapsed >= Duration::from_millis(2500) {
+            for (pid, _, _) in &tracked {
+                if now_pids.contains(pid) && !pid_has_visible_window(*pid) {
+                    log::warn!("Windows Terminal (pid {pid}) did not open a window within 2.5s; falling back to PowerShell");
+                    terminate_pid(*pid);
+                }
+            }
+            return false;
+        }
+    }
+}
+
+fn open_fallback_shell(dir: &Path) -> anyhow::Result<()> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::with_capacity(3);
+    if let Some(pwsh) = powershell_core() {
+        candidates.push(pwsh);
+    }
+    candidates.push(powershell());
+    candidates.push(cmd_exe());
+
+    let mut last_err = None;
+    for prog in candidates {
+        if run_program(&prog, "", Some(dir)).is_ok() {
+            return Ok(());
+        }
+        match std::process::Command::new(&prog).current_dir(dir).spawn() {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                log::warn!("terminal fallback {}: {e}", prog.display());
+                last_err = Some(e.into());
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no terminal executable available")))
+}
+
+/// PowerShell 7 (`pwsh.exe`) by full path if installed.
+fn powershell_core() -> Option<std::path::PathBuf> {
+    let mut probes = Vec::new();
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        let base = std::path::PathBuf::from(pf).join("PowerShell");
+        probes.push(base.join(r"7\pwsh.exe"));
+        probes.push(base.join(r"7-preview\pwsh.exe"));
+    }
+    if let Some(pf86) = std::env::var_os("ProgramFiles(x86)") {
+        probes.push(std::path::PathBuf::from(pf86).join(r"PowerShell\7\pwsh.exe"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        probes.push(std::path::PathBuf::from(local).join(r"Microsoft\WindowsApps\pwsh.exe"));
+    }
+    for p in probes {
+        if std::fs::symlink_metadata(&p).is_ok() {
+            return Some(p);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let p = dir.join("pwsh.exe");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn cmd_exe() -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    root.join(r"System32\cmd.exe")
+}
+
+fn windows_terminal_pids() -> Vec<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+
+    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return Vec::new();
+    };
+    let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+    let mut out = Vec::new();
+    if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
+        loop {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if name.eq_ignore_ascii_case("WindowsTerminal.exe") {
+                out.push(entry.th32ProcessID);
+            }
+            if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+                break;
+            }
+        }
+    }
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
+fn pid_has_visible_window(target_pid: u32) -> bool {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible};
+    use windows_core::BOOL;
+
+    struct State {
+        target: u32,
+        found: bool,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = unsafe { &mut *(lparam.0 as *mut State) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == state.target && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            state.found = true;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut state = State { target: target_pid, found: false };
+    let _ = unsafe { EnumWindows(Some(cb), LPARAM(&mut state as *mut State as isize)) };
+    state.found
+}
+
+fn process_cpu_100ns(pid: u32) -> Option<u64> {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    let ok = unsafe { GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user) }.is_ok();
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    if !ok {
+        return None;
+    }
+    let k = ((kernel.dwHighDateTime as u64) << 32) | (kernel.dwLowDateTime as u64);
+    let u = ((user.dwHighDateTime as u64) << 32) | (user.dwLowDateTime as u64);
+    Some(k.saturating_add(u))
+}
+
+fn terminate_pid(pid: u32) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    if let Ok(h) = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
+        unsafe {
+            let _ = TerminateProcess(h, 1);
+            let _ = CloseHandle(h);
+        }
+    }
 }
 
 /// Windows Terminal by its full path (the app alias Windows puts in the user's WindowsApps folder), `None` when it is not installed.
@@ -345,6 +629,14 @@ mod terminal_tests {
         assert_eq!(terminal_dir_args("conemu64.exe", r"C:\work"), ["-Dir", r"C:\work"]);
         assert_eq!(terminal_dir_args("wt.exe", r"C:\work"), ["-d", r"C:\work"]);
         assert!(terminal_dir_args("cmd.exe", r"C:\work").is_empty());
+    }
+
+    #[test]
+    fn join_win_args_quotes_spaces_and_trailing_backslashes() {
+        use super::join_win_args;
+        assert_eq!(join_win_args(&["-d".into(), r"D:\Code\rustyfiles".into()]), r"-d D:\Code\rustyfiles");
+        assert_eq!(join_win_args(&["-d".into(), r"C:\Program Files\App\".into()]), r#"-d "C:\Program Files\App\\""#);
+        assert_eq!(join_win_args(&[r#"say "hi""#.into()]), r#""say \"hi\"""#);
     }
 }
 

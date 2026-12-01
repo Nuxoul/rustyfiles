@@ -12,6 +12,9 @@ use crate::t;
 /// Set while "Quit" from the tray closes the windows (so closing them really exits).
 static QUITTING: AtomicBool = AtomicBool::new(false);
 static TRAY_ON: AtomicBool = AtomicBool::new(false);
+static DESKTOP_DBLCLICK_TX: parking_lot::Mutex<Option<futures::channel::mpsc::UnboundedSender<()>>> = parking_lot::Mutex::new(None);
+static EXPLORER_CATCH_TX: parking_lot::Mutex<Option<futures::channel::mpsc::UnboundedSender<rf_win::explorer_catch::Caught>>> =
+    parking_lot::Mutex::new(None);
 
 /// Operations shorter than this never notify.
 const NOTIFY_AFTER: Duration = Duration::from_secs(10);
@@ -49,13 +52,18 @@ pub fn side_process() -> bool {
 }
 
 /// Settings changed: Explorer windows that other programs open are taken over while the setting is on (issue 37). Only the file
-/// manager's own process watches (not the Dock's, DirectLook's or an Open / Save window's); a window taken over is shown by
-/// starting this program with its place, which a running copy receives.
+/// manager's own process watches (not the Dock's, DirectLook's or an Open / Save window's); a caught window is routed straight into
+/// this running process (zero subprocess cold-start latency), falling back to launching the exe only if the UI channel is not up yet.
 pub fn sync_explorer_catch(on: bool) {
-    if side_process() || std::env::args().nth(1).as_deref() == Some("--pick") {
+    if cfg!(test) || side_process() || std::env::args().nth(1).as_deref() == Some("--pick") {
         return;
     }
     rf_win::explorer_catch::set(on, |c| {
+        if let Some(tx) = EXPLORER_CATCH_TX.lock().as_ref()
+            && tx.unbounded_send(c.clone()).is_ok()
+        {
+            return;
+        }
         if let Ok(exe) = std::env::current_exe() {
             if let Err(e) = std::process::Command::new(exe).args(rf_win::explorer_catch::args_for(&c)).spawn() {
                 log::warn!("explorer catch: {e}");
@@ -64,9 +72,33 @@ pub fn sync_explorer_catch(on: bool) {
     });
 }
 
+/// Settings changed: double-clicking blank Windows desktop space triggers rustyfiles (Directory Opus "From the Desktop").
+/// Only active in the main app process (not Dock, DirectLook, Open/Save picker, or multi-instance tests).
+pub fn sync_desktop_dblclick(on: bool) {
+    #[cfg(test)]
+    {
+        let _ = on;
+        return;
+    }
+    #[cfg(not(test))]
+    {
+        if side_process()
+            || std::env::args().nth(1).as_deref() == Some("--pick")
+            || std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some()
+        {
+            return;
+        }
+        rf_win::desktop_dblclick::set(on, || {
+            if let Some(tx) = DESKTOP_DBLCLICK_TX.lock().as_ref() {
+                let _ = tx.unbounded_send(());
+            }
+        });
+    }
+}
+
 /// Settings changed: the tray icon is there exactly while background mode is on.
 pub fn sync_tray(on: bool) {
-    if side_process() {
+    if cfg!(test) || side_process() {
         return;
     }
     if TRAY_ON.swap(on, Ordering::Relaxed) == on {
@@ -97,7 +129,7 @@ pub fn tray_sign() -> String {
     format!("{}-tray", rf_win::single_instance::instance_name())
 }
 
-/// Routes tray clicks to the app (call once at startup).
+/// Routes tray clicks and desktop blank-area double-clicks to the app (call once at startup).
 pub fn init(cx: &mut App) {
     let (tx, mut rx) = futures::channel::mpsc::unbounded::<rf_win::tray::TrayEvent>();
     rf_win::tray::set_handler(move |e| {
@@ -110,21 +142,51 @@ pub fn init(cx: &mut App) {
         }
     })
     .detach();
+
+    let (dtx, mut drx) = futures::channel::mpsc::unbounded::<()>();
+    *DESKTOP_DBLCLICK_TX.lock() = Some(dtx);
+    cx.spawn(async move |cx| {
+        use futures::StreamExt;
+        while drx.next().await.is_some() {
+            cx.update(on_desktop_dblclick);
+        }
+    })
+    .detach();
+
+    let (etx, mut erx) = futures::channel::mpsc::unbounded::<rf_win::explorer_catch::Caught>();
+    *EXPLORER_CATCH_TX.lock() = Some(etx);
+    cx.spawn(async move |cx| {
+        use futures::StreamExt;
+        while let Some(caught) = erx.next().await {
+            cx.update(|cx| on_explorer_caught(caught, cx));
+        }
+    })
+    .detach();
+}
+
+fn on_explorer_caught(c: rf_win::explorer_catch::Caught, cx: &mut App) {
+    let msg = match &c.selected {
+        Some(item) if item.parent() == Some(c.folder.as_path()) => {
+            format!("{}{}", crate::workspace::SELECT_PREFIX, item.display())
+        }
+        _ => c.folder.display().to_string(),
+    };
+    crate::workspace::route_ipc(msg, cx);
+}
+
+fn on_desktop_dblclick(cx: &mut App) {
+    let prefs = cx.global::<crate::settings::Settings>();
+    let Some(action) = prefs.launch_desktop_double_click.as_launch_action() else { return };
+    let folder = prefs.launch_desktop_double_click_folder.clone();
+    crate::workspace::trigger_launch(action, &folder, cx);
 }
 
 fn on_tray(e: rf_win::tray::TrayEvent, cx: &mut App) {
     use rf_win::tray::TrayEvent;
     match e {
         TrayEvent::Open => {
-            // bring an open main window forward (not whichever window comes first: that can be a pop-up), or open one (restoring
-            // the last session)
-            let first = crate::workspace::main_windows(cx).into_iter().next();
-            match first {
-                Some(w) => {
-                    let _ = w.update(cx, |_, window, _| window.activate_window());
-                }
-                None => crate::open_main_window(None, None, None, cx),
-            }
+            let action = cx.global::<crate::settings::Settings>().taskbar_action;
+            crate::workspace::trigger_launch(action, "", cx);
         }
         TrayEvent::NewWindow => crate::open_main_window(Some(rf_core::Location::Home), None, None, cx),
         TrayEvent::Settings => {

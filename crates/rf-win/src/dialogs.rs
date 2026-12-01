@@ -82,10 +82,25 @@ pub fn starts_with_windows_as(name: &str) -> bool {
     windows_registry::CURRENT_USER.open(RUN_KEY).and_then(|k| k.get_string(name)).is_ok()
 }
 
+/// Whether the app's HKCU Run entry launches silently in the background (`--background`).
+/// Defaults to `true` when not currently registered.
+pub fn starts_with_windows_background() -> bool {
+    match windows_registry::CURRENT_USER.open(RUN_KEY).and_then(|k| k.get_string(RUN_VALUE)) {
+        Ok(cmd) => cmd.contains("--background"),
+        Err(_) => true,
+    }
+}
+
 /// The app's own entry starts it with `--background`: no window at sign-in, only what runs in the background (a user, 2026-11-30:
 /// "rustyfiles itself comes onto the screen as it starts; starting in the background would be enough").
 pub fn set_start_with_windows(exe: &Path, on: bool) -> windows::core::Result<()> {
-    set_start_with_windows_as(RUN_VALUE, exe, &["--background"], on)
+    set_start_with_windows_mode(exe, on, true)
+}
+
+/// Sets the app's HKCU Run entry with either `--background` (silent tray start) or a normal window start.
+pub fn set_start_with_windows_mode(exe: &Path, on: bool, background: bool) -> windows::core::Result<()> {
+    let args: &[&str] = if background { &["--background"] } else { &[] };
+    set_start_with_windows_as(RUN_VALUE, exe, args, on)
 }
 
 /// Run value `name` → `"exe" args…` (HKCU, no admin rights).

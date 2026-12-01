@@ -132,6 +132,54 @@ pub enum StartupPref {
     Pages,
 }
 
+/// What a launch trigger (Win+E, taskbar icon, tray icon, desktop double-click) does when a window is already open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LaunchAction {
+    /// Bring an existing window to the front (or open a new window if none is open).
+    #[default]
+    FocusOrOpen,
+    /// Open a new tab in an existing window (or open a new window if none is open).
+    NewTab,
+    /// Always open a new window.
+    NewWindow,
+}
+
+/// Whether rustyfiles intercepts the Win+E hotkey.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum WinEHook {
+    /// Follow the default file manager registration.
+    #[default]
+    Auto,
+    /// Always open rustyfiles on Win+E while running, even without Explorer replacement.
+    Always,
+    /// Never intercept Win+E (leave it to File Explorer).
+    Off,
+}
+
+/// Double-clicking blank Windows desktop space (Directory Opus "From the Desktop").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DesktopDblClick {
+    #[default]
+    Off,
+    FocusOrOpen,
+    NewTab,
+    NewWindow,
+}
+
+impl DesktopDblClick {
+    pub fn as_launch_action(self) -> Option<LaunchAction> {
+        match self {
+            DesktopDblClick::Off => None,
+            DesktopDblClick::FocusOrOpen => Some(LaunchAction::FocusOrOpen),
+            DesktopDblClick::NewTab => Some(LaunchAction::NewTab),
+            DesktopDblClick::NewWindow => Some(LaunchAction::NewWindow),
+        }
+    }
+}
+
 /// Settings → Appearance → Animations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -807,6 +855,18 @@ pub struct Settings {
     pub text_percent: u16,
     pub show_toolbar: bool,
     pub show_statusbar: bool,
+    /// The favorites bar under the navigation row: a row of folder buttons, as a browser's bookmarks bar (Directory Opus 13's
+    /// Favorites Bar). On.
+    pub show_favorites_bar: bool,
+    /// The favorites bar's buttons, in order. `None`: the defaults (`favorites_bar::defaults`), until the user changes the list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub favorites: Option<Vec<crate::workspace::favorites_bar::Favorite>>,
+    /// The navigation row's extra buttons after Refresh: Home, the sidebar and dual-pane switches and the This PC menu (as Directory
+    /// Opus' location bar). On.
+    pub nav_extra_buttons: bool,
+    /// Where the Home button (and Alt+Home) goes: a folder, or `None` for rustyfiles' Home page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home_folder: Option<PathBuf>,
 
     // ---- Layout
     /// One layout/sort for every folder (off = each folder remembers its own).
@@ -828,6 +888,10 @@ pub struct Settings {
     /// over ours. A user on Discord, 2026-11-20.
     pub show_overlays: bool,
     pub show_checkboxes: bool,
+    /// Inline expandable folders in Details view (Directory Opus 13 style). On by default.
+    pub expandable_folders: bool,
+    /// Relative proportional bars behind the Size column in Details view (DOpus 13 style).
+    pub show_size_bars: bool,
     pub single_click: ClickPref,
     pub open_folders_in_new_tab: bool,
     pub confirm_delete: DeletePref,
@@ -855,6 +919,18 @@ pub struct Settings {
     pub tab_shows_path: bool,
     /// Explorer windows that other programs open are closed and their place opened here (issue 37). Off by default.
     pub catch_explorer_windows: bool,
+    /// Whether rustyfiles intercepts Win+E (Auto = follow default file manager, Always, Off).
+    pub win_e_hook: WinEHook,
+    /// What Win+E does when a window is already open.
+    pub win_e_action: LaunchAction,
+    /// Optional folder opened by Win+E (empty = default startup / Home).
+    pub win_e_folder: String,
+    /// What clicking the taskbar icon, Start shortcut, or tray icon does when a window is already open.
+    pub taskbar_action: LaunchAction,
+    /// Action when double-clicking blank space on the Windows desktop.
+    pub launch_desktop_double_click: DesktopDblClick,
+    /// Optional folder opened when double-clicking blank Windows desktop space (empty = default startup / Home).
+    pub launch_desktop_double_click_folder: String,
     /// A theme folder's name in `<settings folder>\themes` (colours and icons, issues 93 and 94); empty: none.
     pub theme_folder: String,
     /// The terminal button on each folder's tab. Issue 119: it was in the way of clicks on narrow tabs.
@@ -1173,7 +1249,7 @@ impl Default for Settings {
             language: Lang::System,
             default_view: DefaultView::Adaptive,
             show_hidden: false,
-            preview_open: true,
+            preview_open: false,
             picker_preview_open: true,
             picker_sidebar_rail: true,
             picker_see_through: false,
@@ -1212,10 +1288,10 @@ impl Default for Settings {
             hidden_places: Vec::new(),
             accent_color: String::new(),
             open_rules: Vec::new(),
-            run_in_background: false,
+            run_in_background: true,
             show_perf_info: false,
             notify_long_ops: true,
-            auto_update: true,
+            auto_update: false,
             beta_updates: false,
             first_start_ms: 0,
             starts: 0,
@@ -1259,7 +1335,7 @@ impl Default for Settings {
             animations: AnimPref::System,
             windows_file_explorer_theme: false,
             menu_material: MenuMaterial::default(),
-            compact_window: false,
+            compact_window: true,
             compact_items: false,
             alternating_rows: false,
             tile_name_lines: 2,
@@ -1276,10 +1352,14 @@ impl Default for Settings {
             hg_saturation: HG_DEFAULT[3],
             hg_surface: HG_DEFAULT[4],
             hg_freeze_behind: false,
-            font: None,
+            font: Some("更纱黑体 UI SC".into()),
             text_percent: 100,
             show_toolbar: true,
             show_statusbar: true,
+            show_favorites_bar: true,
+            favorites: None,
+            nav_extra_buttons: true,
+            home_folder: None,
             sync_layout: false,
             default_sort: rf_core::SortKey::Name,
             default_sort_desc: false,
@@ -1292,6 +1372,8 @@ impl Default for Settings {
             show_thumbnails: true,
             show_overlays: true,
             show_checkboxes: false,
+            expandable_folders: true,
+            show_size_bars: true,
             single_click: ClickPref::Never,
             open_folders_in_new_tab: false,
             confirm_delete: DeletePref::PermanentOnly,
@@ -1300,12 +1382,18 @@ impl Default for Settings {
             fix_name_characters: true,
             rename_several_in_place: false,
             select_on_hover: false,
-            tabs_fit_names: false,
+            tabs_fit_names: true,
             list_columns_first: false,
             ctrl_wheel_layouts: false,
             recent_arrivals: true,
             tab_shows_path: false,
-            catch_explorer_windows: false,
+            catch_explorer_windows: true,
+            win_e_hook: WinEHook::Always,
+            win_e_action: LaunchAction::FocusOrOpen,
+            win_e_folder: String::new(),
+            taskbar_action: LaunchAction::FocusOrOpen,
+            launch_desktop_double_click: DesktopDblClick::FocusOrOpen,
+            launch_desktop_double_click_folder: String::new(),
             theme_folder: String::new(),
             tab_terminal_button: true,
             preview_details: true,
@@ -1328,7 +1416,7 @@ impl Default for Settings {
             thumb_cache_mb: None,
             show_libraries: false,
             sidebar_drive_space: false,
-            sidebar_tree: false,
+            sidebar_tree: true,
             sidebar_tree_follow: true,
             address_commands: true,
             address_real_names: false,
@@ -1765,6 +1853,7 @@ impl Settings {
         rf_win::accent::set_override(rf_win::accent::parse_hex(&self.accent_color));
         crate::background::sync_tray(self.run_in_background);
         crate::background::sync_explorer_catch(self.catch_explorer_windows);
+        crate::background::sync_desktop_dblclick(self.launch_desktop_double_click != DesktopDblClick::Off);
         crate::themes::set(&self.theme_folder);
         crate::quick_search::sync(self);
         // (the system's own short date and time for the "System" style and older dates, issue 59; set once)
@@ -1860,8 +1949,11 @@ pub fn apply_component_theme(cx: &mut App) {
     // The component root paints the theme background under every window; keep it clear so
     // the Mica backdrop shows through (our own surfaces bring their own fills).
     Theme::update(cx, |t| t.background = gpui_kit::transparent_black());
-    // the chosen font, else Windows 11's own typeface (optical sizes) when present
-    if let Some(f) = cx.global::<Settings>().font.clone() {
+    // the chosen font (only if actually installed on this machine), else Windows 11's own typeface when present
+    let chosen_font = cx.global::<Settings>().font.clone().filter(|f| {
+        !f.is_empty() && cx.text_system().all_font_names().iter().any(|n| n.eq_ignore_ascii_case(f))
+    });
+    if let Some(f) = chosen_font {
         Theme::update(cx, |t| t.font_family = f.into());
     } else if std::path::Path::new(r"C:\Windows\Fonts\SegUIVar.ttf").exists() {
         Theme::update(cx, |t| t.font_family = "Segoe UI Variable Text".into());
@@ -1901,6 +1993,7 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     apply_component_theme(cx);
     let icon_pack_changed = s.icon_theme != old.icon_theme || s.icon_theme_pack != old.icon_theme_pack;
     let theme_changed = s.theme != old.theme;
+    let win_e_hook = s.win_e_hook;
     std::thread::spawn(move || {
         s.save();
         // after the save, or DirectLook reads the old value (two tray icons once background mode was turned on)
@@ -1912,6 +2005,25 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     });
     // (Ferry follows its settings: started, stopped, started anew, or shown to others differently)
     crate::ferry::apply(cx);
+    if win_e_hook != old.win_e_hook {
+        crate::shell::keylayer::sync_main(cx);
+        #[cfg(not(test))]
+        if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() {
+            std::thread::spawn(move || {
+                let classes = rf_win::default_fm::CLASSES;
+                let want_reg = match win_e_hook {
+                    WinEHook::Always => true,
+                    WinEHook::Off => false,
+                    WinEHook::Auto => rf_win::default_fm::is_enabled(classes),
+                };
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Err(e) = rf_win::default_fm::set_win_e_registry(&exe.display().to_string(), want_reg, classes) {
+                        log::warn!("win+e registry: {e:#}");
+                    }
+                }
+            });
+        }
+    }
     if icon_pack_changed || theme_changed {
         // A newly installed pack must be visible without a restart, and a system-theme switch must pick the other variant.
         crate::icon_theme::clear_caches();
@@ -2286,12 +2398,11 @@ fn sync_name_index(on: bool, excluded: &[String], hard_drives: bool) {
         std::thread::spawn(rf_win::indexer::stop);
         return;
     }
-    let delay = if was == 0 { 5 } else { 0 };
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(delay));
         // extra instances (tests, the speed test's) leave it to the main one
-        // (RUSTYFILES_INDEX=1 indexes there too, for testing)
-        let extra = (std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some() || std::env::var_os("RUSTYFILES_INSTANCE").is_some()) && std::env::var_os("RUSTYFILES_INDEX").is_none();
+        // (RUSTYFILES_INDEX=1 indexes eagerly there too, for testing)
+        let eager = std::env::var_os("RUSTYFILES_INDEX").is_some();
+        let extra = (std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some() || std::env::var_os("RUSTYFILES_INSTANCE").is_some()) && !eager;
         if STATE.load(Ordering::Relaxed) != 2 || std::env::var_os("RUSTYFILES_NO_INDEX").is_some() || extra {
             return;
         }
@@ -2305,7 +2416,13 @@ fn sync_name_index(on: bool, excluded: &[String], hard_drives: bool) {
             Ok(v) => v.split(';').filter(|s| !s.is_empty()).map(std::path::PathBuf::from).collect(),
             Err(_) => rf_win::indexer::local_roots(HARD_DRIVES.load(Ordering::Relaxed)),
         };
-        rf_win::indexer::start(roots, dir);
+        // Load indexes on demand when searching (and unload when idle) so normal browsing stays around ~30 MB RAM instead of
+        // holding tens of MB of drive indexes permanently in memory.
+        if eager {
+            rf_win::indexer::start(roots, dir);
+        } else {
+            rf_win::indexer::start_lazy(roots, dir);
+        }
     });
 }
 

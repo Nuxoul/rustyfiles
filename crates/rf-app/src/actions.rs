@@ -117,6 +117,40 @@ gpui_kit::actions!(
         OrganizeFolder,
         ToggleAllGroups,
         OpenIconThemesFolder,
+        /// The favorites bar under the navigation row, shown or hidden.
+        ToggleFavoritesBar,
+        /// The open folder added to the favorites bar.
+        AddToFavoritesBar,
+        /// Inline expandable folders in Details view, enabled or disabled.
+        ToggleExpandableFolders,
+        /// Expand all top-level folders inline, or collapse all if any are expanded.
+        ToggleExpandAllFolders,
+        /// Lock or unlock the active tab so it stays pinned and cannot be accidentally closed.
+        ToggleLockTab,
+        /// Swap the left and right folders in a dual-pane tab.
+        SwapPanes,
+        /// Keep left and right panes navigating in lockstep across matching subfolders.
+        ToggleNavLock,
+        /// Cycle DOpus 13 Flat View (Off -> Mixed -> Files Only -> Off).
+        ToggleFlatView,
+        /// Toggle Flat View (Mixed: files and subfolders).
+        FlatViewMixed,
+        /// Toggle Flat View (Files Only: omit folder rows).
+        FlatViewFilesOnly,
+        /// Select all items matching the extension of the selected/focused item.
+        SelectSameExtension,
+        /// Open dialog to select/deselect items by wildcard or regex pattern.
+        SelectByPattern,
+        /// Paste clipboard image (PNG/DIB) or text directly into a new timestamped file.
+        PasteAsFile,
+        /// Export selected or visible file list to clipboard or TXT/CSV file.
+        ExportFileList,
+        /// Batch edit Modified/Created timestamps of selected items.
+        EditTimestamps,
+        /// Open the DOpus 13 style Folder Compare & Synchronize overlay tool.
+        OpenSyncTool,
+        /// Open the DOpus 13 style Duplicate File Finder overlay tool.
+        OpenDupFinder,
     ]
 );
 
@@ -188,6 +222,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-x", CutItems, f),
         KeyBinding::new("ctrl-v", PasteItems, f),
         KeyBinding::new("ctrl-shift-v", PasteIntoSelected, f),
+        KeyBinding::new("ctrl-alt-v", PasteAsFile, f),
+        KeyBinding::new("ctrl-alt-m", SelectByPattern, f),
         // the old Windows chords, as in Explorer, Total Commander and FAR (a discussion of 2026-11-30)
         KeyBinding::new("ctrl-insert", CopyItems, f),
         KeyBinding::new("shift-insert", PasteItems, f),
@@ -215,12 +251,17 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-z", Undo, f),
         KeyBinding::new("alt-p", TogglePreview, None),
         KeyBinding::new("ctrl-b", ToggleSidebar, None),
+        KeyBinding::new("ctrl-alt-b", ToggleFavoritesBar, None),
         KeyBinding::new("ctrl-shift-b", ToggleToolbar, None),
         KeyBinding::new("ctrl-y", Redo, f),
         KeyBinding::new("ctrl-shift-k", DuplicateTab, None),
         KeyBinding::new("ctrl-alt-c", CopyPathQuoted, f),
         KeyBinding::new("ctrl-alt-t", ToggleTheme, None),
         KeyBinding::new("ctrl-shift-d", ToggleDualPane, None),
+        KeyBinding::new("ctrl-shift-u", SwapPanes, None),
+        KeyBinding::new("ctrl-alt-l", ToggleNavLock, None),
+        KeyBinding::new("ctrl-alt-y", OpenSyncTool, None),
+        KeyBinding::new("ctrl-alt-f", OpenDupFinder, None),
         KeyBinding::new("f6", SwitchPane, None),
         KeyBinding::new("ctrl-shift-p", ToggleCommandPalette, None),
         KeyBinding::new("ctrl-alt-shift-r", RestartApp, None),
@@ -234,6 +275,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-space", ToggleSelection, f),
         // every group folded, or every group open again (issue 181)
         KeyBinding::new("ctrl-shift-g", ToggleAllGroups, f),
+        KeyBinding::new("ctrl-alt-e", ToggleExpandAllFolders, f),
+        KeyBinding::new("ctrl-shift-f", ToggleFlatView, f),
         KeyBinding::new("f11", ToggleFullscreen, None),
         KeyBinding::new("ctrl-=", ZoomIn, f),
         KeyBinding::new("ctrl-+", ZoomIn, f),
