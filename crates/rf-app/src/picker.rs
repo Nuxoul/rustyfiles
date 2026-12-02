@@ -15,6 +15,7 @@ use gpui_kit::*;
 use rf_core::Location;
 use rustyfiles_dialog::proto::{Mode, Request, Response, first_ext, read_msg, write_msg};
 
+use crate::folder_view::FolderView;
 use crate::t;
 use crate::theme::{self, Palette};
 use crate::workspace::Workspace;
@@ -82,8 +83,23 @@ impl Drop for PickSession {
     }
 }
 
+/// Whether `pipe` is a dialog's pipe as the dialog DLL names it: `\\.\pipe\rustyfiles-pick-` and then only letters, digits and dashes.
+/// Anything else is not opened (a private security report: `--pick \\host\share\x` opened a file on another PC, sending it this user's
+/// credentials, and any local path could be opened).
+fn is_pick_pipe(pipe: &str) -> bool {
+    const PREFIX: &str = r"\\.\pipe\rustyfiles-pick-";
+    pipe.len() > PREFIX.len()
+        && pipe.len() < 200
+        && pipe[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+        && pipe[PREFIX.len()..].chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
 /// `--pick <pipe>` (or the same message from a second launch): read the request, open the window.
 pub fn begin(pipe: String, cx: &mut App) {
+    if !is_pick_pipe(&pipe) {
+        log::warn!("picker request: not a dialog's pipe, ignored: {pipe:?}");
+        return;
+    }
     let task = cx.background_spawn(async move {
         let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&pipe)?;
         let req: Request = read_msg(&mut f)?;
@@ -270,6 +286,15 @@ fn picker_size_for(kept: Option<[u16; 2]>, screen: Size<Pixels>) -> Size<Pixels>
 
 #[cfg(test)]
 mod size_tests {
+    #[test]
+    fn only_a_dialogs_pipe_is_opened() {
+        assert!(super::is_pick_pipe(r"\\.\pipe\rustyfiles-pick-1234-0-0123456789abcdef0123456789abcdef"));
+        assert!(!super::is_pick_pipe(r"\\host\share\x"));
+        assert!(!super::is_pick_pipe(r"C:\Users\me\secret.txt"));
+        assert!(!super::is_pick_pipe(r"\\.\pipe\rustyfiles-pick-..\x"));
+        assert!(!super::is_pick_pipe(r"\\.\pipe\other"));
+    }
+
     // (not `super::*`: GPUI's own `test` attribute would come with it)
     use super::picker_size_for;
     use gpui_kit::{px, size};
@@ -326,6 +351,12 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
         if owner != 0 {
             // stays above the app that asked, like its own dialog would
             rf_win::window::set_owner(hwnd, owner);
+        }
+        if owner != 0 && rf_win::window::owner_chain_topmost(owner) {
+            // the app's window is "always on top" (Prism's Download File dialog): a normal window, however far forward, stays under
+            // it. Windows' own dialog would be topmost with its owner, so ours is too (it goes away with the picker).
+            let _ = rf_win::window::set_topmost(hwnd, true);
+            dialog_log("app picker: owner is always on top, picker made topmost");
         }
         rf_win::window::bring_to_front(hwnd);
         if owner != 0 {
@@ -408,7 +439,7 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
             cx.background_executor().timer(std::time::Duration::from_millis(ms)).await;
             waited += ms;
             let hwnd = shown_hwnd.get();
-            if hwnd == 0 || rf_win::window::is_foreground(hwnd) {
+            if !should_retry_picker_front(hwnd, rf_win::window::foreground(), rf_win::window::app_in_front()) {
                 break;
             }
             log::info!("picker: not in front after {ms} ms, bringing it forward");
@@ -435,8 +466,9 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
                 break;
             }
             // For the first seconds, whoever puts the app back over the picker (the app's own
-            // activation, a late show) is answered: the picker goes back above it.
-            if owner != 0 && t <= 3_000 && rf_win::window::is_above(hwnd, owner) == Some(false) {
+            // activation, a late show) is answered: the picker goes back above it — unless another
+            // window of ours (such as a newly opened main window, issue 658) now holds the front.
+            if owner != 0 && t <= 3_000 && !rf_win::window::app_in_front() && rf_win::window::is_above(hwnd, owner) == Some(false) {
                 dialog_log(&format!("app picker at {t} ms: under its owner again, raised"));
                 raise_off_thread(hwnd);
             }
@@ -455,6 +487,27 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// Whether the picker's startup retry loop should keep pulling the dialog back to the front.
+/// Stops once the picker itself or another window of our own process (such as a newly opened
+/// RustyFiles window from "Open in New Window", issue 658) already holds the foreground.
+fn should_retry_picker_front(picker_hwnd: isize, front_hwnd: isize, front_is_our_app: bool) -> bool {
+    picker_hwnd != 0 && front_hwnd != picker_hwnd && !front_is_our_app
+}
+
+#[cfg(test)]
+mod front_retry_tests {
+    use super::should_retry_picker_front;
+
+    #[test]
+    fn stops_retrying_once_picker_or_another_rustyfiles_window_is_in_front() {
+        assert!(!should_retry_picker_front(0, 100, false), "invalid picker hwnd");
+        assert!(!should_retry_picker_front(42, 42, true), "picker itself is foreground");
+        assert!(!should_retry_picker_front(42, 99, true), "another RustyFiles window is foreground");
+        assert!(should_retry_picker_front(42, 99, false), "host app or another app is foreground");
+        assert!(should_retry_picker_front(42, 0, false), "nothing is foreground");
+    }
 }
 
 /// Raises the picker above its owner on a short-lived thread: the owner moves with it, and a
@@ -683,31 +736,87 @@ pub(crate) fn accept(ws: &mut Workspace, window: &mut Window, cx: &mut Context<W
                 }
             }
             if target.exists() && s.req.overwrite_prompt {
-                let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let ws_handle = cx.entity().downgrade();
-                let t2 = target.clone();
-                crate::prompt::show(
-                    format!("{name} {}", t!("zaten var.")),
-                    Some(t!("Değiştirmek istiyor musunuz?").to_string()),
-                    None,
-                    vec![
-                        crate::prompt::Button::new(t!("Değiştir"), crate::prompt::Kind::Primary, move |_, window, cx| {
-                            if let Some(ws) = ws_handle.upgrade() {
-                                let p = t2.clone();
-                                ws.update(cx, |ws, _| finish(ws, vec![p], window));
-                            }
-                            Ok(())
-                        }),
-                        crate::prompt::Button::cancel(),
-                    ],
-                    window,
-                    cx,
-                );
+                confirm_overwrite(target, window, cx);
                 return;
             }
             finish(ws, vec![target], window);
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AddressFileAction {
+    Finish(PathBuf),
+    ConfirmOverwrite { target: PathBuf, parent: Option<PathBuf>, name: String },
+    Navigate(PathBuf),
+}
+
+pub(crate) fn address_file_action(mode: Mode, overwrite_prompt: bool, path: PathBuf) -> AddressFileAction {
+    match mode {
+        Mode::Open => AddressFileAction::Finish(path),
+        Mode::Save if !overwrite_prompt => AddressFileAction::Finish(path),
+        Mode::Save => AddressFileAction::ConfirmOverwrite {
+            parent: path.parent().map(Path::to_path_buf),
+            name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            target: path,
+        },
+        Mode::Folder => AddressFileAction::Navigate(path.parent().map(Path::to_path_buf).unwrap_or(path)),
+    }
+}
+
+pub(crate) fn pick_address_file(ws: &mut Workspace, tab: Entity<FolderView>, path: PathBuf, window: &mut Window, cx: &mut Context<Workspace>) {
+    let Some(s) = ws.picker() else { return };
+    match address_file_action(s.req.mode, s.req.overwrite_prompt, path) {
+        AddressFileAction::Finish(target) => finish(ws, vec![target], window),
+        AddressFileAction::ConfirmOverwrite { target, parent, name } => {
+            if let Some(parent) = parent {
+                let same_dir = tab.read(cx).current_dir().is_some_and(|d| d.as_os_str().eq_ignore_ascii_case(parent.as_os_str()));
+                if same_dir {
+                    if !name.is_empty() {
+                        tab.update(cx, |v, cx| v.select_now(name.clone(), cx));
+                    }
+                } else {
+                    if !name.is_empty() {
+                        tab.update(cx, |v, _| v.set_reselect(name.clone()));
+                    }
+                    tab.update(cx, |v, cx| v.navigate(Location::Path(parent), cx));
+                }
+            }
+            s.touched.set(true);
+            *s.last_selection.borrow_mut() = vec![target.clone()];
+            s.name.update(cx, |st, cx| st.set_value(name, window, cx));
+            confirm_overwrite(target, window, cx);
+        }
+        AddressFileAction::Navigate(dir) => {
+            tab.update(cx, |v, cx| v.navigate(Location::Path(dir), cx));
+            if ws.active_view() == tab {
+                ws.focus_active(window, cx);
+            }
+        }
+    }
+}
+
+fn confirm_overwrite(target: PathBuf, window: &mut Window, cx: &mut Context<Workspace>) {
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let ws_handle = cx.entity().downgrade();
+    let t2 = target.clone();
+    crate::prompt::show(
+        format!("{name} {}", t!("zaten var.")),
+        Some(t!("Değiştirmek istiyor musunuz?").to_string()),
+        None,
+        vec![
+            crate::prompt::Button::new(t!("Değiştir"), crate::prompt::Kind::Primary, move |_, window, cx| {
+                if let Some(ws) = ws_handle.upgrade() {
+                    let p = t2.clone();
+                    ws.update(cx, |ws, _| finish(ws, vec![p], window));
+                }
+                Ok(())
+            }),
+            crate::prompt::Button::cancel(),
+        ],
+        window,
+        cx,
+    );
 }
 
 fn tell(msg: &str, window: &mut Window, cx: &mut App) {
@@ -865,6 +974,30 @@ mod tests {
         assert_eq!(resolve(Some(Path::new(r"C:\a")), "b.txt"), Some(PathBuf::from(r"C:\a\b.txt")));
         assert_eq!(resolve(None, r"D:\x.txt"), Some(PathBuf::from(r"D:\x.txt")));
         assert_eq!(resolve(None, "x.txt"), None);
+    }
+
+    #[test]
+    fn address_file_action_handles_open_save_and_folder_modes() {
+        use super::{AddressFileAction, address_file_action};
+        use rustyfiles_dialog::proto::Mode;
+
+        let xpi = PathBuf::from(r"C:\Users\tb\Documents\firefox-extensions\Picket Domain Router-2.0.3.xpi");
+        let zip = PathBuf::from(r"C:\Users\tb\archive.zip");
+        assert_eq!(address_file_action(Mode::Open, true, xpi.clone()), AddressFileAction::Finish(xpi.clone()));
+        assert_eq!(address_file_action(Mode::Open, false, zip.clone()), AddressFileAction::Finish(zip));
+        assert_eq!(address_file_action(Mode::Save, false, xpi.clone()), AddressFileAction::Finish(xpi.clone()));
+        assert_eq!(
+            address_file_action(Mode::Save, true, xpi.clone()),
+            AddressFileAction::ConfirmOverwrite {
+                target: xpi.clone(),
+                parent: Some(PathBuf::from(r"C:\Users\tb\Documents\firefox-extensions")),
+                name: "Picket Domain Router-2.0.3.xpi".into(),
+            }
+        );
+        assert_eq!(
+            address_file_action(Mode::Folder, false, xpi),
+            AddressFileAction::Navigate(PathBuf::from(r"C:\Users\tb\Documents\firefox-extensions"))
+        );
     }
 }
 

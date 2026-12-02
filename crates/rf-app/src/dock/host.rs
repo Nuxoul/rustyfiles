@@ -1193,7 +1193,7 @@ fn panel_is_hit(panel_on: MonId, home_moved: bool, moved: &[MonId]) -> bool {
 fn open_dock(d: &monitors::Display, cx: &mut App) {
     let Some(host) = cx.try_global::<Host>() else { return };
     let id = MonId(host.next_id);
-    let lines = rf_win::dock::clock::system_lines();
+    let lines = rf_win::dock::clock::system_lines(super::right::clock_seconds_on(cx));
     let widths = Widths { left: plan::left_width_secondary(Search::Field), middle: plan::middle_width_at_rest(2, 0), right: plan::right_width_secondary(plan::clock_width(&lines), true) };
     let mut dock = Dock {
         id,
@@ -1529,7 +1529,7 @@ fn hidden_for_fullscreen(told: bool, peek_until: Option<Instant>, now: Instant) 
 }
 
 /// The Windows key over a full-screen program (a game): the active monitor's dock comes back up, so that the Start panel has its
-/// island to sit above and grow from. The user: "oyundayken windows tuşuna basınca hala normal başlat açılıyor bizimki değil".
+/// island to sit above and grow from. 
 ///
 /// Until now our panels never opened over a full-screen program, and the keyboard layer left the Windows key to Windows there. Now
 /// the tap is ours there too, and this is the other half: the dock counts as not hidden for a moment ([`PEEK_FOR`]). In that time the
@@ -1743,6 +1743,10 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
             right.update(cx, |v, cx| v.drives_changed(cx));
         }
     }
+    // the clock's seconds (each island looks at the setting itself and does nothing when it is as before)
+    for right in right_islands(cx) {
+        right.update(cx, |v, cx| v.clock_setting_changed(cx));
+    }
     // The parts follow the one dock switch and their own values (`parts.rs`). The same order as at start-up, and its mirror on the way
     // out: Explorer's taskbar is hidden LAST (after the tray window and the keyboard hook that make up for it exist) and given back
     // FIRST (before they are taken down). The switch itself going off ends the dock process (`shutdown`); this is for a part whose own
@@ -1944,7 +1948,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     let env = Env::read_sized(scale, size);
     cx.set_global(env);
 
-    let lines = rf_win::dock::clock::system_lines();
+    let lines = rf_win::dock::clock::system_lines(super::right::clock_seconds_on(cx));
     let widths = Widths { left: plan::left_width(None), middle: plan::middle_width_at_rest(2, 0), right: plan::right_width(&lines) };
     let geo = geo_for(&monitor, area, widths, size, prefs.side_tall);
 
@@ -2290,7 +2294,7 @@ mod tests {
     #[test]
     fn a_dock_on_every_monitor_is_on_by_default_and_the_apps_are_on_every_dock() {
         let d = Prefs::of(&Settings::default());
-        assert!(d.all_monitors, "the user asked for it: on by default");
+        assert!(d.all_monitors, "on by default");
         assert_eq!(d.apps_where, crate::settings::DockAppsWhere::All);
         assert_eq!(d.apps_where.rule(), rf_win::dock::monitors::AppsWhere::Everywhere);
         assert_eq!(crate::settings::DockAppsWhere::Window.rule(), rf_win::dock::monitors::AppsWhere::WindowMonitor);

@@ -238,9 +238,21 @@ fn refused<'a>(args: impl Iterator<Item = &'a OsStr>) -> Option<String> {
     None
 }
 
-/// A text no shell does anything with, inside double quotes or (its spaces and brackets aside) outside them.
+/// A text no shell does anything with, inside double quotes or (its spaces aside) outside them. `%` only in our own `--format=` texts;
+/// brackets only there or in a text that is quoted (it has a space: "Program Files (x86)"); `~` and `#` not at its start, where a shell
+/// takes them for a home folder and a comment, unless it is quoted. A batch file expands `%NAME%` even inside quotes (a private security
+/// report: a folder or branch name out of a repository is an argument too).
 fn is_plain(arg: &str) -> bool {
-    !arg.ends_with('\\') && arg.chars().all(|c| c.is_alphanumeric() || r" -_./\:=,+@%()~#".contains(c))
+    let ours = arg.starts_with("--format=");
+    let quoted = arg.contains(' ');
+    !arg.ends_with('\\')
+        && arg.char_indices().all(|(i, c)| {
+            c.is_alphanumeric()
+                || r" -_./\:=,+@".contains(c)
+                || (ours && "%()".contains(c))
+                || (quoted && "()~#".contains(c))
+                || (i > 0 && "~#".contains(c))
+        })
 }
 
 /// `key=value` after `-c`. Narrower than [`is_plain`]: these switch off the programs a repository's filters name, so nothing may

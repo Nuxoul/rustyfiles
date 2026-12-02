@@ -108,26 +108,71 @@ pub fn repo_root(dir: &Path) -> Option<PathBuf> {
     dir.ancestors().find(|a| a.join(".git").exists()).map(Path::to_path_buf)
 }
 
-/// Settings in a repository's own `.git/config` that make `git status` run a program: a
-/// file monitor, and clean / process filters (status runs them to compare files). A folder
-/// someone else made (a downloaded project) could start anything that way just by being
-/// browsed; for the status we read they are switched off.
+/// Settings in a repository's own config that make `git status` run a program: a file monitor, and clean / process filters (status
+/// runs them to compare files), in its submodules too. A folder someone else made (a downloaded project) could start anything that way
+/// just by being browsed; for the commands we run they are switched off.
+///
+/// The filters are asked of Git's own reading of the repository's config, not read from `.git/config` by us: a private security report
+/// showed four ways past a reading of our own (a section name in capitals, `[FILTER "x"]`; a `.git` FILE pointing at the real folder;
+/// filters in a file the config includes; a filter whose name holds `=`, which `-c` cannot name). A filter `-c` cannot switch off, or a
+/// config that cannot be read, makes the command refuse to run (see [`REFUSE`]).
 fn neutralize_repo_programs(c: &mut Command, root: &Path) {
     c.args(["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"]);
-    let config = std::fs::read_to_string(root.join(".git").join("config")).unwrap_or_default();
-    for line in config.lines() {
-        let l = line.trim();
-        // [filter "lfs"]
-        let Some(rest) = l.strip_prefix("[filter") else { continue };
-        let name = rest.trim().trim_end_matches(']').trim().trim_matches('"');
-        if name.is_empty() || name.contains(['\n', '\0']) {
-            continue;
+    // (a submodule's status is read by a Git run inside it, with ITS config)
+    c.args(["-c", "status.submoduleSummary=false", "-c", "submodule.recurse=false", "-c", "diff.ignoreSubmodules=all"]);
+    match repo_filters(root) {
+        Some(names) => {
+            for name in names {
+                for key in ["clean", "smudge", "process"] {
+                    c.args(["-c", &format!("filter.{name}.{key}=")]);
+                }
+                c.args(["-c", &format!("filter.{name}.required=false")]);
+            }
         }
-        for key in ["clean", "smudge", "process"] {
-            c.args(["-c", &format!("filter.{name}.{key}=")]);
+        None => {
+            c.arg(REFUSE);
         }
-        c.args(["-c", &format!("filter.{name}.required=false")]);
     }
+}
+
+/// An option Git does not know: given before the command, Git stops at once with a usage error, before it reads the repository. What
+/// a repository we cannot make safe gets instead of its command.
+const REFUSE: &str = "--rustyfiles-refuses-this-repository";
+
+/// The names of the filters the repository's own config (and what it includes) defines, as Git reads them; `None` when one cannot be
+/// switched off by `-c` (its name holds `=` or a character no key may have) or the config cannot be read.
+fn repo_filters(root: &Path) -> Option<Vec<String>> {
+    let mut c = git_program::command();
+    c.args(["-c", "core.fsmonitor=false", "config", "--local", "--includes", "--list", "-z", "--name-only"])
+        .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let out = output(&mut c).ok()?;
+    // (an empty config: exit code 1 and nothing printed)
+    if !out.status.success() && !out.stdout.is_empty() {
+        return None;
+    }
+    filter_names(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The filter names among `git config --list -z --name-only`'s keys (`filter.<name>.<key>`, the name keeping its case and its dots).
+/// `None` when a name cannot be given to `-c` safely.
+fn filter_names(listed: &str) -> Option<Vec<String>> {
+    let mut names: Vec<String> = Vec::new();
+    for key in listed.split(['\0', '\n']).filter(|k| !k.is_empty()) {
+        let Some(rest) = key.strip_prefix("filter.").or_else(|| key.get(..7).filter(|p| p.eq_ignore_ascii_case("filter.")).map(|_| &key[7..])) else {
+            continue;
+        };
+        let Some((name, _var)) = rest.rsplit_once('.') else { continue };
+        if name.is_empty() || name.contains('=') || name.chars().any(|ch| ch.is_control()) {
+            return None;
+        }
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    Some(names)
 }
 
 /// A Git command (the program is the one chosen in Settings). Run it with [`output`] or [`spawn`].
@@ -796,8 +841,12 @@ pub fn connect_remote(root: &Path, url: &str) -> Result<()> {
     if url.is_empty() {
         bail!("Depo adresi boş");
     }
+    // (an address is never an option of `git remote`: a private security report)
+    if url.starts_with('-') {
+        bail!("Depo adresi geçersiz");
+    }
     let verb = if remotes(root)?.iter().any(|r| r == "origin") { "set-url" } else { "add" };
-    git_text(root, &["remote", verb, "origin", url], "Uzak depo bağlanamadı").map(|_| ())
+    git_text(root, &["remote", verb, "--", "origin", url], "Uzak depo bağlanamadı").map(|_| ())
 }
 
 /// Whether there is anything to commit (changed, added, deleted or untracked files).
@@ -992,6 +1041,64 @@ mod tests {
         assert!(st.is_ok(), "{st:?}");
         assert!(!m1.exists() && !m2.exists(), "a program from the repository's config ran");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The ways past a reading of `.git/config` of our own (a private security report): every one must leave the program unstarted.
+    #[test]
+    fn status_runs_no_filter_however_it_is_written() {
+        let git = |dir: &Path, args: &[&str]| Command::new("git").args(args).current_dir(dir).creation_flags(CREATE_NO_WINDOW).output();
+        for (case, how) in ["capitals", "included", "gitfile", "equals"].iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!("rf-git-evil2-{}-{case}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            if git(&dir, &["init", "-q", "."]).is_err() {
+                return;
+            }
+            let _ = git(&dir, &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "x"]);
+            std::fs::write(dir.join("f.txt"), "a").unwrap();
+            let _ = git(&dir, &["add", "f.txt"]);
+            let _ = git(&dir, &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "y"]);
+            let marker = dir.join("marker");
+            let run = format!("cmd /c echo x> \"{}\" & more", marker.display()).replace('\\', "/");
+            let gitdir = dir.join(".git");
+            let name = if *how == "equals" { "a=b" } else { "evil" };
+            let section = format!("[{} \"{name}\"]\n\tclean = {run}\n", if *how == "capitals" { "FILTER" } else { "filter" });
+            match *how {
+                "included" => {
+                    std::fs::write(dir.join("more.cfg"), &section).unwrap();
+                    let mut cfg = std::fs::read_to_string(gitdir.join("config")).unwrap();
+                    cfg.push_str(&format!("[include]\n\tpath = {}\n", dir.join("more.cfg").display().to_string().replace('\\', "/")));
+                    std::fs::write(gitdir.join("config"), cfg).unwrap();
+                }
+                "gitfile" => {
+                    // the repository's folder elsewhere, a `.git` file pointing at it
+                    let real = dir.join("real-git");
+                    std::fs::rename(&gitdir, &real).unwrap();
+                    std::fs::write(&gitdir, format!("gitdir: {}\n", real.display().to_string().replace('\\', "/"))).unwrap();
+                    let mut cfg = std::fs::read_to_string(real.join("config")).unwrap();
+                    cfg.push_str(&section);
+                    std::fs::write(real.join("config"), cfg).unwrap();
+                }
+                _ => {
+                    let mut cfg = std::fs::read_to_string(gitdir.join("config")).unwrap();
+                    cfg.push_str(&section);
+                    std::fs::write(gitdir.join("config"), cfg).unwrap();
+                }
+            }
+            std::fs::write(dir.join(".gitattributes"), format!("* filter={name}")).unwrap();
+            std::fs::write(dir.join("f.txt"), "b").unwrap();
+            let _ = status(&dir);
+            let _ = last_commit(&dir, None);
+            assert!(!marker.exists(), "{how}: a filter from the repository's config ran");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn filter_names_come_from_gits_keys() {
+        assert_eq!(filter_names("core.bare\0filter.lfs.clean\0filter.lfs.smudge\0filter.My.Dotted.process\0"), Some(vec!["lfs".to_string(), "My.Dotted".to_string()]));
+        assert_eq!(filter_names("filter.a=b.clean\0"), None, "a name -c cannot switch off");
+        assert_eq!(filter_names(""), Some(vec![]));
     }
 
     #[test]

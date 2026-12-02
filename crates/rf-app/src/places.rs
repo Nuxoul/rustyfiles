@@ -6,7 +6,69 @@ use gpui_kit::assets::IconName as L;
 use gpui_kit::*;
 use rf_win::{Drive, DriveKind, KnownFolder};
 
+/// The pictures a folder of the Drives section can have instead of the folder's (issue 408): key, picture, name.
+pub const DRIVE_PLACE_ICONS: [(&str, gpui_kit::assets::IconName, &str); 11] = {
+    use gpui_kit::assets::IconName as L;
+    [
+        ("folder", L::Folder, "Klasör"),
+        ("drive", L::HardDrive, "Disk"),
+        ("server", L::Server, "Sunucu"),
+        ("cloud", L::Cloud, "Bulut"),
+        ("usb", L::Usb, "USB"),
+        ("music", L::Music, "Müzik"),
+        ("image", L::Image, "Resimler"),
+        ("camera", L::Camera, "Kamera"),
+        ("code", L::Code, "Kod"),
+        ("home", L::House, "Ev"),
+        ("star", L::Star, "Yıldız"),
+    ]
+};
+
+/// The picture chosen for a folder of the Drives section, when one is.
+pub fn drive_place_icon(path: &std::path::Path, cx: &gpui_kit::App) -> Option<gpui_kit::assets::IconName> {
+    let key = cx.global::<crate::settings::Settings>().drive_place_icons.iter().find(|(p, _)| p == path).map(|(_, k)| k.clone())?;
+    DRIVE_PLACE_ICONS.iter().find(|(k, _, _)| *k == key).map(|(_, icon, _)| *icon)
+}
+
+/// Gives a folder of the Drives section the picture `key` ("folder": its own again).
+pub fn set_drive_place_icon(path: std::path::PathBuf, key: &'static str, cx: &mut gpui_kit::App) {
+    crate::settings::update(cx, move |s| {
+        s.drive_place_icons.retain(|(p, _)| *p != path);
+        if key != "folder" {
+            s.drive_place_icons.push((path, key.to_string()));
+        }
+    });
+}
+
 /// Drive display name with the generic fallback labels translated ("Yerel Disk (C:)").
+/// The names pinned folders are shown with: a name two or more of them share gets its parent folder after it ("work (Clients)",
+/// "work (Projects)"), so that each says where it is (a Discord report: two pins named "work" could not be told apart).
+pub fn pin_labels(pins: &[(String, &std::path::Path)]) -> Vec<String> {
+    pins.iter()
+        .map(|(title, path)| {
+            let shared = pins.iter().filter(|(t, _)| t == title).count() > 1;
+            match path.parent().and_then(|p| p.file_name()).filter(|_| shared) {
+                Some(parent) => format!("{title} ({})", parent.to_string_lossy()),
+                None => title.clone(),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod pin_label_tests {
+    use std::path::Path;
+
+    #[test]
+    fn only_names_shared_by_two_pins_get_their_parent() {
+        let pins = [("work".to_string(), Path::new(r"C:\Clients\work")), ("work".to_string(), Path::new(r"D:\Projects\work")), ("Music".to_string(), Path::new(r"C:\Users\a\Music"))];
+        assert_eq!(super::pin_labels(&pins), ["work (Clients)", "work (Projects)", "Music"]);
+        // a drive's root has no parent to name
+        let roots = [("D:".to_string(), Path::new(r"D:\")), ("D:".to_string(), Path::new(r"D:\"))];
+        assert_eq!(super::pin_labels(&roots), ["D:", "D:"]);
+    }
+}
+
 pub fn drive_name(d: &Drive) -> String {
     if d.label.is_empty() {
         let kind = match d.kind {
@@ -625,8 +687,7 @@ pub fn drive_icon(d: &Drive) -> L {
 /// The user's pins after `from` was deleted (`to` None) or moved or renamed to `to`: a pin on `from` or inside it goes, or follows it.
 /// `None` when no pin is touched.
 ///
-/// WHY (the owner, trying 0.8.8's sidebar menu on 2026-11-17: "sidebarda siliyorum. dosya siliniyor ama sidebarda görünmeye devam
-/// ediyor"): the pins are a list in the settings, and deleting or renaming the folder did not touch it.
+/// WHY (a deleted folder stayed in the sidebar): the pins are a list in the settings, and deleting or renaming the folder did not touch it.
 pub fn pins_after(pins: &[std::path::PathBuf], from: &std::path::Path, to: Option<&std::path::Path>) -> Option<Vec<std::path::PathBuf>> {
     let touched = |p: &std::path::PathBuf| p.starts_with(from);
     if !pins.iter().any(touched) {

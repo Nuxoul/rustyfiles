@@ -38,14 +38,34 @@ pub(crate) fn parse(path: &Path) -> anyhow::Result<Pidl> {
 }
 
 /// Shell data object for items that share one parent folder.
+///
+/// The folder is bound once and each item is parsed by its name inside it. Parsing each full path from the desktop down
+/// (`SHParseDisplayName`) took 1.5 ms an item: 30 s for 20,000 files (issue 674: 38,000 pictures froze the window for seconds and
+/// the drag never began, the button was let go before it was ready). Where an item can't be parsed by its name (a shell namespace
+/// that only knows full paths), its full path is parsed as before.
 pub fn data_object(items: &[PathBuf]) -> anyhow::Result<IDataObject> {
+    use windows::Win32::UI::Shell::{IShellFolder, SHGetDesktopFolder};
     anyhow::ensure!(!items.is_empty(), "no items");
     let parent = items[0].parent().ok_or_else(|| anyhow::anyhow!("no parent"))?;
     let folder = parse(parent)?;
     // Same-folder items only (child pidls are relative to `folder`).
     let items: Vec<&PathBuf> = items.iter().filter(|p| p.parent() == Some(parent)).collect();
-    let abs: Vec<Pidl> = items.iter().map(|p| parse(p)).collect::<anyhow::Result<_>>()?;
-    let children: Vec<*const ITEMIDLIST> = abs.iter().map(|p| unsafe { ILFindLastID(p.0) as *const _ }).collect();
+    let shell_folder: Option<IShellFolder> = unsafe { SHGetDesktopFolder().and_then(|d| d.BindToObject(folder.0, None)).ok() };
+    // (each kept whole: relative ones are the child itself, full ones give their last part)
+    let mut kept: Vec<(Pidl, bool)> = Vec::with_capacity(items.len());
+    for p in &items {
+        let by_name = shell_folder.as_ref().zip(p.file_name()).and_then(|(sf, name)| {
+            let w: Vec<u16> = name.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+            let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
+            unsafe { sf.ParseDisplayName(HWND::default(), None, PCWSTR(w.as_ptr()), None, &mut child, std::ptr::null_mut()) }.ok()?;
+            (!child.is_null()).then_some(Pidl(child))
+        });
+        kept.push(match by_name {
+            Some(c) => (c, true),
+            None => (parse(p)?, false),
+        });
+    }
+    let children: Vec<*const ITEMIDLIST> = kept.iter().map(|(p, relative)| if *relative { p.0 as *const _ } else { unsafe { ILFindLastID(p.0) as *const _ } }).collect();
     Ok(unsafe { SHCreateDataObject(Some(folder.0), Some(&children), None)? })
 }
 
