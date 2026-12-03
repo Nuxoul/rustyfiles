@@ -3,7 +3,7 @@
 //! no menu of ours at all (issue 628: "I can't copy path with mouse but works with keyboard"; a Discord request for the rename box).
 
 use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{Copy, Cut, Input, InputState, Paste, SelectAll};
+use gpui_kit::component::input::{Copy, Cut, Input, InputState, Paste, SelectAll, Textarea, TextareaState};
 use gpui_kit::*;
 
 use crate::fluent_menu::{Item, Menu, MenuIcon};
@@ -13,8 +13,17 @@ use crate::t;
 pub fn input(state: &Entity<InputState>) -> Input {
     let st = state.clone();
     Input::new(state).context_menu(move |nothing, window, cx| {
-        show(&st, window, cx);
+        show_input(&st, window, cx);
         // (the kit shows nothing for an empty menu: ours is the one on the screen)
+        nothing
+    })
+}
+
+/// `Textarea::new(state)` with our right-click menu instead of the kit's.
+pub fn textarea(state: &Entity<TextareaState>) -> Textarea {
+    let st = state.clone();
+    Textarea::new(state).context_menu(move |nothing, window, cx| {
+        show_textarea(&st, window, cx);
         nothing
     })
 }
@@ -25,18 +34,40 @@ fn offers(editable: bool, masked: bool, selected: bool) -> (bool, bool, bool) {
     (copy && editable, copy, editable)
 }
 
-fn show(state: &Entity<InputState>, window: &mut Window, cx: &mut App) {
+fn show_input(state: &Entity<InputState>, window: &mut Window, cx: &mut App) {
     let (editable, masked, selected) = {
         let s = state.read(cx);
         let p = s.presentation();
         (p.is_editable(), p.is_masked(), !s.selected_range().is_empty())
     };
+    let st = state.clone();
+    show_menu(editable, masked, selected, move |window, cx| st.update(cx, |s, cx| s.focus(window, cx)), window, cx);
+}
+
+fn show_textarea(state: &Entity<TextareaState>, window: &mut Window, cx: &mut App) {
+    let (editable, masked, selected) = {
+        let s = state.read(cx);
+        let p = s.presentation();
+        (p.is_editable(), p.is_masked(), !s.selected_range().is_empty())
+    };
+    let st = state.clone();
+    show_menu(editable, masked, selected, move |window, cx| st.update(cx, |s, cx| s.focus(window, cx)), window, cx);
+}
+
+fn show_menu(
+    editable: bool,
+    masked: bool,
+    selected: bool,
+    focus_box: impl Fn(&mut Window, &mut App) + Clone + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let (cut, copy, paste) = offers(editable, masked, selected);
     // each command goes to the box itself: it takes the keyboard back first (the menu had it)
     let act = |action: fn() -> Box<dyn Action>| {
-        let st = state.clone();
+        let focus = focus_box.clone();
         move |window: &mut Window, cx: &mut App| {
-            st.update(cx, |s, cx| s.focus(window, cx));
+            focus(window, cx);
             window.dispatch_action(action(), cx);
         }
     };

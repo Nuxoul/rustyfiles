@@ -154,6 +154,18 @@ pub fn snapshot() -> Vec<Visit> {
     loaded(&mut STORE.lock()).clone()
 }
 
+/// Clears all remembered folder visits in memory and on disk.
+pub fn clear() {
+    let mut st = STORE.lock();
+    st.visits.clear();
+    st.loaded = true;
+    st.save_pending = false;
+    drop(st);
+    if let Some(path) = file() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// The folders matching `q` (any case; empty: all of them), best first, each with how well its name or path matches (comparable
 /// with the command palette's command scores). Among equal matches the more recent and the more visited come first.
 pub fn rank<'a>(visits: &'a [Visit], q: &str) -> Vec<(i32, &'a Visit)> {

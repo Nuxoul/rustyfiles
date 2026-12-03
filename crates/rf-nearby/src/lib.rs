@@ -143,6 +143,24 @@ pub struct TransferResult {
     pub paths: Vec<String>,
 }
 
+/// A UTF-8 text message received from another device over Ferry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextMessage {
+    pub id: u64,
+    pub from_id: String,
+    pub from_name: String,
+    pub from_os: String,
+    pub trusted: bool,
+    pub text: String,
+}
+
+/// Outcome of sending a text message ([`Nearby::send_message`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageResult {
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NetStatus {
     Ready,
@@ -168,6 +186,10 @@ pub trait NearbyListener: Send + Sync {
     fn visibility_changed(&self, visibility: Visibility);
     /// A speed test with `peer` ended ([`Nearby::measure_speed`]); `peers_changed` follows with the new estimate.
     fn speed_measured(&self, peer: String, result: SpeedResult);
+    /// A plain UTF-8 text message arrived from another device.
+    fn text_message(&self, _message: TextMessage) {}
+    /// A text message send ([`Nearby::send_message`]) finished.
+    fn message_sent(&self, _id: u64, _peer: String, _result: MessageResult) {}
     fn status(&self, status: NetStatus);
 }
 
@@ -394,6 +416,28 @@ impl Nearby {
             inner.listener.finished(tid, result);
         });
         tid
+    }
+
+    /// Sends a UTF-8 text message to a device seen on the network. Result is delivered to [`NearbyListener::message_sent`].
+    pub fn send_message(&self, peer_id: String, text: String) -> Result<u64, NearbyError> {
+        let addrs = self.inner.addrs_of(&peer_id).ok_or_else(|| NearbyError::UnknownPeer(peer_id.clone()))?;
+        Ok(self.spawn_send_message(addrs, peer_id, text))
+    }
+
+    /// [`send_message`](Self::send_message) to a direct `host:port` address (for tests and manual endpoints).
+    pub fn send_message_to_address(&self, address: String, text: String) -> Result<u64, NearbyError> {
+        let addr: SocketAddr = address.parse().map_err(|_| NearbyError::UnknownPeer(address.clone()))?;
+        Ok(self.spawn_send_message(vec![addr], String::new(), text))
+    }
+
+    fn spawn_send_message(&self, addrs: Vec<SocketAddr>, peer_id: String, text: String) -> u64 {
+        let mid = self.inner.next_id();
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let result = transfer::send_message(inner.clone(), addrs, peer_id.clone(), text).await;
+            inner.listener.message_sent(mid, peer_id, result);
+        });
+        mid
     }
 
     /// Takes an offer, into `dest_dir`.
@@ -1021,5 +1065,81 @@ mod crossing_tests {
                 SocketAddr::from(([172, 19, 0, 2], 6000)),
             ]
         );
+    }
+
+    #[test]
+    fn text_message_delivers_over_loopback_and_respects_visibility() {
+        use super::{Config, MessageResult, Nearby, NearbyListener, NetStatus, Offer, Peer, SpeedResult, TextMessage, TransferResult, Visibility};
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        struct Sink {
+            got_msg: mpsc::Sender<TextMessage>,
+            sent_res: mpsc::Sender<MessageResult>,
+        }
+        impl NearbyListener for Sink {
+            fn peers_changed(&self, _: Vec<Peer>) {}
+            fn offer(&self, _: Offer) {}
+            fn receiving(&self, _: Offer) {}
+            fn progress(&self, _: u64, _: u64, _: u64) {}
+            fn finished(&self, _: u64, _: TransferResult) {}
+            fn pairing_code(&self, _: String, _: String) {}
+            fn paired(&self, _: String, _: bool) {}
+            fn visibility_changed(&self, _: Visibility) {}
+            fn speed_measured(&self, _: String, _: SpeedResult) {}
+            fn status(&self, _: NetStatus) {}
+            fn text_message(&self, msg: TextMessage) {
+                let _ = self.got_msg.send(msg);
+            }
+            fn message_sent(&self, _: u64, _: String, res: MessageResult) {
+                let _ = self.sent_res.send(res);
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!("rf-nearby-msg-test-{}", std::process::id()));
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        let _ = std::fs::remove_dir_all(&base);
+        let (tx_a_msg, _rx_a_msg) = mpsc::channel();
+        let (tx_a_res, rx_a_res) = mpsc::channel();
+        let (tx_b_msg, rx_b_msg) = mpsc::channel();
+        let (tx_b_res, _rx_b_res) = mpsc::channel();
+
+        let cfg = |name: &str, dir: &std::path::Path| Config {
+            name: name.into(),
+            os: "windows".into(),
+            state_dir: dir.to_string_lossy().into_owned(),
+            inbox: dir.join("inbox").to_string_lossy().into_owned(),
+            auto_accept_trusted: false,
+            port: 0,
+            discovery: false,
+            everyone_minutes: 0,
+            local_only: true,
+        };
+
+        let a = Nearby::start(cfg("Sender", &dir_a), Arc::new(Sink { got_msg: tx_a_msg, sent_res: tx_a_res })).unwrap();
+        let b = Nearby::start(cfg("Receiver", &dir_b), Arc::new(Sink { got_msg: tx_b_msg, sent_res: tx_b_res })).unwrap();
+        let b_addr = format!("127.0.0.1:{}", b.port());
+
+        // Under default Visibility::Trusted, untrusted sender is rejected.
+        a.send_message_to_address(b_addr.clone(), "blocked".into()).unwrap();
+        let res = rx_a_res.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!res.ok, "expected rejection under Trusted visibility");
+
+        // Under Visibility::Everyone, multi-line UTF-8 text is delivered intact.
+        b.set_visibility(Visibility::Everyone);
+        let payload = "你好，老詹！\nhttps://example.com/a?b=1&c=2".to_string();
+        a.send_message_to_address(b_addr, payload.clone()).unwrap();
+        let res = rx_a_res.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(res.ok, "expected send ok, got {:?}", res.error);
+        let got = rx_b_msg.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(got.from_name, "Sender");
+        assert_eq!(got.from_id, a.id());
+        assert_eq!(got.text, payload);
+        assert!(!got.trusted);
+
+        a.stop();
+        b.stop();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -3,7 +3,7 @@
 ; automatic process shutdown, system integration tasks, and full registry cleanup on uninstall.
 
 #define MyAppName "rustyfiles"
-#define MyAppVersion "1.0.12"
+#define MyAppVersion "1.0.13"
 #define MyAppPublisher "rustyfiles"
 #define MyAppExeName "rustyfiles.exe"
 

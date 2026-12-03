@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context as _, anyhow, bail};
 
 use crate::proto::{self, Answer, Done, FileHeader, Hello, Item, Outcome, PairConfirm, Purpose, SpeedReport};
-use crate::{EstimateSource, Inner, Offer, SpeedResult, TransferResult, Visibility};
+use crate::{EstimateSource, Inner, MessageResult, Offer, SpeedResult, TextMessage, TransferResult, Visibility};
 
 /// Files sent at once, each on its own stream.
 const PARALLEL: usize = 4;
@@ -403,6 +403,7 @@ pub async fn incoming(inner: Arc<Inner>, incoming: quinn::Incoming, before_hello
         }
         Purpose::Pair => pair(&inner, &conn, &mut ctl_send, &mut ctl_recv, &hello.id, &hello.name, &fp, false).await,
         Purpose::Speed => speed_serve(&inner, &conn, &mut ctl_send, &mut ctl_recv, &hello.id, &fp).await,
+        Purpose::Message { text } => message_serve(&inner, &conn, &mut ctl_send, &hello, &fp, text).await,
     }
 }
 
@@ -897,6 +898,86 @@ async fn speed_serve(inner: &Arc<Inner>, conn: &quinn::Connection, send: &mut qu
     .await;
     inner.end_speed_test(peer_id);
     r
+}
+
+// -------------------------------------------------------------------------------------------------------------------- text messages
+
+/// Sends one UTF-8 text message over an authenticated QUIC control stream.
+pub async fn send_message(inner: Arc<Inner>, addrs: Vec<SocketAddr>, peer_id: String, text: String) -> MessageResult {
+    match send_message_inner(&inner, &addrs, &peer_id, text).await {
+        Ok(()) => MessageResult { ok: true, error: None },
+        Err(e) => {
+            log::warn!("nearby: text message to {peer_id}: {e:#}");
+            MessageResult { ok: false, error: Some(format!("{e:#}")) }
+        }
+    }
+}
+
+async fn send_message_inner(inner: &Inner, addrs: &[SocketAddr], peer_id: &str, text: String) -> anyhow::Result<()> {
+    anyhow::ensure!(!text.trim().is_empty(), "empty message");
+    anyhow::ensure!(text.len() <= proto::MAX_MESSAGE_BYTES, "message is too large");
+    let conn = connect_peer(inner, peer_id, addrs).await?;
+    let fp = crate::tls::peer_fingerprint(&conn).ok_or_else(|| anyhow!("the device showed no certificate"))?;
+    let id = crate::identity::id_of(&fp);
+    anyhow::ensure!(peer_id.is_empty() || id == peer_id, "another device answered at that address");
+    inner.note_rtt(&id, rtt_ms(&conn));
+    let (mut send, mut recv) = conn.open_bi().await?;
+    let hello = Hello {
+        proto: proto::PROTOCOL,
+        id: inner.me.id.clone(),
+        name: inner.cfg.name.clone(),
+        os: inner.cfg.os.clone(),
+        purpose: Purpose::Message { text },
+    };
+    proto::write_frame(&mut send, &hello).await?;
+    let _ = send.finish();
+    let answer: Answer = tokio::time::timeout(CONNECT, proto::read_frame(&mut recv))
+        .await
+        .map_err(|_| anyhow!("no answer from the device"))??;
+    conn.close(0u32.into(), b"done");
+    if !answer.accept {
+        bail!("{}", answer.reason.unwrap_or_else(|| "declined".into()));
+    }
+    Ok(())
+}
+
+/// Receives a text message, enforcing visibility/trust policy and size limits.
+async fn message_serve(
+    inner: &Arc<Inner>,
+    conn: &quinn::Connection,
+    send: &mut quinn::SendStream,
+    hello: &Hello,
+    fp: &str,
+    text: String,
+) -> anyhow::Result<()> {
+    let trusted = inner.trusts(fp);
+    let reason = if inner.visibility() == Visibility::Trusted && !trusted {
+        Some("the device only takes files from its trusted devices")
+    } else if text.trim().is_empty() || text.len() > proto::MAX_MESSAGE_BYTES {
+        Some("invalid message")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        proto::write_frame(send, &Answer { accept: false, reason: Some(reason.to_string()), resume: Vec::new() }).await?;
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+        return Ok(());
+    }
+    proto::write_frame(send, &Answer { accept: true, reason: None, resume: Vec::new() }).await?;
+    let _ = send.finish();
+    inner.note_rtt(&hello.id, rtt_ms(conn));
+    let msg = TextMessage {
+        id: inner.next_id(),
+        from_id: hello.id.clone(),
+        from_name: hello.name.clone(),
+        from_os: hello.os.clone(),
+        trusted,
+        text,
+    };
+    inner.listener.text_message(msg);
+    let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+    Ok(())
 }
 
 /// Sends bytes that do not compress until the other side stops reading, or for a little longer than it counts, or `SPEED_MAX`.

@@ -189,6 +189,10 @@ pub struct Workspace {
     addr_suggest: Vec<PathBuf>,
     addr_sel: Option<usize>,
     _addr_task: Option<Task<()>>,
+    /// Address-bar recent-folder dropdown opened via the right-side downward chevron button.
+    addr_history_open: bool,
+    /// Timestamp when outside-click dismissed `addr_history_open` (prevents toggle button click from immediately reopening).
+    addr_history_closed: Option<std::time::Instant>,
     search: Entity<InputState>,
     /// Files' "Filter by" strip under the command bar (name filter for this folder).
     filter_bar: bool,
@@ -1193,9 +1197,32 @@ fn new_tab_start(current_folder: bool, front: Option<Location>) -> Location {
     front.filter(|loc| current_folder && !matches!(loc, Location::Settings | Location::RecycleBin)).unwrap_or(Location::Home)
 }
 
+/// Builds a deduplicated, most-recent-first list of folder paths for the address bar history dropdown,
+/// combining persisted `folder_history` visits with the active tab's current/back/forward paths.
+fn collect_address_history(
+    visits: &[crate::folder_history::Visit],
+    tab_paths: impl IntoIterator<Item = PathBuf>,
+    limit: usize,
+) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for p in visits.iter().map(|v| v.path.clone()).chain(tab_paths) {
+        if out.len() >= limit {
+            break;
+        }
+        if p.as_os_str().is_empty() {
+            continue;
+        }
+        if seen.insert(folder_match_key(&p)) {
+            out.push(p);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod new_tab_tests {
-    use super::{is_reusable_folder_location, new_tab_start, same_folder_location};
+    use super::{collect_address_history, is_reusable_folder_location, new_tab_start, same_folder_location};
     use rf_core::Location;
     use std::path::PathBuf;
 
@@ -1235,6 +1262,21 @@ mod new_tab_tests {
         assert!(is_reusable_folder_location(&Location::Path(PathBuf::from(r"D:\Code"))));
         assert!(is_reusable_folder_location(&Location::DiskUsage(PathBuf::from(r"D:\Code"))));
         assert!(!is_reusable_folder_location(&Location::Home));
+    }
+
+    #[test]
+    fn collect_address_history_deduplicates_case_and_keeps_recency_order() {
+        let visits = vec![
+            crate::folder_history::Visit { path: PathBuf::from(r"D:\Code\rustyfiles"), last_ms: 30, count: 3 },
+            crate::folder_history::Visit { path: PathBuf::from(r"C:\Downloads"), last_ms: 20, count: 1 },
+        ];
+        let tab_paths = vec![
+            PathBuf::from(r"d:/code/rustyfiles\"), // duplicate of visits[0]
+            PathBuf::from(r"E:\Work"),
+        ];
+        let got = collect_address_history(&visits, tab_paths, 10);
+        assert_eq!(got, vec![PathBuf::from(r"D:\Code\rustyfiles"), PathBuf::from(r"C:\Downloads"), PathBuf::from(r"E:\Work")]);
+        assert_eq!(collect_address_history(&visits, [], 1), vec![PathBuf::from(r"D:\Code\rustyfiles")]);
     }
 }
 
@@ -1486,6 +1528,8 @@ impl Workspace {
             addr_suggest: Vec::new(),
             addr_sel: None,
             _addr_task: None,
+            addr_history_open: false,
+            addr_history_closed: None,
             search,
             filter_bar: false,
             filter_input,
@@ -3319,7 +3363,178 @@ impl Workspace {
         Some(deferred(list).with_priority(2).into_any_element())
     }
 
+    /// Toggles the address bar's historical folder path dropdown (opened by the right-side chevron button).
+    fn toggle_address_history(&mut self, cx: &mut Context<Self>) {
+        if self.addr_history_open {
+            self.addr_history_open = false;
+            cx.notify();
+            return;
+        }
+        // If clicking the chevron itself just triggered `on_mouse_down_out`, treat it as closing rather than immediately reopening.
+        if self.addr_history_closed.take().is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(250)) {
+            return;
+        }
+        self.clear_suggestions();
+        self.editing_address = false;
+        self.search_mode = false;
+        self.addr_history_open = true;
+        cx.notify();
+    }
+
+    /// Dropdown directly below the address bar showing recently visited folder paths (click to jump, middle-click for tab).
+    fn render_address_history(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.addr_history_open || self.search_mode {
+            return None;
+        }
+        let explorer_look = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+        let top = if self.opus_layout(cx) {
+            px(34.)
+        } else if explorer_look {
+            px(42.)
+        } else {
+            px(38.)
+        };
+        let (cur_key, tab_paths) = {
+            let tab = self.active_tab().read(cx);
+            let cur = match tab.location() {
+                Location::Path(path) => Some(folder_match_key(path)),
+                _ => None,
+            };
+            let mut paths = Vec::new();
+            if let Location::Path(path) = tab.location() {
+                paths.push(path.clone());
+            }
+            for loc in tab.history.back_entries().chain(tab.history.forward_entries()) {
+                if let Location::Path(path) = loc {
+                    paths.push(path.clone());
+                }
+            }
+            (cur, paths)
+        };
+        let visits = crate::folder_history::snapshot();
+        let entries = collect_address_history(&visits, tab_paths, 24);
+
+        let mut scroll = v_flex().id("addr-hist-scroll").max_h(px(340.)).overflow_y_scroll();
+        let row = |id: ElementId| {
+            h_flex()
+                .id(id)
+                .mx_1()
+                .px_2()
+                .h(px(28.))
+                .gap_2()
+                .items_center()
+                .rounded(theme::RADIUS_SM)
+                .text_sm()
+                .hover(|s| s.bg(p.hover))
+                .cursor_pointer()
+        };
+        if entries.is_empty() {
+            scroll = scroll.child(
+                h_flex()
+                    .mx_1()
+                    .px_2()
+                    .h(px(28.))
+                    .gap_2()
+                    .items_center()
+                    .text_sm()
+                    .text_color(p.text_secondary)
+                    .child(Icon::new(L::Clock).size(px(14.)).flex_shrink_0())
+                    .child(t!("Henüz geçmiş klasör yok")),
+            );
+        } else {
+            for (i, path) in entries.iter().enumerate() {
+                let is_current = cur_key.as_deref() == Some(folder_match_key(path).as_str());
+                let target_left = path.clone();
+                let target_mid = path.clone();
+                let display = path.to_string_lossy().into_owned();
+                scroll = scroll.child(
+                    row(("addr-hist", i).into())
+                        .when(is_current, |d| d.bg(p.selection))
+                        .child(Icon::new(L::Folder).size(px(14.)).flex_shrink_0().text_color(if is_current { p.accent } else { p.text_secondary }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .when(is_current, |d| d.font_weight(FontWeight::MEDIUM))
+                                .child(display),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.addr_history_open = false;
+                                this.editing_address = false;
+                                this.clear_suggestions();
+                                this.navigate(Location::Path(target_left.clone()), window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.addr_history_open = false;
+                                let keep = this.active;
+                                let reused = this.open_tab(Location::Path(target_mid.clone()), window, cx);
+                                if !reused && !cx.global::<crate::settings::Settings>().focus_new_tab {
+                                    this.activate(keep, window, cx);
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
+        }
+
+        let mut list = v_flex()
+            .id("addr-hist-popup")
+            .absolute()
+            .top(top)
+            .left_0()
+            .right_0()
+            .py_1()
+            .rounded(theme::RADIUS)
+            .bg(p.card_bg)
+            .border_1()
+            .border_color(p.border)
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                if this.addr_history_open {
+                    this.addr_history_open = false;
+                    this.addr_history_closed = Some(std::time::Instant::now());
+                    cx.notify();
+                }
+            }))
+            .child(scroll);
+
+        if !visits.is_empty() {
+            list = list
+                .child(div().h(px(1.)).mx_2().my_1().bg(p.divider))
+                .child(
+                    row("addr-hist-clear".into())
+                        .text_color(p.text_secondary)
+                        .child(Icon::new(L::Trash).size(px(14.)).flex_shrink_0())
+                        .child(t!("Klasör geçmişini temizle"))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                crate::folder_history::clear();
+                                this.addr_history_open = false;
+                                cx.notify();
+                            }),
+                        ),
+                );
+        }
+        Some(deferred(list).with_priority(2).into_any_element())
+    }
+
     fn begin_address_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.addr_history_open = false;
         let text = match self.active_tab().read(cx).location() {
             Location::Path(p) => p.to_string_lossy().into_owned(),
             Location::Search { root, .. } => root.to_string_lossy().into_owned(),
@@ -3339,7 +3554,7 @@ impl Workspace {
     /// A menu, flyout or the Status Center is open: buttons under it show no tooltips (one
     /// would be painted over the popup).
     fn popups_open(&self, cx: &App) -> bool {
-        crate::fluent_menu::is_open(cx) || crate::flyout::is_open(cx) || self.ops.read(cx).open
+        crate::fluent_menu::is_open(cx) || crate::flyout::is_open(cx) || self.ops.read(cx).open || self.addr_history_open
     }
 
     fn render_session_badge(&self, p: &Palette, popups_open: bool, compact_h: bool, cx: &Context<Self>) -> Option<AnyElement> {
@@ -4468,7 +4683,13 @@ impl Workspace {
             _ => (!live_query.is_empty()).then_some(live_query),
         };
 
-        let suggestions = if self.search_mode { self.render_search_history(p, cx) } else { self.render_suggestions(p, cx) };
+        let suggestions = if self.search_mode {
+            self.render_search_history(p, cx)
+        } else if self.addr_history_open {
+            self.render_address_history(p, cx)
+        } else {
+            self.render_suggestions(p, cx)
+        };
         let field: AnyElement = if searching {
             crate::text_menu::input(&self.search).appearance(false).cleanable(true).into_any_element()
         } else if self.editing_address {
@@ -4572,6 +4793,11 @@ impl Workspace {
             .child(div().flex_1().min_w_0().overflow_hidden().child(field))
             .children(suggestions)
             .children(chip)
+            .when(!searching, |d| {
+                d.child(mode_btn("omni-history", L::ChevronDown, self.addr_history_open, "Geçmiş klasörler", cx, |this, _, cx| {
+                    this.toggle_address_history(cx)
+                }))
+            })
             .child(div().w(px(1.)).h(px(18.)).mx_1().bg(p.divider))
             .child(mode_btn("omni-cmd", L::SquareChevronRight, self.palette.is_some(), "Komut paleti  (Ctrl+Shift+P)", cx, |this, window, cx| {
                 this.toggle_command_palette(window, cx)
@@ -4619,6 +4845,7 @@ impl Workspace {
     fn enter_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_mode = true;
         self.editing_address = false;
+        self.addr_history_open = false;
         self.clear_suggestions();
         self.search.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
@@ -7650,6 +7877,13 @@ impl Render for Workspace {
 
         v_flex()
             .id("workspace")
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if this.addr_history_open && ev.keystroke.key == "escape" {
+                    this.addr_history_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             // (and on any click in the window: issue 80)
             .capture_any_mouse_down(|_, _, _| rf_win::dnd::sweep_drag_images())
             // a tab let go of outside the window goes into the window under the pointer, or into a new one (issue 305; the capture

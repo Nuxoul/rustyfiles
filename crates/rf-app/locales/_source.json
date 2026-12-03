@@ -16031,5 +16031,173 @@
   "key": "İzin veriliyor…",
   "tr": "İzin veriliyor…",
   "en": "Allowing…"
+ },
+ {
+  "id": "5a7b122c",
+  "key": "Geçmiş klasörler",
+  "tr": "Geçmiş klasörler",
+  "en": "Recent folders"
+ },
+ {
+  "id": "acbcb967",
+  "key": "Klasör geçmişini temizle",
+  "tr": "Klasör geçmişini temizle",
+  "en": "Clear folder history"
+ },
+ {
+  "id": "1ea13188",
+  "key": "Henüz geçmiş klasör yok",
+  "tr": "Henüz geçmiş klasör yok",
+  "en": "No recent folders yet"
+ },
+ {
+  "id": "2a42a142",
+  "key": "Araçlar",
+  "tr": "Araçlar",
+  "en": "Tools"
+ },
+ {
+  "id": "029eb454",
+  "key": "Dönüştür",
+  "tr": "Dönüştür",
+  "en": "Convert"
+ },
+ {
+  "id": "a172942e",
+  "key": "Dönüştürülüyor:",
+  "tr": "Dönüştürülüyor:",
+  "en": "Converting:"
+ },
+ {
+  "id": "ed15eb96",
+  "key": "Desteklenmeyen dosya biçimi",
+  "tr": "Desteklenmeyen dosya biçimi",
+  "en": "Unsupported file format"
+ },
+ {
+  "id": "5ce2c03d",
+  "key": "Desteklenmeyen dönüştürme",
+  "tr": "Desteklenmeyen dönüştürme",
+  "en": "Unsupported conversion"
+ },
+ {
+  "id": "aae97aab",
+  "key": "Görüntü çözümlenemedi",
+  "tr": "Görüntü çözümlenemedi",
+  "en": "Could not decode image"
+ },
+ {
+  "id": "e88c6dfa",
+  "key": "Altyazı girdisi bulunamadı",
+  "tr": "Altyazı girdisi bulunamadı",
+  "en": "No subtitle entries found"
+ },
+ {
+  "id": "8b26c624",
+  "key": "Arşiv boş",
+  "tr": "Arşiv boş",
+  "en": "Archive is empty"
+ },
+ {
+  "id": "276fb72b",
+  "key": "ImageMagick bulunamadı. Bu biçim için ImageMagick yükleyin.",
+  "tr": "ImageMagick bulunamadı. Bu biçim için ImageMagick yükleyin.",
+  "en": "ImageMagick not found. Install ImageMagick to convert to this format."
+ },
+ {
+  "id": "3be16968",
+  "key": "FFmpeg bulunamadı. Ses ve video dönüştürmek için FFmpeg yükleyin (winget install Gyan.FFmpeg).",
+  "tr": "FFmpeg bulunamadı. Ses ve video dönüştürmek için FFmpeg yükleyin (winget install Gyan.FFmpeg).",
+  "en": "FFmpeg not found. Install FFmpeg to convert audio and video (winget install Gyan.FFmpeg)."
+ },
+ {
+  "id": "1f4193da",
+  "key": "LibreOffice bulunamadı. Ofis belgelerini dönüştürmek için LibreOffice yükleyin.",
+  "tr": "LibreOffice bulunamadı. Ofis belgelerini dönüştürmek için LibreOffice yükleyin.",
+  "en": "LibreOffice not found. Install LibreOffice to convert Office documents."
+ },
+ {
+  "id": "01e0c1c0",
+  "key": "Metin mesajı gönder",
+  "tr": "Metin mesajı gönder",
+  "en": "Send text message"
+ },
+ {
+  "id": "a4a8d826",
+  "key": "Ferry ile mesaj gönder",
+  "tr": "Ferry ile mesaj gönder",
+  "en": "Send message with Ferry"
+ },
+ {
+  "id": "35fb6eea",
+  "key": "Mesaj gönder…",
+  "tr": "Mesaj gönder…",
+  "en": "Send message…"
+ },
+ {
+  "id": "1d849c58",
+  "key": "Mesaj gönderiliyor",
+  "tr": "Mesaj gönderiliyor",
+  "en": "Sending message"
+ },
+ {
+  "id": "628be1dc",
+  "key": "Mesaj boş olamaz",
+  "tr": "Mesaj boş olamaz",
+  "en": "Message cannot be empty"
+ },
+ {
+  "id": "7725c6ff",
+  "key": "Ferry çalışmıyor",
+  "tr": "Ferry çalışmıyor",
+  "en": "Ferry is not running"
+ },
+ {
+  "id": "3e39b692",
+  "key": "Cihaz şu anda çevrimdışı",
+  "tr": "Cihaz şu anda çevrimdışı",
+  "en": "Device is currently offline"
+ },
+ {
+  "id": "1451515f",
+  "key": "Gönderilecek metin mesajını yazın…",
+  "tr": "Gönderilecek metin mesajını yazın…",
+  "en": "Type a message to send…"
+ },
+ {
+  "id": "fa3e05b4",
+  "key": "Tümünü kapat",
+  "tr": "Tümünü kapat",
+  "en": "Dismiss all"
+ },
+ {
+  "id": "b3bb9d17",
+  "key": "Yanıtla",
+  "tr": "Yanıtla",
+  "en": "Reply"
+ },
+ {
+  "id": "1d586dd7",
+  "key": "Yanıtla:",
+  "tr": "Yanıtla:",
+  "en": "Reply to:"
+ },
+ {
+  "id": "0eb93ab8",
+  "key": "Gönderildi",
+  "tr": "Gönderildi",
+  "en": "Sent"
+ },
+ {
+  "id": "0de526c1",
+  "key": "Kopyalandı",
+  "tr": "Kopyalandı",
+  "en": "Copied"
+ },
+ {
+  "id": "e9a2a6d7",
+  "key": "Konumu açmak için tıklayın",
+  "tr": "Konumu açmak için tıklayın",
+  "en": "Click to open location"
  }
 ]

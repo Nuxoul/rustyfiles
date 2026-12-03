@@ -5,6 +5,8 @@
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL: u32 = 1;
+/// Largest UTF-8 text message accepted on the control stream (1 MiB).
+pub const MAX_MESSAGE_BYTES: usize = 1 << 20;
 /// The largest frame accepted (an offer of a great many files is the biggest one).
 const MAX_FRAME: usize = 64 << 20;
 /// How much of a frame is read (and set aside) at a time.
@@ -27,6 +29,8 @@ pub enum Purpose {
     Pair,
     /// A speed test: no file, no question; see `transfer::speed_serve`.
     Speed,
+    /// A UTF-8 text message delivered straight to the peer's Ferry inbox/notification queue.
+    Message { text: String },
 }
 
 /// One entry of an offer: a file, a folder that must exist even when empty, or a symbolic link. `path` is relative, with `/` between
@@ -183,5 +187,10 @@ mod tests {
         let json = serde_json::to_string(&h).unwrap();
         assert!(json.contains("\"kind\":\"send\""), "{json}");
         assert_eq!(serde_json::from_str::<Hello>(&json).unwrap(), h);
+
+        let m = Hello { proto: 1, id: "x".into(), name: "n".into(), os: "windows".into(), purpose: Purpose::Message { text: "你好\n第二行".into() } };
+        let mjson = serde_json::to_string(&m).unwrap();
+        assert!(mjson.contains("\"kind\":\"message\""), "{mjson}");
+        assert_eq!(serde_json::from_str::<Hello>(&mjson).unwrap(), m);
     }
 }
