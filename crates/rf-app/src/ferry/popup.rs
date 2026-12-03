@@ -346,6 +346,12 @@ impl Render for FerryHudView {
         }
 
         let vh = window.viewport_size().height;
+        let scale = window.scale_factor();
+        let min_top = cx
+            .primary_display()
+            .map(|d| (f32::from(d.visible_bounds().origin.y) + 16.) * scale)
+            .unwrap_or(16.)
+            .round() as i32;
         div()
             .id("ferry-hud-root")
             .size_full()
@@ -364,23 +370,34 @@ impl Render for FerryHudView {
             .child(
                 div()
                     .id("ferry-hud-scroll")
-                    .w_full()
-                    .max_h(px(max_h))
+                    .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .child(
                         div().relative().w_full().child(stack).child(
                             canvas(
-                                move |b, window, _| {
+                                move |b, window, cx| {
                                     let target_h = f32::from(b.size.height.ceil()).min(max_h).max(96.);
                                     if (target_h - f32::from(vh)).abs() > 1. {
-                                        window.on_next_frame(move |w, _| {
-                                            let hwnd = crate::look::window::hwnd_of(w);
-                                            let new_h = (target_h * w.scale_factor()).round() as i32;
-                                            if let Some((r, _)) = rf_win::window::rect(hwnd) {
-                                                rf_win::window::place_quietly(hwnd, [r[0], r[3] - new_h, r[2], r[3]]);
-                                            }
-                                        });
+                                        let hwnd = crate::look::window::hwnd_of(window);
+                                        let cur_client_h = (f32::from(vh) * scale).round() as i32;
+                                        let want_client_h = (target_h * scale).round() as i32;
+                                        // Run SetWindowPos on the foreground executor outside the current frame/App
+                                        // borrow so Win32's synchronous WM_SIZE lets GPUI run `window.bounds_changed`
+                                        // and update both `viewport_size` and the D3D swapchain cleanly.
+                                        cx.foreground_executor()
+                                            .spawn(async move {
+                                                if let Some((r, _)) = rf_win::window::rect(hwnd) {
+                                                    let cur_outer_h = r[3] - r[1];
+                                                    let frame_extra = (cur_outer_h - cur_client_h).max(0);
+                                                    let new_outer_h = want_client_h + frame_extra;
+                                                    if (new_outer_h - cur_outer_h).abs() > 1 {
+                                                        let top = (r[3] - new_outer_h).max(min_top);
+                                                        rf_win::window::place_quietly(hwnd, [r[0], top, r[2], top + new_outer_h]);
+                                                    }
+                                                }
+                                            })
+                                            .detach();
                                     }
                                 },
                                 |_, _, _, _| {},
@@ -460,7 +477,7 @@ impl FerryHudView {
                                 .child(primary_small(
                                     ("ferry-reply-send", msg_id as usize),
                                     p,
-                                    t!("Gönder"),
+                                    t!("Mesajı gönder"),
                                     cx.listener(|this, _, window, cx| this.submit_reply(window, cx)),
                                 )),
                         )
@@ -679,7 +696,8 @@ fn primary(id: impl Into<ElementId>, p: &Palette, label: &str, run: impl Fn(&mut
 fn primary_small(id: impl Into<ElementId>, p: &Palette, label: &str, run: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> AnyElement {
     div()
         .id(id)
-        .h(px(28.))
+        .flex_shrink_0()
+        .h(px(30.))
         .px_3()
         .flex()
         .items_center()

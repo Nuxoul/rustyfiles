@@ -131,7 +131,7 @@ impl Render for ComposeView {
                                     .text_sm()
                                     .cursor_pointer()
                                     .hover(|s| s.opacity(0.9))
-                                    .child(t!("Gönder"))
+                                    .child(t!("Mesajı gönder"))
                                     .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
                             ),
                     ),

@@ -80,6 +80,7 @@ mod taskbar_preview;
 mod update_splash;
 mod shelf_view;
 mod status_center;
+mod status_drive;
 mod transfer_view;
 mod tags;
 mod undo;

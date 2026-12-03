@@ -2673,4 +2673,9 @@ pub const EN: &[(&str, &str)] = &[
     ("Gönderildi", "Sent"),
     ("Kopyalandı", "Copied"),
     ("Konumu açmak için tıklayın", "Click to open location"),
+    ("Mesajı gönder", "Send"),
+    ("Boş yer", "Free"),
+    ("Toplam", "Total"),
+    ("Kullanılan", "Used"),
+    ("Disk kullanımını görmek için tıklayın", "Click to view disk usage"),
 ];

@@ -16199,5 +16199,35 @@
   "key": "Konumu açmak için tıklayın",
   "tr": "Konumu açmak için tıklayın",
   "en": "Click to open location"
+ },
+ {
+  "id": "aaff4c09",
+  "key": "Mesajı gönder",
+  "tr": "Gönder",
+  "en": "Send"
+ },
+ {
+  "id": "47609aa6",
+  "key": "Boş yer",
+  "tr": "Boş yer",
+  "en": "Free"
+ },
+ {
+  "id": "247ed08a",
+  "key": "Toplam",
+  "tr": "Toplam",
+  "en": "Total"
+ },
+ {
+  "id": "a4d10008",
+  "key": "Kullanılan",
+  "tr": "Kullanılan",
+  "en": "Used"
+ },
+ {
+  "id": "bb742b87",
+  "key": "Disk kullanımını görmek için tıklayın",
+  "tr": "Disk kullanımını görmek için tıklayın",
+  "en": "Click to view disk usage"
  }
 ]

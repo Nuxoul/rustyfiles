@@ -252,9 +252,29 @@ fn volume_of(letter: char, kind: DriveKind) -> Drive {
     Drive { root: PathBuf::from(root), letter, label: from_wide(&label), kind, total, free, fs: from_wide(&fs) }
 }
 
+/// Free bytes available to the caller and total bytes on the volume containing `path`.
+/// Returns `None` when the volume cannot be queried or reports zero total capacity.
+pub fn space_of(path: &std::path::Path) -> Option<(u64, u64)> {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // `GetDiskFreeSpaceExW` requires a trailing backslash for UNC share roots (`\\server\share\`).
+    let normalized = if trimmed.starts_with(r"\\") && !trimmed.ends_with('\\') {
+        format!(r"{trimmed}\")
+    } else {
+        trimmed.to_string()
+    };
+    let w = wide(&normalized);
+    let (mut free, mut total) = (0u64, 0u64);
+    let ok = unsafe { GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut free), Some(&mut total), None) }.is_ok();
+    (ok && total > 0).then_some((free, total))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{letter_bit, letters_of_mask, list_drives_except, mask_of_letters, policy_hidden};
+    use super::{letter_bit, letters_of_mask, list_drives_except, mask_of_letters, policy_hidden, space_of};
 
     /// Network paths are slow without touching the network; a file on the system disk is not.
     #[test]
@@ -299,6 +319,13 @@ mod tests {
         let d = super::list_drives();
         let c = d.iter().find(|d| d.letter == 'C').expect("C: exists");
         assert!(c.total > 0 && c.free <= c.total);
+    }
+
+    #[test]
+    fn space_of_reports_existing_volume_and_rejects_empty() {
+        let (free, total) = space_of(std::path::Path::new(r"C:\")).expect("C:\\ space");
+        assert!(total > 0 && free <= total);
+        assert_eq!(space_of(std::path::Path::new("")), None);
     }
 }
 

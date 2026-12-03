@@ -264,6 +264,8 @@ pub struct Workspace {
     hd_installed: bool,
     /// `addons::CHANGES` when `hd_installed` was looked at.
     hd_seen: u64,
+    /// Cached volume free/total space for the idle bottom status bar (`status_drive.rs`).
+    pub(crate) status_drive: crate::status_drive::StatusDriveState,
     last_session: Vec<String>,
     _bulk_sub: Option<Subscription>,
     _sync_sub: Option<Subscription>,
@@ -454,6 +456,7 @@ pub(crate) fn reload_bins(cx: &mut App) {
 /// A transfer or a deletion is over: every pane (of any tab, of any window) that shows a folder it changed reads it again where the system's change
 /// notices can't be relied on, and so does the folder tree.
 pub(crate) fn reread_touched(touched: &rf_core::touched::Touched, cx: &mut App) {
+    crate::status_drive::invalidate();
     let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
     let dirs = touched.remote_dirs();
     for (_, ws) in list {
@@ -469,6 +472,7 @@ pub(crate) fn reread_touched(touched: &rf_core::touched::Touched, cx: &mut App) 
         if let Some(tree) = tree.filter(|_| !dirs.is_empty()) {
             tree.update(cx, |t, cx| t.reread(&dirs, cx));
         }
+        ws.update(cx, |_, cx| cx.notify());
     }
 }
 
@@ -476,6 +480,7 @@ pub(crate) fn reread_touched(touched: &rf_core::touched::Touched, cx: &mut App) 
 /// archive or on a folder in it reads it again. No change notice can be waited for there — a pane's path inside an archive is not a
 /// folder on the disk — and the archive's date may not even move.
 pub(crate) fn reread_archive(archive: &Path, cx: &mut App) {
+    crate::status_drive::invalidate();
     let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
     for (_, ws) in list {
         let Some(ws) = ws.upgrade() else { continue };
@@ -483,6 +488,7 @@ pub(crate) fn reread_archive(archive: &Path, cx: &mut App) {
         for v in views {
             v.update(cx, |v, cx| v.reread_archive(archive, cx));
         }
+        ws.update(cx, |_, cx| cx.notify());
     }
 }
 
@@ -515,24 +521,29 @@ pub(crate) fn select_arrived_in_dir(dir: &Path, names: Vec<String>, cx: &mut App
 /// Arms auto-focus of newly created non-temporary entries in every open pane currently showing `dir`
 /// (e.g. when an external archiver such as NxTools drops a `.nxtools-drop-*` marker to discover the
 /// target folder and extracts the real files right afterwards).
+///
+/// Deferred so callers running inside a `FolderView` or `Workspace` entity listener (such as
+/// `FolderView::on_drop`) never re-entrantly read the currently leased entity.
 pub(crate) fn arm_focus_new_entries_in_dir(dir: &Path, duration: std::time::Duration, cx: &mut App) {
     let target = folder_match_key(dir);
-    let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
-    for (_, ws) in list {
-        let Some(ws) = ws.upgrade() else { continue };
-        let views: Vec<Entity<FolderView>> = ws
-            .read(cx)
-            .tabs
-            .iter()
-            .flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone()))
-            .collect();
-        for v in views {
-            let matches = v.read(cx).location().path().is_some_and(|p| folder_match_key(p) == target);
-            if matches {
-                v.update(cx, |v, _| v.arm_focus_new_entries(duration));
+    cx.defer(move |cx| {
+        let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+        for (_, ws) in list {
+            let Some(ws) = ws.upgrade() else { continue };
+            let views: Vec<Entity<FolderView>> = ws
+                .read(cx)
+                .tabs
+                .iter()
+                .flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone()))
+                .collect();
+            for v in views {
+                let matches = v.read(cx).location().path().is_some_and(|p| folder_match_key(p) == target);
+                if matches {
+                    v.update(cx, |v, _| v.arm_focus_new_entries(duration));
+                }
             }
         }
-    }
+    });
 }
 
 /// Whether `sources` contains a direct NxTools drag-extraction locator marker (`.nxtools-drop-*`),
@@ -1649,6 +1660,7 @@ impl Workspace {
             crumb_room: Default::default(),
             hd_installed: crate::addons::installed(crate::hyperdownload::ID).is_some(),
             hd_seen: crate::addons::CHANGES.load(std::sync::atomic::Ordering::Relaxed),
+            status_drive: Default::default(),
             last_session: Vec::new(),
             _bulk_sub: None,
             _sync_sub: None,
@@ -6462,14 +6474,23 @@ impl Workspace {
             })
     }
 
-    fn render_statusbar(&mut self, p: &Palette, strip_bar_w: Option<f32>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let tab = self.active_tab().read(cx);
-        let count = tab.item_count();
-        let (sel, sel_size, has_dir) = tab.selection_summary();
-        let loading = tab.loading;
-        let ms = tab.load_ms;
-        let in_folder = tab.location().path().is_some() || matches!(tab.location(), Location::Tag(_) | Location::Library { .. });
-        let git = tab.git.clone();
+    fn render_statusbar(&mut self, p: &Palette, status_bar_w: f32, show_strip: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (count, (sel, sel_size, has_dir), loading, ms, location, in_folder, git, search_stage, prop_status) = {
+            let tab = self.active_tab().read(cx);
+            let loc = tab.location().clone();
+            let in_folder = loc.path().is_some() || matches!(loc, Location::Tag(_) | Location::Library { .. });
+            (
+                tab.item_count(),
+                tab.selection_summary(),
+                tab.loading,
+                tab.load_ms,
+                loc,
+                in_folder,
+                tab.git.clone(),
+                tab.search_stage,
+                tab.prop_status(),
+            )
+        };
         // Settings → Developer tools → "Open in editor" button
         let ide_button = {
             let prefs = cx.global::<crate::settings::Settings>();
@@ -6478,7 +6499,7 @@ impl Workspace {
                 crate::settings::IdePref::GitRepos => git.is_some(),
                 crate::settings::IdePref::Never => false,
             };
-            let dir = tab.location().path().map(Path::to_path_buf);
+            let dir = location.path().map(Path::to_path_buf);
             let ide = prefs.ide_path.clone();
             (show && dir.is_some()).then(|| {
                 let dir = dir.unwrap();
@@ -6498,6 +6519,8 @@ impl Workspace {
         };
         let mut left = h_flex().gap_3();
         let mut busy = false;
+        let search_active = in_folder && loading && search_stage.is_some();
+        let prop_active = in_folder && prop_status.is_some();
         if in_folder {
             left = left.child(crate::i18n::items(count));
             if sel > 0 {
@@ -6510,29 +6533,41 @@ impl Workspace {
             }
             if loading {
                 // a search says which step it is on (issue 67)
-                let text = tab.search_stage.map_or_else(|| t!("Yükleniyor…").to_string(), |s| s.text().to_string());
+                let text = search_stage.map_or_else(|| t!("Yükleniyor…").to_string(), |s| s.text().to_string());
                 left = left.child(text);
                 busy = true;
             }
             // values being read for a sort or grouping by a property column
-            if let Some(s) = tab.prop_status() {
+            if let Some(s) = prop_status {
                 left = left.child(s);
                 busy = true;
             }
         }
         // a running operation's strip, given what else this bar holds (it takes the room that is left)
-        let strip = strip_bar_w.and_then(|bar_w| {
-            let held = rf_core::transfer::BarContents {
-                items: in_folder,
-                selected: in_folder && sel > 0,
-                busy,
-                git: git.is_some(),
-                ide: ide_button.is_some(),
-                update: matches!(crate::installer::state(), crate::installer::State::Ready(_)),
-            };
-            crate::transfer_view::strip(&self.ops, p, rf_core::transfer::strip_room(bar_w, held), cx)
-        });
+        let update_ready = matches!(crate::installer::state(), crate::installer::State::Ready(_));
+        let held = rf_core::transfer::BarContents {
+            items: in_folder,
+            selected: in_folder && sel > 0,
+            busy,
+            git: git.is_some(),
+            ide: ide_button.is_some(),
+            update: update_ready,
+        };
+        let strip_room = rf_core::transfer::strip_room(status_bar_w, held);
+        let strip = show_strip
+            .then(|| crate::transfer_view::strip(&self.ops, p, strip_room, cx))
+            .flatten();
         let perf = cx.global::<crate::settings::Settings>().show_perf_info;
+        let drive_occupied = strip.is_some() || search_active || prop_active;
+        let drive_room = (strip_room - if perf { 110.0 } else { 0.0 }).max(0.0);
+        let drive_space = if !drive_occupied {
+            let places_drives = self.places.read(cx).drives.clone();
+            self.status_drive.render(&location, false, drive_room, p, &places_drives, cx)
+        } else {
+            None
+        };
+        let has_other_right = git.is_some() || ide_button.is_some() || update_ready || perf;
+        let drive_divider = (drive_space.is_some() && has_other_right).then(|| div().w(px(1.)).h(px(12.)).bg(p.divider));
         h_flex()
             .h(px(32.))
             .flex_shrink_0()
@@ -6594,7 +6629,7 @@ impl Workspace {
                     }))
                     .children(ide_button)
                     // a downloaded update: one click restarts into it
-                    .children(matches!(crate::installer::state(), crate::installer::State::Ready(_)).then(|| {
+                    .children(update_ready.then(|| {
                         h_flex()
                             .id("update-ready")
                             .h(px(22.))
@@ -6612,7 +6647,9 @@ impl Workspace {
                             })
                     }))
                     .children(ms.filter(|_| in_folder && perf).map(|ms| format!("{ms} ms")))
-                    .children(perf.then(|| render_backend_badge(p))),
+                    .children(perf.then(|| render_backend_badge(p)))
+                    .children(drive_divider)
+                    .children(drive_space),
             )
     }
 }
@@ -7568,11 +7605,12 @@ impl Render for Workspace {
                 .into_any_element()
         });
         // (the status bar is the content panel's: the window less the sidebar when it is shown, and the panel's margin)
-        let strip_bar_w = (surface == crate::transfer_view::Surface::Strip).then(|| (f32::from(window.viewport_size().width) - content_side_used - 10.0).max(0.0));
+        let status_bar_w = (f32::from(window.viewport_size().width) - content_side_used - 10.0).max(0.0);
+        let show_strip = surface == crate::transfer_view::Surface::Strip;
         let cards = (surface == crate::transfer_view::Surface::Card)
             .then(|| crate::transfer_view::cards(&self.ops, &p, if show_statusbar { 44.0 } else { 12.0 }, cx))
             .flatten();
-        let status = self.render_statusbar(&p, strip_bar_w, cx);
+        let status = self.render_statusbar(&p, status_bar_w, show_strip, cx);
         let picker_footer = self.picker.clone().map(|pk| crate::picker::footer(self, &pk, &p, window, cx));
         let star_strip = (self.picker.is_none() && crate::installer::star_due(cx.global::<crate::settings::Settings>())).then(|| {
             let action = |id: &'static str, label: &'static str, star: bool| {
