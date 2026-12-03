@@ -200,7 +200,7 @@ impl FolderView {
                     }
                 };
                 let (open_with, own_later) = if open_with_later.is_some() { (None, own) } else { (Some(with_own_programs(&me, own, open_with)), Vec::new()) };
-                let more = with_packaged(packaged, more, cx.global::<crate::settings::Settings>().menu.prefer_classic_commands);
+                let more = with_packaged(&me, packaged, more, cx.global::<crate::settings::Settings>().menu.prefer_classic_commands);
                 if let Pending::Ready(v) = &more {
                     remember_more(more_key.clone(), v.is_empty());
                 }
@@ -1618,13 +1618,15 @@ fn packaged_commands(shown: Vec<rf_win::pkgverbs::Shown>) -> Vec<Packaged> {
         .collect()
 }
 
-fn packaged_items(cmds: Vec<Packaged>) -> Vec<Item> {
+fn packaged_items(me: &Me, cmds: Vec<Packaged>) -> Vec<Item> {
     cmds.into_iter()
         .map(|c| {
             let picture = c.icon.as_ref().and_then(crate::image_cache::to_render_image).map(MenuIcon::Image).unwrap_or_else(|| icon(L::Package));
             if c.sub.is_empty() {
                 let id = c.id;
-                Item::action(c.title, picture, move |_, _| {
+                let me = me.clone();
+                Item::action(c.title, picture, move |_, cx| {
+                    let _ = me.update(cx, |v, _| v.arm_focus_new_entries(std::time::Duration::from_secs(45)));
                     rf_win::sta::run(move |_| {
                         if let Err(e) = rf_win::pkgverbs::invoke(id) {
                             log::warn!("packaged menu command: {e:#}");
@@ -1634,7 +1636,7 @@ fn packaged_items(cmds: Vec<Packaged>) -> Vec<Item> {
                 .enabled(c.enabled)
                 .mnemonic(c.mnemonic)
             } else {
-                Item::sub(c.title, picture, packaged_items(c.sub)).mnemonic(c.mnemonic)
+                Item::sub(c.title, picture, packaged_items(me, c.sub)).mnemonic(c.mnemonic)
             }
         })
         .collect()
@@ -1645,11 +1647,11 @@ fn packaged_items(cmds: Vec<Packaged>) -> Vec<Item> {
 ///
 /// A program may register the same command in both menus (NanaZip: "NanaZip" twice, one under the other). It is listed once: the new
 /// menu's entry unless `prefer_classic` (the setting), then the classic one.
-fn with_packaged(packaged: Vec<Packaged>, rest: Pending, prefer_classic: bool) -> Pending {
+fn with_packaged(me: &Me, packaged: Vec<Packaged>, rest: Pending, prefer_classic: bool) -> Pending {
     if packaged.is_empty() {
         return rest;
     }
-    let mut items = packaged_items(packaged);
+    let mut items = packaged_items(me, packaged);
     let mut classic: Vec<Item> = match &rest {
         Pending::Ready(r) => r.to_vec(),
         _ => Vec::new(),
@@ -2036,17 +2038,41 @@ fn convert_menu(me: &Me, items: &[PathBuf], targets: Vec<crate::converter::Targe
         }
         prev_cat = Some(target.category);
         let sources = items.to_vec();
+        let src_dir = sources.first().and_then(|p| p.parent()).map(std::path::Path::to_path_buf);
         let me_done = me.clone();
         let mut row = Item::action(target.label, icon(target.icon()), move |_, cx| {
             let me_refresh = me_done.clone();
+            let src_dir = src_dir.clone();
             crate::converter::start_conversion(
                 cx,
                 sources.clone(),
                 target,
-                Some(Box::new(move |ok, cx| {
-                    if ok {
-                        let _ = me_refresh.update(cx, |v, cx| v.refresh(cx));
+                Some(Box::new(move |ok, outputs, cx| {
+                    if !ok && outputs.is_empty() {
+                        return;
                     }
+                    let _ = me_refresh.update(cx, |v, cx| {
+                        let Some(cur_dir) = v.location().path().map(std::path::Path::to_path_buf) else { return };
+                        let cur_loc = Location::Path(cur_dir);
+                        let names: Vec<String> = outputs
+                            .iter()
+                            .filter(|p| {
+                                p.parent().is_some_and(|parent| {
+                                    crate::workspace::same_folder_location(&Location::Path(parent.to_path_buf()), &cur_loc)
+                                })
+                            })
+                            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                            .collect();
+                        if !names.is_empty() {
+                            v.select_when_listed_nearest(names, cx);
+                        } else if ok
+                            && src_dir.as_ref().is_some_and(|dir| {
+                                crate::workspace::same_folder_location(&Location::Path(dir.clone()), &cur_loc)
+                            })
+                        {
+                            v.soft_reload(cx);
+                        }
+                    });
                 })),
             );
         });
@@ -2113,6 +2139,7 @@ fn to_items(me: &Me, session: u64, items: &[ShellItem], cx: &mut App) -> Vec<Ite
 }
 
 fn invoke_shell(me: &Me, session: u64, id: u32, cx: &mut App) {
+    let _ = me.update(cx, |v, _| v.arm_focus_new_entries(std::time::Duration::from_secs(45)));
     let (tx, rx) = oneshot::channel();
     rf_win::sta::run(move |owner| {
         let r = rf_win::ctxmenu::invoke(owner, session, id, cursor());
@@ -2129,11 +2156,16 @@ fn invoke_shell(me: &Me, session: u64, id: u32, cx: &mut App) {
             match outcome {
                 // a phone's folder has no inline rename here
                 Ok(Some(MenuOutcome::Rename)) if !shell_folder => {
+                    v.disarm_focus_new_entries();
                     v.request_rename();
                     cx.notify();
                 }
                 // what the shell did on a device (a deletion, a new folder) isn't watched: list again
-                Ok(Some(MenuOutcome::Invoked(_) | MenuOutcome::Rename)) if shell_folder => v.refresh(cx),
+                Ok(Some(MenuOutcome::Invoked(_) | MenuOutcome::Rename)) if shell_folder => {
+                    v.disarm_focus_new_entries();
+                    v.refresh(cx);
+                }
+                Ok(None) | Err(_) => v.disarm_focus_new_entries(),
                 _ => {}
             }
         });

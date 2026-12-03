@@ -193,6 +193,8 @@ pub struct Workspace {
     addr_history_open: bool,
     /// Timestamp when outside-click dismissed `addr_history_open` (prevents toggle button click from immediately reopening).
     addr_history_closed: Option<std::time::Instant>,
+    /// Persistent scroll handle for the address-bar history dropdown.
+    addr_history_scroll: ScrollHandle,
     search: Entity<InputState>,
     /// Files' "Filter by" strip under the command bar (name filter for this folder).
     filter_bar: bool,
@@ -484,6 +486,65 @@ pub(crate) fn reread_archive(archive: &Path, cx: &mut App) {
     }
 }
 
+/// Selects and scrolls to `names` in every open folder pane currently showing `dir`
+/// (e.g. after a built-in archive extraction finishes without navigating into the result).
+pub(crate) fn select_arrived_in_dir(dir: &Path, names: Vec<String>, cx: &mut App) {
+    if names.is_empty() {
+        return;
+    }
+    let target = folder_match_key(dir);
+    let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+    for (_, ws) in list {
+        let Some(ws) = ws.upgrade() else { continue };
+        let views: Vec<Entity<FolderView>> = ws
+            .read(cx)
+            .tabs
+            .iter()
+            .flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone()))
+            .collect();
+        for v in views {
+            let matches = v.read(cx).location().path().is_some_and(|p| folder_match_key(p) == target);
+            if matches {
+                let names = names.clone();
+                v.update(cx, |v, cx| v.select_when_listed(names, cx));
+            }
+        }
+    }
+}
+
+/// Arms auto-focus of newly created non-temporary entries in every open pane currently showing `dir`
+/// (e.g. when an external archiver such as NxTools drops a `.nxtools-drop-*` marker to discover the
+/// target folder and extracts the real files right afterwards).
+pub(crate) fn arm_focus_new_entries_in_dir(dir: &Path, duration: std::time::Duration, cx: &mut App) {
+    let target = folder_match_key(dir);
+    let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+    for (_, ws) in list {
+        let Some(ws) = ws.upgrade() else { continue };
+        let views: Vec<Entity<FolderView>> = ws
+            .read(cx)
+            .tabs
+            .iter()
+            .flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone()))
+            .collect();
+        for v in views {
+            let matches = v.read(cx).location().path().is_some_and(|p| folder_match_key(p) == target);
+            if matches {
+                v.update(cx, |v, _| v.arm_focus_new_entries(duration));
+            }
+        }
+    }
+}
+
+/// Whether `sources` contains a direct NxTools drag-extraction locator marker (`.nxtools-drop-*`),
+/// meaning NxTools will delete the marker and extract the actual files into `dest` right after the drop.
+fn is_nxtools_marker_drop(sources: &[PathBuf]) -> bool {
+    sources.iter().any(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().starts_with(".nxtools-drop-"))
+    })
+}
+
 /// Whether any app window (not a menu / flyout popup) is still open.
 /// The open main windows (not Settings, DirectLook or popups).
 pub fn main_windows(cx: &App) -> Vec<AnyWindowHandle> {
@@ -689,26 +750,33 @@ fn remember_named(list: &mut Vec<crate::settings::NamedSession>, session: crate:
     }
 }
 
-/// Selects `file` in the newest window whose current tab shows its folder (and brings that window
-/// forward); false when none does.
+/// Selects `file` in the newest non-picker window that already has its folder open in any tab/pane,
+/// brings that window reliably to the foreground, switches to the tab/pane, and selects/scrolls to `file`;
+/// returns `false` when no open window currently shows that folder.
 fn select_in_open_folder(file: &std::path::Path, cx: &mut App) -> bool {
     let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else { return false };
-    let key = |p: &std::path::Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
-    let want = key(dir);
+    let loc = Location::Path(dir.to_path_buf());
     let name = name.to_string_lossy().into_owned();
     let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
     for (handle, ws) in list.into_iter().rev() {
         let Some(ws) = ws.upgrade() else { continue };
-        let view = ws.read(cx).active_view();
-        let here = matches!(view.read(cx).location(), Location::Path(p) if key(p) == want);
-        if !here {
-            continue;
-        }
+        let found = {
+            let r = ws.read(cx);
+            if r.picker.is_some() {
+                None
+            } else {
+                r.tab_showing_match(&loc, false, cx)
+            }
+        };
+        let Some((ix, is_right)) = found else { continue };
         let name = name.clone();
         if handle
             .update(cx, |_, window, cx| {
-                view.update(cx, |v, cx| v.select_now(name, cx));
-                window.activate_window();
+                focus_window_in_front(window);
+                ws.update(cx, |w, cx| {
+                    w.activate_matching_tab(ix, is_right, window, cx);
+                    w.active_tab().update(cx, |v, cx| v.select_now(name, cx));
+                });
             })
             .is_ok()
         {
@@ -757,6 +825,17 @@ fn active_filesystem_path(ws: &Entity<Workspace>, cx: &App) -> Option<PathBuf> {
     }
 }
 
+fn active_selected_paths(ws: &Entity<Workspace>, cx: &App) -> Vec<PathBuf> {
+    let view = ws.read(cx).active_tab().read(cx);
+    view.visible
+        .iter()
+        .copied()
+        .filter(|ei| view.selected.contains(ei))
+        .filter_map(|ei| view.path_of(ei))
+        .take(64)
+        .collect()
+}
+
 fn find_workspace_by_hwnd(
     target_hwnd: isize,
     cx: &mut App,
@@ -802,6 +881,19 @@ pub fn handle_nav_request(req: rf_win::nav_pipe::Request, cx: &mut App) -> rf_wi
                 Some(path) => Reply::Ok(path),
                 None => Reply::Err("not_filesystem".into()),
             }
+        }
+        Request::GetActiveState { hwnd } => {
+            let Some((_, ws, is_picker)) = find_workspace_by_hwnd(hwnd, cx) else {
+                return Reply::Err("no_window".into());
+            };
+            if is_picker {
+                return Reply::Err("not_browser".into());
+            }
+            let Some(dir) = active_filesystem_path(&ws, cx) else {
+                return Reply::Err("not_filesystem".into());
+            };
+            let selected = active_selected_paths(&ws, cx);
+            Reply::ActiveState { dir, selected }
         }
         Request::Navigate { hwnd, path } => {
             if !is_existing_rooted_dir(&path) {
@@ -913,20 +1005,25 @@ pub(crate) fn same_folder_location(a: &Location, b: &Location) -> bool {
     }
 }
 
-/// Brings a window to the foreground (restoring from minimized and falling back to `bring_to_front` when Windows only flashes).
+/// Brings a window to the foreground (restoring from minimized and falling back to `bring_to_front`
+/// whenever Windows refuses a plain foreground request or only flashes the taskbar button).
 fn focus_window_in_front(window: &mut Window) {
     let hwnd = crate::look::window::hwnd_of(window);
     if hwnd == 0 {
         window.activate_window();
-    } else {
-        if rf_win::window::is_minimized(hwnd) {
-            rf_win::window::restore(hwnd);
+        return;
+    }
+    if rf_win::window::is_minimized(hwnd) {
+        rf_win::window::restore(hwnd);
+    }
+    match rf_win::switcher::activate::activate(&mut rf_win::switcher::activate::Win32Ops, hwnd) {
+        rf_win::switcher::activate::Outcome::Done => {
+            if !rf_win::window::is_foreground(hwnd) {
+                rf_win::window::bring_to_front(hwnd);
+            }
         }
-        match rf_win::switcher::activate::activate(&mut rf_win::switcher::activate::Win32Ops, hwnd) {
-            rf_win::switcher::activate::Outcome::Done => {}
-            rf_win::switcher::activate::Outcome::Flashed => rf_win::window::bring_to_front(hwnd),
-            rf_win::switcher::activate::Outcome::Gone => window.activate_window(),
-        }
+        rf_win::switcher::activate::Outcome::Flashed => rf_win::window::bring_to_front(hwnd),
+        rf_win::switcher::activate::Outcome::Gone => window.activate_window(),
     }
 }
 
@@ -951,13 +1048,13 @@ fn activate_existing_folder_in_any_window(loc: &Location, select: Option<&str>, 
         let sel = select.map(str::to_string);
         if handle
             .update(cx, |_, window, cx| {
+                focus_window_in_front(window);
                 ws.update(cx, |w, cx| {
                     w.activate_matching_tab(ix, is_right, window, cx);
                     if let Some(name) = sel {
                         w.active_tab().update(cx, |v, cx| v.select_now(name, cx));
                     }
                 });
-                focus_window_in_front(window);
             })
             .is_ok()
         {
@@ -1053,24 +1150,11 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
         let (target, sel) = (loc.clone(), select.clone());
         let ok = handle
             .update(cx, |_, window, cx| {
-                ws.update(cx, |w, cx| w.open_tab_selecting(target, sel, window, cx));
                 // In front, as Explorer's window comes: the request comes from another program (Win+E caught by the dock, the
                 // desktop, a download manager, WeChat), so this program is not the one in front and a plain request to come
-                // forward can be refused (issue 379). Restore synchronously if minimized and fall back to bring_to_front if
-                // Windows only flashed the taskbar button.
-                let hwnd = crate::look::window::hwnd_of(window);
-                if hwnd == 0 {
-                    window.activate_window();
-                } else {
-                    if rf_win::window::is_minimized(hwnd) {
-                        rf_win::window::restore(hwnd);
-                    }
-                    match rf_win::switcher::activate::activate(&mut rf_win::switcher::activate::Win32Ops, hwnd) {
-                        rf_win::switcher::activate::Outcome::Done => {}
-                        rf_win::switcher::activate::Outcome::Flashed => rf_win::window::bring_to_front(hwnd),
-                        rf_win::switcher::activate::Outcome::Gone => window.activate_window(),
-                    }
-                }
+                // forward can be refused (issue 379).
+                focus_window_in_front(window);
+                ws.update(cx, |w, cx| w.open_tab_selecting(target, sel, window, cx));
             })
             .is_ok();
         if ok {
@@ -1128,21 +1212,9 @@ pub(crate) fn trigger_launch(action: crate::settings::LaunchAction, folder: &str
     let activate_existing = |handle: &AnyWindowHandle, cx: &mut App, open_tab: Option<Location>, ws: Option<Entity<Workspace>>| -> bool {
         handle
             .update(cx, |_, window, cx| {
+                focus_window_in_front(window);
                 if let (Some(loc), Some(ws)) = (open_tab, ws) {
                     ws.update(cx, |w, cx| w.open_tab_selecting(loc, None, window, cx));
-                }
-                let hwnd = crate::look::window::hwnd_of(window);
-                if hwnd == 0 {
-                    window.activate_window();
-                } else {
-                    if rf_win::window::is_minimized(hwnd) {
-                        rf_win::window::restore(hwnd);
-                    }
-                    match rf_win::switcher::activate::activate(&mut rf_win::switcher::activate::Win32Ops, hwnd) {
-                        rf_win::switcher::activate::Outcome::Done => {}
-                        rf_win::switcher::activate::Outcome::Flashed => rf_win::window::bring_to_front(hwnd),
-                        rf_win::switcher::activate::Outcome::Gone => window.activate_window(),
-                    }
                 }
             })
             .is_ok()
@@ -1308,8 +1380,8 @@ impl Workspace {
                     let (loc, select) = parse_launch(&msg);
                     let ok = this
                         .update_in(cx, |ws, window, cx| {
+                            focus_window_in_front(window);
                             ws.open_tab_selecting(loc, select, window, cx);
-                            window.activate_window();
                         })
                         .is_ok();
                     if !ok {
@@ -1530,6 +1602,7 @@ impl Workspace {
             _addr_task: None,
             addr_history_open: false,
             addr_history_closed: None,
+            addr_history_scroll: ScrollHandle::new(),
             search,
             filter_bar: false,
             filter_input,
@@ -2268,6 +2341,7 @@ impl Workspace {
         let q = self.active_tab().read(cx).filter.query.clone();
         self.search.update(cx, |s, cx| s.set_value(q, window, cx));
         self.editing_address = false;
+        self.addr_history_open = false;
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -3274,7 +3348,20 @@ impl Workspace {
         if history.is_empty() {
             return None;
         }
-        let mut list = v_flex().absolute().top(px(if self.opus_layout(cx) { 34. } else { 38. })).left_0().right_0().py_1().rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(p.border).shadow_lg();
+        let mut list = v_flex()
+            .id("search-hist-popup")
+            .absolute()
+            .top(px(if self.opus_layout(cx) { 34. } else { 38. }))
+            .left_0()
+            .right_0()
+            .py_1()
+            .rounded(theme::RADIUS)
+            .bg(p.card_bg)
+            .border_1()
+            .border_color(p.border)
+            .shadow_lg()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation());
         let row = |id: ElementId| h_flex().id(id).mx_1().px_2().h(px(28.)).gap_2().items_center().rounded(theme::RADIUS_SM).text_sm().hover(|s| s.bg(p.hover)).cursor_pointer();
         for (i, q) in history.into_iter().enumerate() {
             let query = q.clone();
@@ -3316,6 +3403,7 @@ impl Workspace {
         }
         let alias_mode = self.address.read(cx).value().trim_start().starts_with(crate::aliases::PREFIX);
         let mut list = v_flex()
+            .id("addr-sug-popup")
             .absolute()
             .top(px(if self.opus_layout(cx) { 34. } else { 38. }))
             .left_0()
@@ -3325,7 +3413,9 @@ impl Workspace {
             .bg(p.card_bg)
             .border_1()
             .border_color(p.border)
-            .shadow_lg();
+            .shadow_lg()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation());
         for (i, path) in self.addr_suggest.iter().enumerate() {
             let sel = self.addr_sel == Some(i);
             let target = path.clone();
@@ -3377,6 +3467,7 @@ impl Workspace {
         self.clear_suggestions();
         self.editing_address = false;
         self.search_mode = false;
+        self.addr_history_scroll.set_offset(point(px(0.), px(0.)));
         self.addr_history_open = true;
         cx.notify();
     }
@@ -3414,7 +3505,11 @@ impl Workspace {
         let visits = crate::folder_history::snapshot();
         let entries = collect_address_history(&visits, tab_paths, 24);
 
-        let mut scroll = v_flex().id("addr-hist-scroll").max_h(px(340.)).overflow_y_scroll();
+        let mut scroll = v_flex()
+            .id("addr-hist-scroll")
+            .max_h(px(340.))
+            .overflow_y_scroll()
+            .track_scroll(&self.addr_history_scroll);
         let row = |id: ElementId| {
             h_flex()
                 .id(id)
@@ -3501,6 +3596,9 @@ impl Workspace {
             .border_1()
             .border_color(p.border)
             .shadow_lg()
+            // Occlude hit-testing & stop wheel propagation so scrolling the history list never scrolls the folder view underneath.
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
                 if this.addr_history_open {
@@ -6724,9 +6822,14 @@ pub(crate) fn drop_files_then(paths: &ExternalPaths, dest: PathBuf, cx: &mut App
     if rf_win::dnd::is_invalid_drop_as(&sources, &dest, crate::ops::drop_transfer(&sources, &dest, ctrl, shift)) {
         return;
     }
+    let marker_drop = is_nxtools_marker_drop(&sources);
+    if marker_drop {
+        arm_focus_new_entries_in_dir(&dest, std::time::Duration::from_secs(60), cx);
+    }
     let (sources, held) = hold_archiver_drop(sources, &std::env::temp_dir());
     let kind = crate::ops::drop_transfer(&sources, &dest, ctrl, shift);
     let count = sources.len();
+    let dest_for_focus = dest.clone();
     crate::status_center::transfer_then(cx, kind, sources, dest, move |arrived, cx| {
         // what was kept for the transfer goes once every item has arrived (a Discord report, 2026-12-01: 20.7 GB of a game's
         // extracted files stayed in TEMP after they had been copied to another drive). A transfer that did not finish leaves them
@@ -6736,6 +6839,16 @@ pub(crate) fn drop_files_then(paths: &ExternalPaths, dest: PathBuf, cx: &mut App
                 Ok(()) => log::info!("drop from an archiver: {} cleaned up", here.display()),
                 Err(e) => log::warn!("drop from an archiver: could not clean up {}: {e}", here.display()),
             });
+        }
+        if !marker_drop {
+            let names: Vec<String> = arrived
+                .into_iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .filter(|n| !crate::folder_view::is_temp_staging_name(n))
+                .collect();
+            if !names.is_empty() {
+                select_arrived_in_dir(&dest_for_focus, names, cx);
+            }
         }
         after(cx)
     });

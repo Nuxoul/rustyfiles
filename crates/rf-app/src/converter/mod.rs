@@ -75,11 +75,12 @@ impl Drop for TempDirGuard {
 }
 
 /// Starts a background conversion job tracked in the Status Center.
+/// `on_done` receives `(succeeded, created_output_paths, cx)`.
 pub fn start_conversion(
     cx: &mut App,
     sources: Vec<PathBuf>,
     target: TargetFormat,
-    on_done: Option<Box<dyn FnOnce(bool, &mut App)>>,
+    on_done: Option<Box<dyn FnOnce(bool, Vec<PathBuf>, &mut App)>>,
 ) {
     if sources.is_empty() {
         return;
@@ -93,6 +94,14 @@ pub fn start_conversion(
     let title = format!("{} {summary} → {}", t!("Dönüştürülüyor:"), target.label);
     let open_dest = sources[0].parent().map(Path::to_path_buf);
     let listed = sources.clone();
+    let created = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<PathBuf>::new()));
+    let created_work = created.clone();
+    let wrapped_done: Option<Box<dyn FnOnce(bool, &mut App)>> = on_done.map(|cb| {
+        Box::new(move |ok: bool, cx: &mut App| {
+            let outputs = std::mem::take(&mut *created.lock());
+            cb(ok, outputs, cx);
+        }) as Box<dyn FnOnce(bool, &mut App)>
+    });
 
     let id = crate::status_center::start_with_id(
         cx,
@@ -114,11 +123,14 @@ pub fn start_conversion(
                 if src_fmt == target.id && sources.len() > 1 {
                     continue;
                 }
-                if let Err(e) = convert_file(src, src_fmt, target, &tracker.cancel) {
-                    if tracker.cancel.load(Ordering::Relaxed) {
-                        return Ok(false);
+                match convert_file(src, src_fmt, target, &tracker.cancel) {
+                    Ok(paths) => created_work.lock().extend(paths),
+                    Err(e) => {
+                        if tracker.cancel.load(Ordering::Relaxed) {
+                            return Ok(false);
+                        }
+                        errors.push(format!("{name}: {e:#}"));
                     }
-                    errors.push(format!("{name}: {e:#}"));
                 }
                 (tracker.on_progress)(total, (idx + 1) as u32, Some(name));
             }
@@ -127,7 +139,7 @@ pub fn start_conversion(
             }
             Ok(true)
         },
-        on_done,
+        wrapped_done,
     );
     if id != 0 {
         crate::status_center::set_extras(cx, id, Some(title), open_dest, None);

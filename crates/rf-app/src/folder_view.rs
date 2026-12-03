@@ -897,6 +897,13 @@ pub struct FolderView {
     /// Items that just arrived (a paste): selected as they show up in the list, until all are
     /// there or the deadline passes (the watcher can lag behind the copy).
     reselect_many: Option<(Vec<String>, Instant)>,
+    /// When true, `reselect_many` scrolls minimally (`ScrollStrategy::Nearest`) instead of re-centering,
+    /// keeping the current viewport position after in-place operations like format conversion.
+    reselect_many_nearest: bool,
+    /// When set, the next batch of brand-new non-temporary top-level entries observed in this folder
+    /// (e.g. after launching an external archiver from the context menu or double-clicking an archive)
+    /// is automatically selected and focused.
+    focus_new_entries_until: Option<Instant>,
     /// Begin inline rename on the next render (needs a Window).
     pending_rename: bool,
     /// Shown by the Open/Save dialog: opening a file picks it instead.
@@ -1192,6 +1199,8 @@ impl FolderView {
             renamed: None,
             rename_after_load: false,
             reselect_many: None,
+            reselect_many_nearest: false,
+            focus_new_entries_until: None,
             pending_rename: false,
             picking: false,
             home_press: None,
@@ -2236,6 +2245,7 @@ impl FolderView {
         self._load_task = None;
         // a soft reload (watcher) keeps sizes and running walks; a real load starts over
         if !soft {
+            self.focus_new_entries_until = None;
             self.expand_clear();
             self.hover_detail_target = None;
             self.hover_detail_serial += 1;
@@ -2826,8 +2836,14 @@ impl FolderView {
 
     fn apply_reselect(&mut self, cx: &mut Context<Self>) {
         if let Some((names, until)) = self.reselect_many.take() {
-            let want: HashSet<&str> = names.iter().map(String::as_str).collect();
-            let found: Vec<usize> = self.visible.iter().enumerate().filter(|&(_, &i)| want.contains(&*self.entries[i as usize].name)).map(|(vi, _)| vi).collect();
+            let want: HashSet<String> = names.iter().map(|n| fold_entry_name(n).into_owned()).collect();
+            let found: Vec<usize> = self
+                .visible
+                .iter()
+                .enumerate()
+                .filter(|&(_, &i)| want.contains(fold_entry_name(&self.entries[i as usize].name).as_ref()))
+                .map(|(vi, _)| vi)
+                .collect();
             if !found.is_empty() {
                 self.selected.clear();
                 for &vi in &found {
@@ -2836,12 +2852,15 @@ impl FolderView {
                 self.cursor = found.first().copied();
                 self.anchor = found.first().copied();
                 let line = self.scroll_line(found[0]);
-                self.scroll.scroll_to_item(line, ScrollStrategy::Center);
+                let strategy = if self.reselect_many_nearest { ScrollStrategy::Nearest } else { ScrollStrategy::Center };
+                self.scroll.scroll_to_item(line, strategy);
                 cx.notify();
             }
             // keep waiting for the rest while the watcher catches up
             if found.len() < want.len() && Instant::now() < until {
                 self.reselect_many = Some((names, until));
+            } else {
+                self.reselect_many_nearest = false;
             }
         }
         // (the listing no longer holds the old name of a rename that was under way: it landed, and the rows show their own names)
@@ -2851,7 +2870,8 @@ impl FolderView {
             self.renamed = None;
         }
         if let Some(name) = self.reselect.take() {
-            if let Some(vi) = self.visible.iter().position(|&i| &*self.entries[i as usize].name == name) {
+            let want = fold_entry_name(&name);
+            if let Some(vi) = self.visible.iter().position(|&i| fold_entry_name(&self.entries[i as usize].name) == want) {
                 self.select_only(vi);
                 // (after a click in another column the list starts where that column stood, so the item does not jump)
                 if let Some(y) = self.col_carry.take() {
@@ -2938,6 +2958,7 @@ impl FolderView {
             return;
         }
         let Some(new_entries) = self.soft_pending.take() else { return };
+        self.capture_focus_for_new_entries(new_entries.iter().map(|e| e.name.as_ref()), false);
         self.swap_in(new_entries, view, None, cx);
     }
 
@@ -3001,6 +3022,7 @@ impl FolderView {
             }
             _ => None,
         };
+        self.capture_focus_for_new_entries(fresh[kept..].iter().map(|e| e.name.as_ref()), true);
         self.soft_started = Instant::now();
         self.swap_in(fresh, None, sorted, cx);
     }
@@ -5671,19 +5693,88 @@ impl FolderView {
         if names.is_empty() {
             return;
         }
+        self.reselect_many_nearest = false;
         self.reselect_many = Some((names, Instant::now() + std::time::Duration::from_secs(6)));
         self.soft_reload(cx);
+    }
+
+    /// Like [`Self::select_when_listed`], but uses `ScrollStrategy::Nearest` so in-place actions
+    /// (such as format conversion) keep the current scroll position when the output is already on
+    /// screen and never jump back to the top.
+    pub(crate) fn select_when_listed_nearest(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        if names.is_empty() {
+            self.soft_reload(cx);
+            return;
+        }
+        self.reselect_many_nearest = true;
+        self.reselect_many = Some((names, Instant::now() + std::time::Duration::from_secs(6)));
+        self.soft_reload(cx);
+    }
+
+    /// Arms automatic selection & focusing of the next brand-new non-temporary top-level item(s)
+    /// created in this folder within `duration` (e.g. after invoking an external archive tool from
+    /// the context menu or double-clicking an archive).
+    pub(crate) fn arm_focus_new_entries(&mut self, duration: std::time::Duration) {
+        if self.location().path().is_some() && !self.is_multi_folder() && !self.is_search() {
+            self.focus_new_entries_until = Some(Instant::now() + duration);
+        }
+    }
+
+    pub(crate) fn disarm_focus_new_entries(&mut self) {
+        self.focus_new_entries_until = None;
+    }
+
+    fn capture_focus_for_new_entries<'a>(&mut self, incoming: impl IntoIterator<Item = &'a str>, from_patch: bool) {
+        let Some(until) = self.focus_new_entries_until else { return };
+        let now = Instant::now();
+        if now >= until {
+            self.focus_new_entries_until = None;
+            return;
+        }
+        if self.reselect.is_some() || self.reselect_many.is_some() || self.renaming.is_some() || self.is_search() || self.is_multi_folder() {
+            return;
+        }
+        let incoming_vec: Vec<&'a str> = incoming.into_iter().collect();
+        let added = newly_added_focus_names(self.entries.iter().map(|e| e.name.as_ref()), incoming_vec.iter().copied());
+        if !added.is_empty() {
+            self.focus_new_entries_until = None;
+            self.reselect_many_nearest = false;
+            self.reselect_many = Some((added, now + std::time::Duration::from_secs(3)));
+        } else if from_patch && incoming_vec.iter().any(|n| is_temp_staging_name(n)) {
+            // An external archiver (e.g. NxTools `.nxpart-*` or Bandizip `~Bndz*`) is actively
+            // writing a staging file; keep the window alive until it atomically renames to the
+            // final filename.
+            self.focus_new_entries_until = Some(now + std::time::Duration::from_secs(60));
+        }
     }
 
     pub(crate) fn set_reselect(&mut self, name: String) {
         self.reselect = Some(name);
     }
 
-    /// Selects `name` and scrolls to it: now when the folder is listed, or once it is.
+    /// Selects `name` and scrolls to it (centered): immediately when already listed, clearing an
+    /// active name filter if that hid it, or reloading softly and waiting when the file just landed
+    /// on disk before the folder watcher caught up.
     pub(crate) fn select_now(&mut self, name: String, cx: &mut Context<Self>) {
-        self.reselect = Some(name);
-        if !self.loading {
+        self.reselect = Some(name.clone());
+        self.center_reselect = true;
+        if self.loading {
+            cx.notify();
+            return;
+        }
+        let want = fold_entry_name(&name);
+        let in_visible = self.visible.iter().any(|&i| fold_entry_name(&self.entries[i as usize].name) == want);
+        if !in_visible && !self.filter.query.is_empty() && self.entries.iter().any(|e| fold_entry_name(&e.name) == want) {
+            self.filter.query.clear();
+            self.rebuild_visible();
+        }
+        let now_visible = self.visible.iter().any(|&i| fold_entry_name(&self.entries[i as usize].name) == want);
+        if now_visible {
             self.apply_reselect(cx);
+        } else {
+            self.reselect = None;
+            self.center_reselect = false;
+            self.select_when_listed(vec![name], cx);
         }
         cx.notify();
     }
@@ -5949,6 +6040,9 @@ impl FolderView {
         } else if is_lnk(&path) {
             self.open_shortcut(path, cx);
         } else {
+            if crate::archive_view::may_be_archive_name(&path) {
+                self.arm_focus_new_entries(std::time::Duration::from_secs(60));
+            }
             open_in_background_sorted(path, self.sort.key, self.sort.dir == SortDir::Asc, cx);
         }
     }
@@ -9794,9 +9888,65 @@ pub(crate) fn sort_uses_size(primary: SortKey, secondary: &[(SortKey, SortDir)])
     primary == SortKey::Size || secondary.iter().any(|(k, _)| *k == SortKey::Size)
 }
 
+/// Case-folds a filename for Windows case-insensitive comparisons without allocating for lowercase ASCII.
+fn fold_entry_name(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        std::borrow::Cow::Owned(s.to_lowercase())
+    }
+}
+
+/// Whether `name` looks like a transient staging/temp file or folder created by archivers,
+/// downloaders, or Office apps before renaming to the final output.
+pub(crate) fn is_temp_staging_name(name: &str) -> bool {
+    let lower = fold_entry_name(name);
+    let s = lower.as_ref();
+    if s.is_empty() {
+        return true;
+    }
+    const PREFIXES: [&str; 8] = ["~$", ".~", ".__", "~bndz", "~bz", "__rar_", ".nxpart-", ".nxtools-"];
+    const SUFFIXES: [&str; 12] = [
+        ".tmp",
+        ".temp",
+        ".part",
+        ".partial",
+        ".crdownload",
+        ".download",
+        ".ferrying",
+        ".!qb",
+        ".!ut",
+        ".filepart",
+        ".opdownload",
+        ".bc!",
+    ];
+    PREFIXES.iter().any(|p| s.starts_with(p)) || SUFFIXES.iter().any(|suf| s.ends_with(suf))
+}
+
+/// Returns brand-new, non-temporary entry names from `incoming` that did not exist in `existing`
+/// (case-insensitive, deduplicated while preserving arrival order).
+pub(crate) fn newly_added_focus_names<'a, 'b>(
+    existing: impl IntoIterator<Item = &'a str>,
+    incoming: impl IntoIterator<Item = &'b str>,
+) -> Vec<String> {
+    let old: HashSet<String> = existing.into_iter().map(|n| fold_entry_name(n).into_owned()).collect();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for name in incoming {
+        if is_temp_staging_name(name) {
+            continue;
+        }
+        let key = fold_entry_name(name).into_owned();
+        if !old.contains(&key) && seen.insert(key) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod size_sort_tests {
-    use super::sort_uses_size;
+    use super::{is_temp_staging_name, newly_added_focus_names, sort_uses_size};
     use rf_core::sort::{SortDir, SortKey};
 
     #[test]
@@ -9805,5 +9955,31 @@ mod size_sort_tests {
         assert!(sort_uses_size(SortKey::Type, &[(SortKey::Size, SortDir::Desc)]));
         assert!(!sort_uses_size(SortKey::Name, &[]));
         assert!(!sort_uses_size(SortKey::Name, &[(SortKey::Modified, SortDir::Desc)]));
+    }
+
+    #[test]
+    fn temp_staging_filter_ignores_archiver_and_download_temps() {
+        assert!(is_temp_staging_name("archive.tmp"));
+        assert!(is_temp_staging_name("foo.PART"));
+        assert!(is_temp_staging_name("~Bndz1234"));
+        assert!(is_temp_staging_name("~$report.docx"));
+        assert!(is_temp_staging_name("big.iso.crdownload"));
+        assert!(is_temp_staging_name("clip.mp4.ferrying"));
+        assert!(is_temp_staging_name(".nxpart-0123456789abcdef-fedcba9876543210"));
+        assert!(is_temp_staging_name(".nxtools-drop-0123456789abcdef"));
+        assert!(is_temp_staging_name(".nxtools-hz5-0123456789abcdef.journal"));
+        assert!(!is_temp_staging_name("extracted_folder"));
+        assert!(!is_temp_staging_name("report.pdf"));
+        assert!(!is_temp_staging_name("setup.exe"));
+    }
+
+    #[test]
+    fn newly_added_focus_names_skips_existing_case_insensitively_and_temps() {
+        let existing = ["Archive.zip", "readme.txt"];
+        let incoming = ["archive.zip", "~Bndz99", "foo.tmp", "Extracted", "extracted", "notes.md"];
+        assert_eq!(
+            newly_added_focus_names(existing, incoming),
+            vec!["Extracted".to_string(), "notes.md".to_string()]
+        );
     }
 }

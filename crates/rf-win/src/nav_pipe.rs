@@ -9,6 +9,7 @@
 //! Commands:
 //! - `INSPECT\t<hwnd>` -> `OK\tbrowser\t<path?>` | `OK\tpicker\t<path?>` | `ERR\t<code>`
 //! - `GET_ACTIVE_DIR\t<hwnd>` -> `OK\t<path>` | `ERR\t<code>`
+//! - `GET_ACTIVE_STATE\t<hwnd>` -> `OK\tstate\t<dir>(\t<selected_path>)*` | `ERR\t<code>`
 //! - `NAVIGATE\t<hwnd>\t<path>` -> `OK\t<confirmed_path>` | `ERR\t<code>`
 //! - `OPEN_FILE\t<hwnd>\t<file_path>` -> `OK\t<file_path>` | `ERR\t<code>`
 
@@ -55,6 +56,7 @@ pub enum WindowKind {
 pub enum Request {
     Inspect { hwnd: isize },
     GetActiveDir { hwnd: isize },
+    GetActiveState { hwnd: isize },
     Navigate { hwnd: isize, path: PathBuf },
     OpenFile { hwnd: isize, path: PathBuf },
 }
@@ -63,6 +65,7 @@ pub enum Request {
 pub enum Reply {
     Ok(PathBuf),
     WindowInfo { kind: WindowKind, path: Option<PathBuf> },
+    ActiveState { dir: PathBuf, selected: Vec<PathBuf> },
     Err(String),
 }
 
@@ -103,6 +106,7 @@ pub fn encode_request(req: &Request) -> String {
     match req {
         Request::Inspect { hwnd } => format!("INSPECT\t{hwnd}"),
         Request::GetActiveDir { hwnd } => format!("GET_ACTIVE_DIR\t{hwnd}"),
+        Request::GetActiveState { hwnd } => format!("GET_ACTIVE_STATE\t{hwnd}"),
         Request::Navigate { hwnd, path } => {
             format!("NAVIGATE\t{hwnd}\t{}", escape(&path.to_string_lossy()))
         }
@@ -129,6 +133,13 @@ pub fn decode_request(line: &str) -> Option<Request> {
                 return None;
             }
             Some(Request::GetActiveDir { hwnd })
+        }
+        "GET_ACTIVE_STATE" => {
+            let hwnd = parts.next()?.parse::<isize>().ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            Some(Request::GetActiveState { hwnd })
         }
         "NAVIGATE" => {
             let hwnd = parts.next()?.parse::<isize>().ok()?;
@@ -161,6 +172,22 @@ pub fn encode_reply(reply: &Reply) -> String {
             let escaped_path = path.as_deref().map(|p| escape(&p.to_string_lossy())).unwrap_or_default();
             format!("OK\t{kind_str}\t{escaped_path}")
         }
+        Reply::ActiveState { dir, selected } => {
+            const MAX_STATE_REPLY_BYTES: usize = 12 * 1024;
+            let mut out = format!("OK\tstate\t{}", escape(&dir.to_string_lossy()));
+            for item in selected {
+                let encoded = escape(&item.to_string_lossy());
+                if encoded.is_empty() {
+                    continue;
+                }
+                if out.len() + 1 + encoded.len() > MAX_STATE_REPLY_BYTES {
+                    break;
+                }
+                out.push('\t');
+                out.push_str(&encoded);
+            }
+            out
+        }
         Reply::Err(code) => format!("ERR\t{}", escape(code)),
     }
 }
@@ -170,16 +197,32 @@ pub fn decode_reply(line: &str) -> Option<Reply> {
     let (kind, rest) = line.split_once('\t')?;
     match kind {
         "OK" => {
-            if let Some((win_kind, raw_path)) = rest.split_once('\t') {
-                if raw_path.contains('\t') {
+            if let Some((tag, payload)) = rest.split_once('\t') {
+                if tag == "state" {
+                    let mut fields = payload.split('\t');
+                    let dir = unescape(fields.next()?)?;
+                    if dir.is_empty() {
+                        return None;
+                    }
+                    let mut selected = Vec::new();
+                    for raw in fields {
+                        let decoded = unescape(raw)?;
+                        if decoded.is_empty() {
+                            return None;
+                        }
+                        selected.push(PathBuf::from(decoded));
+                    }
+                    return Some(Reply::ActiveState { dir: PathBuf::from(dir), selected });
+                }
+                if payload.contains('\t') {
                     return None;
                 }
-                let parsed_kind = match win_kind {
+                let parsed_kind = match tag {
                     "browser" => WindowKind::Browser,
                     "picker" => WindowKind::Picker,
                     _ => return None,
                 };
-                let decoded_path = unescape(raw_path)?;
+                let decoded_path = unescape(payload)?;
                 let path = if decoded_path.is_empty() { None } else { Some(PathBuf::from(decoded_path)) };
                 Some(Reply::WindowInfo { kind: parsed_kind, path })
             } else {
@@ -428,15 +471,32 @@ mod tests {
         };
         assert_eq!(decode_reply(&format!("{}\n", encode_reply(&picker_dir))), Some(picker_dir));
 
+        let active_state = Reply::ActiveState {
+            dir: PathBuf::from(r"D:\Downloads\测试"),
+            selected: vec![PathBuf::from(r"D:\Downloads\测试\a.zip"), PathBuf::from(r"D:\Downloads\测试\b.txt")],
+        };
+        assert_eq!(decode_reply(&format!("{}\n", encode_reply(&active_state))), Some(active_state));
+
+        let active_state_empty = Reply::ActiveState {
+            dir: PathBuf::from(r"D:\Downloads"),
+            selected: Vec::new(),
+        };
+        assert_eq!(decode_reply(&format!("{}\n", encode_reply(&active_state_empty))), Some(active_state_empty));
+
+        let state_req = Request::GetActiveState { hwnd: 42 };
+        assert_eq!(decode_request(&format!("{}\n", encode_request(&state_req))), Some(state_req));
+
         let err = Reply::Err("not_filesystem".into());
         assert_eq!(decode_reply(&format!("{}\n", encode_reply(&err))), Some(err));
 
         assert_eq!(decode_request("INSPECT\tbad\n"), None);
         assert_eq!(decode_request("GET_ACTIVE_DIR\tnot_a_number\n"), None);
+        assert_eq!(decode_request("GET_ACTIVE_STATE\tbad\n"), None);
         assert_eq!(decode_request("NAVIGATE\t123\t\n"), None);
         assert_eq!(decode_request("OPEN_FILE\t123\t\n"), None);
         assert_eq!(decode_request("UNKNOWN\t123\n"), None);
         assert_eq!(decode_reply("OK\t\n"), None);
+        assert_eq!(decode_reply("OK\tstate\t\n"), None);
         assert_eq!(decode_reply("OK\tother\tC:\\\n"), None);
         assert_eq!(decode_reply("BAD\tfoo\n"), None);
     }
@@ -461,6 +521,10 @@ mod tests {
                 path: Some(PathBuf::from(r"D:\Work")),
             },
             Request::GetActiveDir { hwnd: 42 } => Reply::Ok(PathBuf::from(r"C:\项目\Demo")),
+            Request::GetActiveState { hwnd: 42 } => Reply::ActiveState {
+                dir: PathBuf::from(r"C:\项目\Demo"),
+                selected: vec![PathBuf::from(r"C:\项目\Demo\report.pdf")],
+            },
             Request::Navigate { hwnd: 42 | 43, path } => Reply::Ok(path),
             Request::OpenFile { hwnd: 43, path } => Reply::Ok(path),
             _ => Reply::Err("no_window".into()),
@@ -508,6 +572,14 @@ mod tests {
                 Duration::from_millis(200),
             ),
             Some(Reply::Ok(file_target))
+        );
+
+        assert_eq!(
+            send_request(&unique, &Request::GetActiveState { hwnd: 42 }, Duration::from_millis(200)),
+            Some(Reply::ActiveState {
+                dir: PathBuf::from(r"C:\项目\Demo"),
+                selected: vec![PathBuf::from(r"C:\项目\Demo\report.pdf")],
+            })
         );
 
         assert_eq!(

@@ -1345,13 +1345,38 @@ fn ask_then_extract(cx: &mut App, mut rest: Vec<std::path::PathBuf>, to: Extract
     ask_then_extract(cx, rest, to);
 }
 
+fn snapshot_dir_names(dir: &std::path::Path) -> std::collections::HashSet<String> {
+    std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_lowercase())
+        .collect()
+}
+
+fn new_dir_names(dir: &std::path::Path, before: &std::collections::HashSet<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else { return out };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !before.contains(&name.to_lowercase()) {
+            out.push(name);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
 fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
     let title = match &to {
         ExtractTo::Into(d) | ExtractTo::SmartInto(d) => format!("{} {} → {}", t!("Çıkarılıyor:"), short(&archive), short(d)),
         _ => format!("{} {}", t!("Çıkarılıyor:"), short(&archive)),
     };
-    // the folder holding the result, when it is a new one: opened afterwards if the user wants
-    let made = Arc::new(parking_lot::Mutex::new(None::<std::path::PathBuf>));
+    // `(dir_to_open, focus_in_parent)`: `dir_to_open` is opened when `open_after_extract` is on;
+    // otherwise (or for a single-file / extract-here result), `focus_in_parent` selects and scrolls
+    // to the newly extracted item(s) in any open pane viewing that folder.
+    let made = Arc::new(parking_lot::Mutex::new(None::<(Option<std::path::PathBuf>, Option<(std::path::PathBuf, Vec<String>)>)>));
     let made2 = made.clone();
     let work = move |t: Arc<Tracker>| {
         let opts = crate::archive_view::options(&archive);
@@ -1378,11 +1403,23 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
             ExtractTo::Smart => smart(&parent),
             ExtractTo::SmartInto(d) => smart(d),
         };
+        let dest_existed = dest.is_dir();
+        let before_names = if dest_existed { snapshot_dir_names(&dest) } else { std::collections::HashSet::new() };
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
         match rf_archive::extract_with(&archive, &dest, &opts, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
             Ok(_) => {
-                *made2.lock() = result;
+                let focus = match &result {
+                    Some(r) if *r != dest || !dest_existed => r
+                        .parent()
+                        .zip(r.file_name().and_then(|n| n.to_str()))
+                        .map(|(p, n)| (p.to_path_buf(), vec![n.to_string()])),
+                    _ => {
+                        let added = new_dir_names(&dest, &before_names);
+                        (!added.is_empty()).then(|| (dest.clone(), added))
+                    }
+                };
+                *made2.lock() = Some((result, focus));
                 Ok(true)
             }
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
@@ -1396,11 +1433,25 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
         }
     };
     let done: OnDone = Box::new(move |ok, cx| {
-        let dir = made.lock().take();
-        if let (true, Some(dir), true) = (ok, dir, cx.global::<crate::settings::Settings>().open_after_extract) {
+        let (dir, focus) = made.lock().take().unwrap_or((None, None));
+        if !ok {
+            return;
+        }
+        let opened = if let (Some(dir), true) = (dir, cx.global::<crate::settings::Settings>().open_after_extract) {
             if dir.is_dir() {
                 crate::workspace::route_ipc(dir.to_string_lossy().into_owned(), cx);
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if !opened
+            && let Some((focus_dir, names)) = focus
+            && !names.is_empty()
+        {
+            crate::workspace::select_arrived_in_dir(&focus_dir, names, cx);
         }
     });
     start_with(cx, title, work, Some(done));

@@ -714,7 +714,11 @@ pub(super) fn dismiss_all_notices(cx: &mut App) {
 
 pub(super) fn open_arrival(id: u64, path: String, cx: &mut App) {
     dismiss_arrival(id, cx);
-    crate::workspace::route_ipc_shown(format!("{}{path}", crate::workspace::SELECT_PREFIX), cx);
+    // Defer routing until after `popup::sync_window`'s deferred `remove_window()` runs so tearing
+    // down the Ferry popup cannot drop or steal foreground activation from the main window.
+    cx.defer(move |cx| {
+        crate::workspace::route_ipc_shown(format!("{}{path}", crate::workspace::SELECT_PREFIX), cx);
+    });
 }
 
 fn forget_question(key: &str, cx: &mut App) {

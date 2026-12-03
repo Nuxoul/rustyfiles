@@ -719,20 +719,16 @@ pub fn main() {
         other => other,
     };
     let mut start: Option<Location> = None;
-    // Explorer's `/select,<file>`: its folder, with the file selected
-    // (callers also write `/select, <file>`: the path then comes as the next argument)
+    // Explorer's `/select,<file>` (including `/e,/select,<file>` and `/n,/select,<file>`):
+    // its folder, with the file selected (callers also write `/select, <file>`).
     let all_args = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
-    let mut select = {
-        let lower = all_args.to_ascii_lowercase();
-        (lower.starts_with("/select,") || lower.starts_with("-select,"))
-            .then(|| all_args[8..].trim().trim_matches('"').to_string())
-            // bounded like the folder check below: an offline share must not hold the window
-            .filter(|file| {
-                PathBuf::from(file)
-                    .parent()
-                    .is_some_and(|d| is_dir_bounded(d.to_path_buf(), std::time::Duration::from_secs(2)) != Some(false))
-            })
-    };
+    let mut select = parse_select_arg(&all_args)
+        // bounded like the folder check below: an offline share must not hold the window
+        .filter(|file| {
+            PathBuf::from(file)
+                .parent()
+                .is_some_and(|d| is_dir_bounded(d.to_path_buf(), std::time::Duration::from_secs(2)) != Some(false))
+        });
     let arg = if select.is_some() { None } else { arg };
     if let Some(file) = &select {
         let p = PathBuf::from(file);
@@ -1182,4 +1178,43 @@ pub fn main() {
     rf_win::handover::trace("main: event loop ended");
     // (the host's process says why it ended when no earlier line did)
     shell::exits::after_run();
+}
+
+/// Parses Explorer-style `/select,<path>` (including `/e,/select,<path>`, `/n,/select,<path>`,
+/// `-select,<path>`, and optional spaces/quotes around `<path>`).
+fn parse_select_arg(all_args: &str) -> Option<String> {
+    let trimmed = all_args.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for needle in ["/select,", "-select,"] {
+        if let Some(pos) = lower.find(needle) {
+            let prefix = trimmed[..pos].trim();
+            let valid_prefix = prefix.is_empty()
+                || prefix
+                    .split([',', ' ', '\t'])
+                    .filter(|tok| !tok.is_empty())
+                    .all(|tok| matches!(tok.to_ascii_lowercase().as_str(), "/e" | "-e" | "/n" | "-n" | "/separate" | "-separate"));
+            if valid_prefix {
+                let target = trimmed[pos + needle.len()..].trim().trim_matches('"').trim();
+                if !target.is_empty() {
+                    return Some(target.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod select_arg_tests {
+    use super::parse_select_arg;
+
+    #[test]
+    fn parses_plain_and_prefixed_explorer_select_args() {
+        assert_eq!(parse_select_arg(r#"/select,C:\Downloads\a.zip"#).as_deref(), Some(r"C:\Downloads\a.zip"));
+        assert_eq!(parse_select_arg(r#"-select, "D:\My Folder\file 1.txt""#).as_deref(), Some(r"D:\My Folder\file 1.txt"));
+        assert_eq!(parse_select_arg(r#"/e,/select,"D:\Work\doc.pdf""#).as_deref(), Some(r"D:\Work\doc.pdf"));
+        assert_eq!(parse_select_arg(r#"/n, /select, C:\test.bin"#).as_deref(), Some(r"C:\test.bin"));
+        assert_eq!(parse_select_arg(r#"D:\folder\not_select"#), None);
+        assert_eq!(parse_select_arg(r#"D:\dir /select,C:\a.txt"#), None);
+    }
 }
