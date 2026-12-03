@@ -18,7 +18,7 @@ mod transfer;
 mod trust;
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -660,13 +660,30 @@ impl Inner {
         self.cancelled.lock().unwrap_or_else(|e| e.into_inner()).contains(&tid)
     }
 
-    fn addrs_of(&self, peer_id: &str) -> Option<Vec<SocketAddr>> {
+    pub(crate) fn addrs_of(&self, peer_id: &str) -> Option<Vec<SocketAddr>> {
         let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
         let s = peers.get(peer_id)?;
-        // IPv4 first: an IPv6 link-local address needs its interface, which a plain address can't carry
-        let mut addrs: Vec<IpAddr> = s.addrs.clone();
-        addrs.sort_by_key(|a| a.is_ipv6());
-        Some(addrs.into_iter().map(|a| SocketAddr::new(a, s.port)).collect())
+        let allow_v6 = self.endpoint.local_addr().is_ok_and(|a| a.is_ipv6());
+        let local_v4s = local_ipv4_nets();
+        Some(rank_addrs(&s.addrs, &local_v4s, s.port, allow_v6))
+    }
+
+    /// Triggers an RFC 6762 §10.4 cache verification for `peer_id` if discovery is active and the peer is known.
+    /// Returns `true` when verification was dispatched so callers know waiting briefly for a refreshed address/port makes sense.
+    pub(crate) fn verify_peer(&self, peer_id: &str) -> bool {
+        let fullname = {
+            let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(s) = peers.get(peer_id) else { return false };
+            if s.fullname.is_empty() {
+                format!("{}.{}", s.id, discovery::SERVICE)
+            } else {
+                s.fullname.clone()
+            }
+        };
+        let disc = self.discovery.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(d) = disc.as_ref() else { return false };
+        d.verify(&fullname);
+        true
     }
 
     pub(crate) fn peer_seen(&self, seen: discovery::Seen) {
@@ -788,9 +805,106 @@ impl Inner {
     }
 }
 
+/// Local non-loopback, non-APIPA IPv4 `(address, netmask)` pairs used to prefer peer addresses on the same LAN subnet
+/// and avoid dialing our own VPN/TUN IP (e.g., sing-box `172.19.0.1/30` when both devices run the same tunnel).
+fn local_ipv4_nets() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|iface| match iface.addr {
+            if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() && !v4.ip.is_unspecified() && !v4.ip.is_link_local() => {
+                Some((v4.ip, v4.netmask))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Filters and ranks a peer's discovered addresses for dialing:
+/// - Drops IPv6 when our UDP socket is IPv4-only (`!allow_v6`), plus unspecified/multicast/broadcast addresses.
+/// - Drops loopback (`127.0.0.0/8`) and Windows APIPA (`169.254.0.0/16`) whenever any routable address exists.
+/// - Drops addresses equal to our own local non-loopback IPv4s (such as a shared VPN/TUN IP like `172.19.0.1`)
+///   whenever at least one remote address exists, while preserving same-host fallback if all addresses are local.
+/// - Ranks same-LAN-subnet IPv4s (prefix < `/30`) first, then `192.168.0.0/16` & `10.0.0.0/8`, then other unicast IPv4s,
+///   then `172.16.0.0/12` & CGNAT `100.64.0.0/10` (Docker/WSL/VPN/Tailscale), in deterministic order.
+pub(crate) fn rank_addrs(peer_addrs: &[IpAddr], local_v4s: &[(Ipv4Addr, Ipv4Addr)], port: u16, allow_v6: bool) -> Vec<SocketAddr> {
+    let mut seen = HashSet::new();
+    let mut primary = Vec::new();
+    let mut fallback = Vec::new();
+
+    for &ip in peer_addrs {
+        if !seen.insert(ip) || ip.is_unspecified() || ip.is_multicast() {
+            continue;
+        }
+        match ip {
+            IpAddr::V4(v4) => {
+                if v4.is_broadcast() {
+                    continue;
+                }
+                if v4.is_loopback() || v4.is_link_local() {
+                    fallback.push(ip);
+                } else {
+                    primary.push(ip);
+                }
+            }
+            IpAddr::V6(_) if allow_v6 => primary.push(ip),
+            IpAddr::V6(_) => {}
+        }
+    }
+
+    let mut chosen = if !primary.is_empty() { primary } else { fallback };
+    let is_own = |v4: Ipv4Addr| local_v4s.iter().any(|(lip, _)| *lip == v4);
+    let has_remote_v4 = chosen.iter().any(|ip| matches!(ip, IpAddr::V4(v4) if !is_own(*v4)));
+    if has_remote_v4 {
+        chosen.retain(|ip| !matches!(ip, IpAddr::V4(v4) if is_own(*v4)));
+    }
+
+    let tier_of = |ip: &IpAddr| -> u8 {
+        match *ip {
+            IpAddr::V4(v4) => {
+                let own = is_own(v4);
+                let same_lan = !own
+                    && local_v4s.iter().any(|(lip, mask)| {
+                        let m = u32::from(*mask);
+                        m != 0 && m.leading_ones() < 30 && (u32::from(*lip) & m) == (u32::from(v4) & m)
+                    });
+                let [a, b, ..] = v4.octets();
+                let lan_rfc1918 = (a == 192 && b == 168) || a == 10;
+                let tunnel_or_virtual = (a == 172 && (16..=31).contains(&b)) || (a == 100 && (64..=127).contains(&b));
+                if same_lan {
+                    0
+                } else if !own && lan_rfc1918 {
+                    1
+                } else if !own && !tunnel_or_virtual && !v4.is_link_local() && !v4.is_loopback() {
+                    2
+                } else if !own && tunnel_or_virtual {
+                    3
+                } else if own && lan_rfc1918 {
+                    4
+                } else if own {
+                    5
+                } else {
+                    6
+                }
+            }
+            IpAddr::V6(_) => 7,
+        }
+    };
+
+    chosen.sort_by_key(|ip| {
+        let tie = match *ip {
+            IpAddr::V4(v4) => (0u8, u128::from(u32::from(v4))),
+            IpAddr::V6(v6) => (1u8, u128::from(v6)),
+        };
+        (tier_of(ip), tie)
+    });
+    chosen.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
+}
+
 #[cfg(test)]
 mod crossing_tests {
-    use super::crossing_winner;
+    use super::{crossing_winner, rank_addrs};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
     /// Both devices must keep the same one of the two pairings: the one the device with the smaller id opened.
     #[test]
@@ -802,5 +916,74 @@ mod crossing_tests {
         // the connection b opened: both let it go
         assert!(!crossing_winner(b, a, true));
         assert!(!crossing_winner(a, b, false));
+    }
+
+    #[test]
+    fn rank_addrs_prefers_same_lan_and_drops_apipa_ipv6_and_own_tun() {
+        let local = vec![
+            (Ipv4Addr::new(192, 168, 5, 2), Ipv4Addr::new(255, 255, 255, 0)),
+            (Ipv4Addr::new(172, 19, 0, 1), Ipv4Addr::new(255, 255, 255, 252)), // sing-box TUN /30
+        ];
+        let peer = vec![
+            IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 104, 244)),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)),     // same TUN IP as local -> dropped
+            IpAddr::V4(Ipv4Addr::new(172, 17, 0, 1)),     // docker bridge -> tier 3
+            IpAddr::V4(Ipv4Addr::new(192, 168, 56, 1)),   // VirtualBox host-only -> tier 1
+            IpAddr::V4(Ipv4Addr::new(192, 168, 5, 18)),   // same LAN /24 -> tier 0
+        ];
+        let ranked = rank_addrs(&peer, &local, 5555, false);
+        assert_eq!(
+            ranked,
+            vec![
+                SocketAddr::from(([192, 168, 5, 18], 5555)),
+                SocketAddr::from(([192, 168, 56, 1], 5555)),
+                SocketAddr::from(([172, 17, 0, 1], 5555)),
+            ]
+        );
+    }
+
+    #[test]
+    fn rank_addrs_keeps_loopback_and_same_host_when_only_candidates() {
+        let local = vec![
+            (Ipv4Addr::new(192, 168, 5, 2), Ipv4Addr::new(255, 255, 255, 0)),
+            (Ipv4Addr::new(172, 19, 0, 1), Ipv4Addr::new(255, 255, 255, 252)),
+        ];
+        // Loopback-only fallback
+        assert_eq!(
+            rank_addrs(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &local, 4000, false),
+            vec![SocketAddr::from(([127, 0, 0, 1], 4000))]
+        );
+        // Same-host multi-instance fallback prefers LAN IP over TUN IP
+        assert_eq!(
+            rank_addrs(
+                &[IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), IpAddr::V4(Ipv4Addr::new(192, 168, 5, 2))],
+                &local,
+                4000,
+                false,
+            ),
+            vec![
+                SocketAddr::from(([192, 168, 5, 2], 4000)),
+                SocketAddr::from(([172, 19, 0, 1], 4000)),
+            ]
+        );
+    }
+
+    #[test]
+    fn rank_addrs_does_not_treat_point_to_point_tun_subnet_as_lan() {
+        let local = vec![(Ipv4Addr::new(172, 19, 0, 1), Ipv4Addr::new(255, 255, 255, 252))];
+        let peer = vec![
+            IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)),   // inside /30 TUN -> tier 3, NOT tier 0
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 9)),  // RFC1918 LAN -> tier 1
+        ];
+        let ranked = rank_addrs(&peer, &local, 6000, false);
+        assert_eq!(
+            ranked,
+            vec![
+                SocketAddr::from(([192, 168, 1, 9], 6000)),
+                SocketAddr::from(([172, 19, 0, 2], 6000)),
+            ]
+        );
     }
 }

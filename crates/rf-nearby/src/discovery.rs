@@ -16,6 +16,7 @@ pub const SERVICE: &str = "_rustyfiles._udp.local.";
 #[derive(Clone, Debug)]
 pub struct Seen {
     pub id: String,
+    pub fullname: String,
     pub name: String,
     pub os: String,
     pub proto: u32,
@@ -77,6 +78,15 @@ impl Discovery {
         Ok(())
     }
 
+    /// Asks the network to reconfirm a peer's SRV and address records (RFC 6762 §10.4), e.g. after a connect timeout:
+    /// if the peer restarted on a new port or IP, a fresh `ServiceResolved` arrives quickly; if it exited without a
+    /// goodbye packet, it is dropped from the cache once the timeout elapses instead of staying falsely online.
+    pub fn verify(&self, fullname: &str) {
+        if let Err(e) = self.daemon.verify(fullname.to_string(), std::time::Duration::from_secs(10)) {
+            log::debug!("nearby: cannot verify {fullname}: {e}");
+        }
+    }
+
     pub fn shutdown(&self) {
         let _ = self.advertise("", "", "", 0, None, None);
         let _ = self.daemon.shutdown();
@@ -133,6 +143,7 @@ fn parse(info: &ServiceInfo) -> Option<Seen> {
     let id = get("id")?;
     let link = get("link").map(|l| parse_link(&l)).unwrap_or_default();
     Some(Seen {
+        fullname: info.get_fullname().to_string(),
         name: get("name").unwrap_or_else(|| id.clone()),
         os: get("os").unwrap_or_default(),
         proto: get("proto").and_then(|p| p.parse().ok()).unwrap_or(0),

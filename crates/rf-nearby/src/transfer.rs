@@ -19,6 +19,15 @@ const BLOCK: usize = 4 << 20;
 /// How long the other side may take to say yes to an offer or a pairing code.
 const DECISION: Duration = Duration::from_secs(180);
 const CONNECT: Duration = Duration::from_secs(6);
+/// First-pass connect budget when mDNS cache verification can refresh a stale port/IP afterwards.
+const CONNECT_FIRST: Duration = Duration::from_secs(4);
+/// Head-start for the top-ranked (same-LAN) address before racing fallback addresses in parallel.
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(150);
+/// Maximum unique candidate addresses dialed for one connect attempt.
+const MAX_CONNECT_ADDRS: usize = 12;
+/// How long to watch for a refreshed mDNS SRV/A record after `verify_peer` before giving up.
+const VERIFY_WAIT: Duration = Duration::from_millis(1500);
+const VERIFY_POLL: Duration = Duration::from_millis(150);
 /// The suffix of a file being received: renamed away only once its BLAKE3 matches.
 pub const PART: &str = ".ferrying";
 /// A transfer that moved less than this tells nothing about the speed.
@@ -77,20 +86,140 @@ fn mode_of(_: &std::fs::Metadata) -> Option<u32> {
     None
 }
 
-pub async fn connect(inner: &Inner, addrs: &[SocketAddr]) -> anyhow::Result<quinn::Connection> {
-    let mut last = anyhow!("the device has no address");
-    for addr in addrs {
-        let attempt = async {
-            let connecting = inner.endpoint.connect_with(inner.client.clone(), *addr, "rustyfiles")?;
-            anyhow::Ok(connecting.await?)
-        };
-        match tokio::time::timeout(CONNECT, attempt).await {
-            Ok(Ok(c)) => return Ok(c),
-            Ok(Err(e)) => last = e,
-            Err(_) => last = anyhow!("{addr} did not answer"),
+async fn dial_one(endpoint: &quinn::Endpoint, client: &quinn::ClientConfig, addr: SocketAddr) -> anyhow::Result<quinn::Connection> {
+    let connecting = endpoint.connect_with(client.clone(), addr, "rustyfiles")?;
+    Ok(connecting.await?)
+}
+
+async fn connect_with_timeout(inner: &Inner, addrs: &[SocketAddr], budget: Duration) -> anyhow::Result<quinn::Connection> {
+    connect_candidates(&inner.endpoint, &inner.client, addrs, budget).await
+}
+
+async fn connect_candidates(
+    endpoint: &quinn::Endpoint,
+    client: &quinn::ClientConfig,
+    addrs: &[SocketAddr],
+    budget: Duration,
+) -> anyhow::Result<quinn::Connection> {
+    let mut unique: Vec<SocketAddr> = Vec::with_capacity(addrs.len().min(MAX_CONNECT_ADDRS));
+    for &addr in addrs {
+        if !unique.contains(&addr) {
+            unique.push(addr);
+            if unique.len() >= MAX_CONNECT_ADDRS {
+                break;
+            }
         }
     }
-    Err(last)
+    if unique.is_empty() {
+        bail!("the device has no address");
+    }
+    if unique.len() == 1 {
+        let addr = unique[0];
+        return match tokio::time::timeout(budget, dial_one(endpoint, client, addr)).await {
+            Ok(Ok(c)) => Ok(c),
+            Ok(Err(e)) => {
+                log::warn!("nearby: connect to {addr} failed: {e:#}");
+                Err(e)
+            }
+            Err(_) => {
+                log::warn!("nearby: connect to {addr} timed out after {} ms", budget.as_millis());
+                Err(anyhow!("{addr} did not answer"))
+            }
+        };
+    }
+
+    // Happy-Eyeballs style parallel race: give the #1 ranked (same-LAN) address a short head-start,
+    // then race all remaining candidates concurrently under one shared deadline so dead virtual/VPN
+    // adapters never stall the connection for N * CONNECT seconds.
+    let (primary_failed_tx, primary_failed_rx) = tokio::sync::watch::channel(false);
+    let mut set: tokio::task::JoinSet<(SocketAddr, anyhow::Result<quinn::Connection>)> = tokio::task::JoinSet::new();
+    for (idx, &addr) in unique.iter().enumerate() {
+        let endpoint = endpoint.clone();
+        let client = client.clone();
+        let mut rx = primary_failed_rx.clone();
+        let tx = (idx == 0).then(|| primary_failed_tx.clone());
+        set.spawn(async move {
+            if idx > 0 {
+                tokio::select! {
+                    _ = tokio::time::sleep(HAPPY_EYEBALLS_DELAY) => {}
+                    _ = rx.wait_for(|&failed| failed) => {}
+                }
+            }
+            let res = dial_one(&endpoint, &client, addr).await;
+            if let Some(tx) = tx
+                && res.is_err()
+            {
+                let _ = tx.send(true);
+            }
+            (addr, res)
+        });
+    }
+    drop(primary_failed_tx);
+
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut errors: Vec<(SocketAddr, anyhow::Error)> = Vec::new();
+    loop {
+        match tokio::time::timeout_at(deadline, set.join_next()).await {
+            Ok(Some(Ok((_addr, Ok(conn))))) => {
+                set.abort_all();
+                return Ok(conn);
+            }
+            Ok(Some(Ok((addr, Err(e))))) => errors.push((addr, e)),
+            Ok(Some(Err(_join_err))) => {}
+            Ok(None) => break,
+            Err(_) => {
+                set.abort_all();
+                break;
+            }
+        }
+    }
+
+    let mut timed_out: Option<SocketAddr> = None;
+    let mut details: Vec<String> = Vec::with_capacity(unique.len());
+    for &addr in &unique {
+        if let Some((_, e)) = errors.iter().find(|(a, _)| *a == addr) {
+            details.push(format!("{addr}: {e:#}"));
+        } else {
+            timed_out.get_or_insert(addr);
+            details.push(format!("{addr}: timed out"));
+        }
+    }
+    log::warn!("nearby: connect failed after {} ms ({})", budget.as_millis(), details.join("; "));
+    if let Some(addr) = timed_out {
+        Err(anyhow!("{addr} did not answer"))
+    } else if let Some((_, e)) = errors.into_iter().next() {
+        Err(e)
+    } else {
+        Err(anyhow!("the device has no address"))
+    }
+}
+
+/// Connects to a peer, and when an mDNS-discovered peer fails to answer, triggers an RFC 6762 §10.4 cache
+/// verification in case the peer restarted on a new ephemeral UDP port or changed IP, retrying immediately
+/// if fresh addresses arrive.
+async fn connect_peer(inner: &Inner, peer_id: &str, addrs: &[SocketAddr]) -> anyhow::Result<quinn::Connection> {
+    if peer_id.is_empty() {
+        return connect_with_timeout(inner, addrs, CONNECT).await;
+    }
+    let first_err = match connect_with_timeout(inner, addrs, CONNECT_FIRST).await {
+        Ok(conn) => return Ok(conn),
+        Err(e) => e,
+    };
+    if !inner.verify_peer(peer_id) {
+        return Err(first_err);
+    }
+    let deadline = tokio::time::Instant::now() + VERIFY_WAIT;
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(VERIFY_POLL).await;
+        if let Some(latest) = inner.addrs_of(peer_id) {
+            let fresh: Vec<SocketAddr> = latest.into_iter().filter(|a| !addrs.contains(a)).collect();
+            if !fresh.is_empty() {
+                log::warn!("nearby: peer {peer_id} refreshed addresses to {fresh:?}; retrying connect");
+                return connect_with_timeout(inner, &fresh, CONNECT_FIRST).await;
+            }
+        }
+    }
+    Err(first_err)
 }
 
 pub async fn send(inner: Arc<Inner>, tid: u64, addrs: Vec<SocketAddr>, peer_id: String, paths: Vec<PathBuf>) -> TransferResult {
@@ -101,7 +230,7 @@ pub async fn send(inner: Arc<Inner>, tid: u64, addrs: Vec<SocketAddr>, peer_id: 
 
 async fn send_inner(inner: &Arc<Inner>, tid: u64, addrs: &[SocketAddr], peer_id: &str, paths: Vec<PathBuf>) -> anyhow::Result<()> {
     let (items, sources) = tokio::task::spawn_blocking(move || collect(&paths)).await??;
-    let conn = connect(inner, addrs).await?;
+    let conn = connect_peer(inner, peer_id, addrs).await?;
     let fp = crate::tls::peer_fingerprint(&conn).ok_or_else(|| anyhow!("the device showed no certificate"))?;
     // (the device must be the one that was chosen: its certificate proves its id)
     if !peer_id.is_empty() && crate::identity::id_of(&fp) != peer_id {
@@ -708,14 +837,14 @@ pub async fn speed_test(inner: Arc<Inner>, addrs: Vec<SocketAddr>, peer_id: Stri
             SpeedResult { ok: true, up_bps: up, down_bps: down, rtt_ms: rtt, error: None }
         }
         Err(e) => {
-            log::info!("nearby: speed test with {peer_id}: {e:#}");
+            log::warn!("nearby: speed test with {peer_id}: {e:#}");
             SpeedResult { ok: false, error: Some(format!("{e:#}")), ..Default::default() }
         }
     }
 }
 
 async fn speed_client(inner: &Arc<Inner>, addrs: &[SocketAddr], peer_id: &str) -> anyhow::Result<(u64, u64, u32, String)> {
-    let conn = connect(inner, addrs).await?;
+    let conn = connect_peer(inner, peer_id, addrs).await?;
     let fp = crate::tls::peer_fingerprint(&conn).ok_or_else(|| anyhow!("the device showed no certificate"))?;
     let id = crate::identity::id_of(&fp);
     anyhow::ensure!(peer_id.is_empty() || id == peer_id, "another device answered at that address");
@@ -833,7 +962,7 @@ async fn measure(mut s: quinn::RecvStream) -> anyhow::Result<(u64, u64)> {
 /// Starts pairing with a device: both sides show the same code and both users confirm it.
 pub async fn pair_with(inner: Arc<Inner>, addrs: Vec<SocketAddr>, peer_id: String, peer_name: String) {
     let r = async {
-        let conn = connect(&inner, &addrs).await?;
+        let conn = connect_peer(&inner, &peer_id, &addrs).await?;
         let fp = crate::tls::peer_fingerprint(&conn).ok_or_else(|| anyhow!("no certificate"))?;
         anyhow::ensure!(crate::identity::id_of(&fp) == peer_id, "another device answered at that address");
         let (mut send, mut recv) = conn.open_bi().await?;
@@ -952,5 +1081,38 @@ mod tests {
         assert!(!link_stays_inside_of("App.app/x", "a/l/../../y", &links), "through the link a/l");
         assert!(link_stays_inside_of("App.app/x", "a/l", &links), "a link to the link itself is fine");
         assert!(link_stays_inside_of("App.app/x", "a/m/../y", &links), "another folder on the way is fine");
+    }
+
+    #[tokio::test]
+    async fn parallel_connect_races_past_blackholed_addresses() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let id_a = crate::identity::Identity::load_or_create(dir_a.path()).unwrap();
+        let id_b = crate::identity::Identity::load_or_create(dir_b.path()).unwrap();
+
+        let server_ep = quinn::Endpoint::server(crate::tls::server_config(&id_b).unwrap(), SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let server_addr = server_ep.local_addr().unwrap();
+        let client_ep = quinn::Endpoint::server(crate::tls::server_config(&id_a).unwrap(), SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let client_cfg = crate::tls::client_config(&id_a).unwrap();
+
+        // Two silent UDP sockets that never reply, simulating dead/firewalled virtual adapters ahead of the real LAN IP.
+        let blackhole_1 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let blackhole_2 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addrs = vec![blackhole_1.local_addr().unwrap(), blackhole_2.local_addr().unwrap(), server_addr];
+
+        let accept = tokio::spawn(async move {
+            let incoming = server_ep.accept().await.expect("server incoming");
+            incoming.await.expect("server handshake")
+        });
+
+        let started = std::time::Instant::now();
+        let conn = connect_candidates(&client_ep, &client_cfg, &addrs, Duration::from_secs(4)).await.expect("should reach server");
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "parallel race took too long: {elapsed:?}");
+        assert_eq!(conn.remote_address(), server_addr);
+
+        conn.close(0u32.into(), b"done");
+        let _ = accept.await;
+        drop((blackhole_1, blackhole_2));
     }
 }

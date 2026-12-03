@@ -1329,6 +1329,14 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     if let Some(problem) = problem {
         v.push(card(p, L::TriangleAlert, t!("Yakındaki cihazlar aranamıyor"), Some(problem.as_str()), div().into_any_element()));
     }
+    let auto = s.ferry_auto_accept_trusted;
+    v.push(card(
+        p,
+        L::ShieldCheck,
+        t!("Otomatik kabul et"),
+        Some(t!("Eşleştirdiğiniz cihazların gönderdikleri doğrudan Gelen dosyalar klasörüne iner; diğer cihazlar her seferinde sorulur.")),
+        switch("ferry-auto", p, auto, move |_, cx| settings::update(cx, |s| s.ferry_auto_accept_trusted = !auto)),
+    ));
     v.push(card(
         p,
         L::Eye,
@@ -1396,14 +1404,6 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 .detach();
             }))
             .into_any_element(),
-    ));
-    let auto = s.ferry_auto_accept_trusted;
-    v.push(card(
-        p,
-        L::ShieldCheck,
-        t!("Güvenilir cihazlardan sormadan al"),
-        Some(t!("Eşleştirdiğiniz cihazların gönderdikleri doğrudan Gelen dosyalar klasörüne iner; diğer cihazlar her seferinde sorulur.")),
-        switch("ferry-auto", p, auto, move |_, cx| settings::update(cx, |s| s.ferry_auto_accept_trusted = !auto)),
     ));
 
     v.push(section(p, t!("Yakındaki cihazlar")));
