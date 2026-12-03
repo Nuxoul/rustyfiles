@@ -1,20 +1,38 @@
-//! Which programs hold a file open: Windows' Restart Manager, the same service installers ask before they replace a file. It needs
-//! no administrator rights and sees the programs of every user that hold one of the files (a Discord request, 2026-11-28: "see what's
-//! locking your files or folders").
-//!
-//! A folder is asked about through the files in it (Restart Manager knows files, not folders): the first [`MAX_FILES`] of them, a
-//! few levels deep, which is where the file a program has open usually is.
+//! Which programs hold a file or folder open:
+//! 1. Windows' Restart Manager (`RmGetList`) for open file handles across all user sessions.
+//! 2. Each accessible process's working directory (`PEB.ProcessParameters.CurrentDirectory`) for
+//!    terminals/editors parked inside a folder.
+//! 3. System file/directory handle enumeration (`NtQuerySystemInformation(SystemExtendedHandleInformation)`
+//!    + `GetFileType == FILE_TYPE_DISK` + `GetFinalPathNameByHandleW`) for open directory handles
+//!    (`ReadDirectoryChangesW`, `CreateFileW(FILE_FLAG_BACKUP_SEMANTICS)`, `FindFirstFile`, etc.)
+//!    and file handles that Restart Manager does not report.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, HWND, LPARAM, WPARAM,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_TYPE_DISK, GetFileType, GetFinalPathNameByHandleW, OPEN_EXISTING,
+};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
-use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ, TerminateProcess};
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE};
-use windows_core::BOOL;
-use windows::Win32::System::RestartManager::{CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RmEndSession, RmGetList, RmRegisterResources, RmStartSession};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::RestartManager::{
+    CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RmEndSession, RmGetList, RmRegisterResources, RmStartSession,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetExitCodeProcess, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_TERMINATE, PROCESS_VM_READ, TerminateProcess,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
+};
 use windows::core::{PCWSTR, PWSTR};
+use windows_core::BOOL;
 
 use crate::wide::wide;
 
@@ -31,13 +49,25 @@ pub struct Locker {
     pub name: String,
 }
 
-/// The programs that hold `paths` (files, or folders through their files) open, and for folders also the programs working in them
-/// ([`working_in`]). Blocking: off the UI thread.
+/// The programs that hold `paths` (files, or folders through their files, open directory handles, or working directories).
+/// Blocking: off the UI thread.
 pub fn who_holds(paths: &[PathBuf]) -> anyhow::Result<Vec<Locker>> {
     let dirs: Vec<PathBuf> = paths.iter().filter(|p| p.is_dir()).cloned().collect();
-    let mut out = holding_files(paths)?;
+    let mut out = match holding_files(paths) {
+        Ok(list) => list,
+        Err(e) => {
+            log::warn!("lockers: Restart Manager failed, falling back to handle/CWD scan: {e:#}");
+            Vec::new()
+        }
+    };
+    let mut seen: HashSet<u32> = out.iter().map(|l| l.pid).collect();
     for l in working_in(&dirs) {
-        if !out.iter().any(|o| o.pid == l.pid) {
+        if seen.insert(l.pid) {
+            out.push(l);
+        }
+    }
+    for l in holding_handles(paths, &seen) {
+        if seen.insert(l.pid) {
             out.push(l);
         }
     }
@@ -140,10 +170,242 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-// (from ntdll: the documented way to find a process's PEB, where its working folder is kept)
+// (from ntdll: the documented way to find a process's PEB and enumerate open kernel handles)
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn NtQueryInformationProcess(process: HANDLE, class: u32, info: *mut core::ffi::c_void, len: u32, ret: *mut u32) -> i32;
+    fn NtQuerySystemInformation(class: u32, buf: *mut core::ffi::c_void, len: u32, ret: *mut u32) -> i32;
+}
+
+struct OwnedHandle(HANDLE);
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+const SYSTEM_EXTENDED_HANDLE_INFORMATION: u32 = 64;
+const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+
+#[repr(C)]
+struct SystemHandleInformationExHeader {
+    number_of_handles: usize,
+    reserved: usize,
+}
+
+#[repr(C)]
+struct SystemHandleTableEntryInfoEx {
+    object: usize,
+    unique_process_id: usize,
+    handle_value: usize,
+    granted_access: u32,
+    creator_back_trace_index: u16,
+    object_type_index: u16,
+    handle_attributes: u32,
+    reserved: u32,
+}
+
+/// Normalizes a Windows path (`\\?\D:\Temp\`, `\\?\UNC\srv\share\`, etc.) to lowercase without trailing backslash.
+pub(crate) fn normalize_path(raw: &str) -> String {
+    let s = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\").or_else(|| raw.strip_prefix(r"\\?\unc\")) {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    };
+    let s = s.replace('/', "\\");
+    let trimmed = s.trim_end_matches('\\');
+    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        format!("{trimmed}\\").to_ascii_lowercase()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+/// Queries `GetFinalPathNameByHandleW` on an already-verified `FILE_TYPE_DISK` handle.
+fn disk_handle_path(h: HANDLE, stack_buf: &mut [u16; 512]) -> Option<String> {
+    let n = unsafe { GetFinalPathNameByHandleW(h, stack_buf, FILE_NAME_NORMALIZED) };
+    if n == 0 {
+        return None;
+    }
+    if (n as usize) < stack_buf.len() {
+        return Some(normalize_path(&String::from_utf16_lossy(&stack_buf[..n as usize])));
+    }
+    let mut heap = vec![0u16; n as usize + 1];
+    let n2 = unsafe { GetFinalPathNameByHandleW(h, &mut heap, FILE_NAME_NORMALIZED) };
+    if n2 == 0 || (n2 as usize) >= heap.len() {
+        return None;
+    }
+    Some(normalize_path(&String::from_utf16_lossy(&heap[..n2 as usize])))
+}
+
+/// Finds processes holding open disk handles (directories, `ReadDirectoryChangesW` watchers, or files
+/// missed by Restart Manager) matching any target in `paths`. Safe against pipe deadlocks because
+/// every duplicated handle is gated on `GetFileType(dup) == FILE_TYPE_DISK` before querying its path.
+fn holding_handles(paths: &[PathBuf], skip_pids: &HashSet<u32>) -> Vec<Locker> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let mut targets: Vec<(String, bool)> = Vec::with_capacity(paths.len() * 2);
+    for p in paths {
+        let is_dir = p.is_dir();
+        let norm = normalize_path(&p.to_string_lossy());
+        if !norm.is_empty() && !targets.iter().any(|(t, d)| *t == norm && *d == is_dir) {
+            targets.push((norm, is_dir));
+        }
+        if let Ok(canon) = std::fs::canonicalize(p) {
+            let cn = normalize_path(&canon.to_string_lossy());
+            if !cn.is_empty() && !targets.iter().any(|(t, d)| *t == cn && *d == is_dir) {
+                targets.push((cn, is_dir));
+            }
+        }
+    }
+    if targets.is_empty() {
+        return Vec::new();
+    }
+
+    // Open a zero-access probe handle on a local directory so we can discover the exact `File`
+    // object type index on this Windows build dynamically without hardcoding kernel constants.
+    let probe_path = wide(&std::env::temp_dir());
+    let Ok(probe_raw) = (unsafe {
+        CreateFileW(
+            PCWSTR(probe_path.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }) else {
+        return Vec::new();
+    };
+    let probe = OwnedHandle(probe_raw);
+    let our_pid = std::process::id();
+    let probe_val = probe.0.0 as usize;
+
+    let mut words = 4usize * 1024 * 1024 / std::mem::size_of::<usize>();
+    let mut buf: Vec<usize> = Vec::new();
+    let mut got_len = 0u32;
+    let mut queried = false;
+    for _ in 0..6 {
+        buf.resize(words, 0);
+        let bytes = (buf.len() * std::mem::size_of::<usize>()) as u32;
+        let st = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_EXTENDED_HANDLE_INFORMATION,
+                buf.as_mut_ptr() as *mut _,
+                bytes,
+                &mut got_len,
+            )
+        };
+        if st >= 0 {
+            queried = true;
+            break;
+        }
+        if st != STATUS_INFO_LENGTH_MISMATCH {
+            return Vec::new();
+        }
+        let needed_bytes = (got_len as usize).saturating_add(256 * 1024).max(bytes as usize * 2);
+        if needed_bytes > 128 * 1024 * 1024 {
+            return Vec::new();
+        }
+        words = needed_bytes.div_ceil(std::mem::size_of::<usize>());
+    }
+    if !queried {
+        return Vec::new();
+    }
+
+    let hdr_bytes = std::mem::size_of::<SystemHandleInformationExHeader>();
+    let entry_bytes = std::mem::size_of::<SystemHandleTableEntryInfoEx>();
+    let total_bytes = buf.len() * std::mem::size_of::<usize>();
+    if total_bytes < hdr_bytes {
+        return Vec::new();
+    }
+    // SAFETY: `buf` is usize-aligned and at least `hdr_bytes` long; `count` is clamped to `max_entries`.
+    let entries: &[SystemHandleTableEntryInfoEx] = unsafe {
+        let hdr = &*(buf.as_ptr() as *const SystemHandleInformationExHeader);
+        let max_entries = (total_bytes - hdr_bytes) / entry_bytes;
+        let count = hdr.number_of_handles.min(max_entries);
+        let base = (buf.as_ptr() as *const u8).add(hdr_bytes) as *const SystemHandleTableEntryInfoEx;
+        std::slice::from_raw_parts(base, count)
+    };
+
+    let Some(file_type_index) = entries
+        .iter()
+        .find(|e| e.unique_process_id == our_pid as usize && e.handle_value == probe_val)
+        .map(|e| e.object_type_index)
+    else {
+        return Vec::new();
+    };
+    drop(probe);
+
+    let mut by_pid: HashMap<u32, Vec<usize>> = HashMap::new();
+    for e in entries {
+        if e.object_type_index != file_type_index {
+            continue;
+        }
+        let pid = e.unique_process_id as u32;
+        if pid <= 4 || skip_pids.contains(&pid) {
+            continue;
+        }
+        if pid == our_pid && e.handle_value == probe_val {
+            continue;
+        }
+        by_pid.entry(pid).or_default().push(e.handle_value);
+    }
+    if by_pid.is_empty() {
+        return Vec::new();
+    }
+
+    let names: HashMap<u32, String> = processes().into_iter().collect();
+    let me_proc = unsafe { GetCurrentProcess() };
+    let mut stack_buf = [0u16; 512];
+    let mut out = Vec::new();
+
+    for (pid, handles) in by_pid {
+        let owned_proc = if pid == our_pid {
+            None
+        } else {
+            match unsafe { OpenProcess(PROCESS_DUP_HANDLE, false, pid) } {
+                Ok(h) => Some(OwnedHandle(h)),
+                Err(_) => continue,
+            }
+        };
+        let src_proc = owned_proc.as_ref().map_or(me_proc, |o| o.0);
+        let mut matched = false;
+        for hv in handles {
+            let mut dup_raw = HANDLE::default();
+            let dup_ok = unsafe {
+                DuplicateHandle(src_proc, HANDLE(hv as *mut _), me_proc, &mut dup_raw, 0, false, DUPLICATE_SAME_ACCESS)
+            }
+            .is_ok();
+            if !dup_ok {
+                continue;
+            }
+            let dup = OwnedHandle(dup_raw);
+            // Critical deadlock prevention: NEVER query path/name on pipes, consoles, or sockets.
+            if unsafe { GetFileType(dup.0) } != FILE_TYPE_DISK {
+                continue;
+            }
+            let Some(hp) = disk_handle_path(dup.0, &mut stack_buf) else { continue };
+            let hit = targets.iter().any(|(target, is_dir)| if *is_dir { inside(&hp, target) } else { hp == *target });
+            if hit {
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            let name = names.get(&pid).cloned().unwrap_or_else(|| format!("PID {pid}"));
+            out.push(Locker { pid, name });
+        }
+    }
+    out
 }
 
 /// The programs whose working folder is one of `dirs` or inside one (a terminal or an editor opened there): Windows won't rename,
@@ -354,6 +616,32 @@ mod tests {
         assert!(super::inside(r"C:\A\b\", r"c:\a\b"));
         assert!(super::inside(r"C:\A\b\c", r"c:\a\b"));
         assert!(!super::inside(r"C:\A\bc", r"c:\a\b"));
+    }
+
+    #[test]
+    fn normalize_path_strips_extended_and_unc_prefixes() {
+        assert_eq!(super::normalize_path(r"\\?\D:\Temp\textures\"), r"d:\temp\textures");
+        assert_eq!(super::normalize_path(r"\\?\UNC\nas\share\sub\"), r"\\nas\share\sub");
+        assert_eq!(super::normalize_path(r"\\?\C:\"), r"c:\");
+    }
+
+    /// An open directory handle (such as `ReadDirectoryChangesW` / `DirWatch`) with zero open files
+    /// and a completely different CWD is still detected by `who_holds`.
+    #[test]
+    fn a_directory_handle_without_open_files_or_cwd_names_the_program_that_holds_it() {
+        let dir = std::env::temp_dir().join(format!("rf-lockers-dirhandle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let w = crate::watch::watch_dir(&dir, std::time::Duration::from_millis(100), || {}).unwrap();
+        let held = super::who_holds(std::slice::from_ref(&dir)).unwrap();
+        assert!(held.iter().any(|l| l.pid == std::process::id()), "expected DirWatch handle to be detected: {held:?}");
+        {
+            let _guard = crate::watch::suspend_under(std::slice::from_ref(&dir));
+            let free = super::who_holds(std::slice::from_ref(&dir)).unwrap();
+            assert!(!free.iter().any(|l| l.pid == std::process::id()), "expected handle gone while suspended: {free:?}");
+        }
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Windows' own shell and this program are never offered for closing.

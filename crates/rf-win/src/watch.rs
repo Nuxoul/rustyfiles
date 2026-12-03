@@ -1,14 +1,213 @@
 //! Directory change notifications (ReadDirectoryChangesW via `notify`), debounced.
+//!
+//! All active [`DirWatch`] and [`crate::tree_watch::TreeWatch`] instances register in a
+//! process-wide weak table so file operations (`rename`, `move`, `delete`, `recycle`) can
+//! synchronously release any `ReadDirectoryChangesW` directory handle under the target paths
+//! via [`suspend_under`] and automatically re-arm watchers whose directories still exist afterward.
 
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
+struct SlotState {
+    watcher: Option<RecommendedWatcher>,
+    watching: bool,
+}
+
+pub(crate) struct WatchSlot {
+    /// Normalized lowercase path (no `\\?\` prefix, no trailing `\`) used for ancestor matching.
+    norm_path: String,
+    /// Exact path passed to `notify::Watcher::watch` / `unwatch`.
+    watch_target: PathBuf,
+    mode: RecursiveMode,
+    state: Mutex<SlotState>,
+}
+
+impl WatchSlot {
+    fn suspend(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.watching
+            && let Some(w) = st.watcher.as_mut()
+        {
+            let _ = w.unwatch(&self.watch_target);
+            // `ReadDirectoryChangesWatcher::unwatch` posts `Action::Unwatch` without waiting;
+            // `configure()` posts behind it on the same FIFO server thread and blocks until
+            // `remove_watch` -> `CancelIo` -> `CloseHandle(dir_handle)` has finished.
+            let _ = w.configure(notify::Config::default());
+            st.watching = false;
+        }
+    }
+
+    fn resume_if_exists(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.watching
+            && self.watch_target.is_dir()
+            && let Some(w) = st.watcher.as_mut()
+            && w.watch(&self.watch_target, self.mode).is_ok()
+        {
+            st.watching = true;
+        }
+    }
+
+    pub(crate) fn stop_and_drop(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.watching
+            && let Some(w) = st.watcher.as_mut()
+        {
+            let _ = w.unwatch(&self.watch_target);
+            st.watching = false;
+        }
+        st.watcher = None;
+    }
+}
+
+#[derive(Default)]
+struct WatchRegistry {
+    slots: Vec<Weak<WatchSlot>>,
+    suspended: Vec<(u64, Vec<String>)>,
+    next_id: u64,
+}
+
+fn registry() -> &'static Mutex<WatchRegistry> {
+    static REG: OnceLock<Mutex<WatchRegistry>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(WatchRegistry::default()))
+}
+
+pub(crate) fn norm_watch_path(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    let s = if let Some(unc) = s.strip_prefix(r"\\?\UNC\").or_else(|| s.strip_prefix(r"\\?\unc\")) {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.into_owned()
+    };
+    let s = s.replace('/', "\\");
+    let trimmed = s.trim_end_matches('\\');
+    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        format!("{trimmed}\\").to_ascii_lowercase()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+/// True when `watched` equals `target` or lies inside `target` (both normalized by [`norm_watch_path`]).
+fn is_same_or_under(watched: &str, target: &str) -> bool {
+    if target.is_empty() {
+        return false;
+    }
+    if watched == target {
+        return true;
+    }
+    if target.ends_with('\\') {
+        watched.starts_with(target)
+    } else {
+        watched.strip_prefix(target).is_some_and(|rest| rest.starts_with('\\'))
+    }
+}
+
+/// Registers a newly created `RecommendedWatcher` in the global registry and starts watching its target
+/// unless an active [`SuspendGuard`] currently protects that path (in which case it starts automatically
+/// when the guard drops, if the directory still exists).
+pub(crate) fn register_watcher(
+    dir: &Path,
+    watch_target: PathBuf,
+    mode: RecursiveMode,
+    mut watcher: RecommendedWatcher,
+) -> anyhow::Result<Arc<WatchSlot>> {
+    let norm_path = norm_watch_path(dir);
+    let blocked = {
+        let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+        reg.suspended.iter().any(|(_, ps)| ps.iter().any(|p| is_same_or_under(&norm_path, p)))
+    };
+    let watching = if blocked {
+        false
+    } else {
+        watcher.watch(&watch_target, mode)?;
+        true
+    };
+    let slot = Arc::new(WatchSlot {
+        norm_path,
+        watch_target,
+        mode,
+        state: Mutex::new(SlotState { watcher: Some(watcher), watching }),
+    });
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    reg.slots.retain(|w| w.strong_count() > 0);
+    // Re-check under the registry lock in case a `suspend_under` entered while `watcher.watch` ran.
+    let now_blocked = reg.suspended.iter().any(|(_, ps)| ps.iter().any(|p| is_same_or_under(&slot.norm_path, p)));
+    reg.slots.push(Arc::downgrade(&slot));
+    drop(reg);
+    if now_blocked {
+        slot.suspend();
+    }
+    Ok(slot)
+}
+
+/// RAII guard returned by [`suspend_under`]: while alive, every `DirWatch` / `TreeWatch` on or inside
+/// `paths` has closed its OS directory handle; on drop, surviving directories automatically resume watching.
+pub struct SuspendGuard {
+    id: Option<u64>,
+}
+
+impl Drop for SuspendGuard {
+    fn drop(&mut self) {
+        let Some(id) = self.id.take() else { return };
+        let to_resume: Vec<Arc<WatchSlot>> = {
+            let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+            reg.suspended.retain(|(gid, _)| *gid != id);
+            reg.slots.retain(|w| w.strong_count() > 0);
+            reg.slots
+                .iter()
+                .filter_map(Weak::upgrade)
+                .filter(|slot| !reg.suspended.iter().any(|(_, ps)| ps.iter().any(|p| is_same_or_under(&slot.norm_path, p))))
+                .collect()
+        };
+        for slot in to_resume {
+            slot.resume_if_exists();
+        }
+    }
+}
+
+/// Synchronously closes all `DirWatch` and `TreeWatch` OS handles pointing at any path in `paths`
+/// (or any subdirectory inside them), so Windows does not reject rename/move/delete with sharing
+/// violations caused by rustyfiles' own directory watchers.
+pub fn suspend_under(paths: &[PathBuf]) -> SuspendGuard {
+    let targets: Vec<String> = paths.iter().map(|p| norm_watch_path(p)).filter(|s| !s.is_empty()).collect();
+    if targets.is_empty() {
+        return SuspendGuard { id: None };
+    }
+    let (id, matching): (u64, Vec<Arc<WatchSlot>>) = {
+        let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+        reg.next_id += 1;
+        let id = reg.next_id;
+        reg.suspended.push((id, targets.clone()));
+        reg.slots.retain(|w| w.strong_count() > 0);
+        let matching = reg
+            .slots
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|slot| targets.iter().any(|t| is_same_or_under(&slot.norm_path, t)))
+            .collect();
+        (id, matching)
+    };
+    for slot in matching {
+        slot.suspend();
+    }
+    SuspendGuard { id: Some(id) }
+}
+
 /// Keeps the watch alive; drop to stop.
 pub struct DirWatch {
-    _w: RecommendedWatcher,
+    slot: Arc<WatchSlot>,
+}
+
+impl Drop for DirWatch {
+    fn drop(&mut self) {
+        self.slot.stop_and_drop();
+    }
 }
 
 /// What changed in a watched folder during one burst.
@@ -38,7 +237,7 @@ pub fn watch_dir_changes(dir: &Path, debounce: Duration, on_change: impl Fn(Chan
         Rescan,
     }
     let (tx, rx) = crossbeam_channel::unbounded::<Ev>();
-    let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
+    let w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
         Ok(ev) => {
             if !matches!(ev.kind, notify::EventKind::Access(_)) {
                 let _ = tx.send(if ev.need_rescan() || ev.paths.is_empty() { Ev::Rescan } else { Ev::Paths(ev.paths) });
@@ -67,7 +266,7 @@ pub fn watch_dir_changes(dir: &Path, debounce: Duration, on_change: impl Fn(Chan
     } else {
         dir.to_path_buf()
     };
-    w.watch(&target, RecursiveMode::NonRecursive)?;
+    let slot = register_watcher(dir, target, RecursiveMode::NonRecursive, w)?;
     let on_change = Arc::new(on_change);
     let max_wait = debounce * 5;
     std::thread::Builder::new().name("rf-watch".into()).spawn(move || {
@@ -113,7 +312,7 @@ pub fn watch_dir_changes(dir: &Path, debounce: Duration, on_change: impl Fn(Chan
             on_change(ch);
         }
     })?;
-    Ok(DirWatch { _w: w })
+    Ok(DirWatch { slot })
 }
 
 #[cfg(test)]
@@ -185,5 +384,49 @@ mod tests {
         assert!(calls.load(Ordering::Relaxed) > during);
         drop(_w);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suspend_under_releases_watched_dir_for_rename_and_resumes_surviving_watch() {
+        let root = std::env::temp_dir().join(format!("rf-watch-suspend-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let parent = root.join("Texture");
+        let child = parent.join("textures");
+        let keep = root.join("keep");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir_all(&keep).unwrap();
+
+        // Watching a child folder blocks renaming its ancestor (`Texture`) on Windows NTFS.
+        let _w_child = watch_dir(&child, Duration::from_millis(80), || {}).unwrap();
+        let keep_hits = Arc::new(AtomicUsize::new(0));
+        let k2 = keep_hits.clone();
+        let _w_keep = watch_dir(&keep, Duration::from_millis(80), move || {
+            k2.fetch_add(1, Ordering::Relaxed);
+        })
+        .unwrap();
+
+        let renamed = root.join("TextureRenamed");
+        assert!(std::fs::rename(&parent, &renamed).is_err(), "expected active child DirWatch to block ancestor rename");
+
+        // Suspending under `parent` synchronously closes the child watcher handle so rename succeeds immediately.
+        {
+            let _guard = suspend_under(&[parent.clone(), keep.clone()]);
+            std::fs::rename(&parent, &renamed).expect("rename should succeed once watcher is suspended");
+        }
+        assert!(renamed.is_dir());
+        assert!(!parent.exists());
+
+        // Surviving watched directory (`keep`) automatically resumed after the guard dropped.
+        std::thread::sleep(Duration::from_millis(80));
+        std::fs::write(keep.join("ping.txt"), b"ok").unwrap();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) && keep_hits.load(Ordering::Relaxed) == 0 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(keep_hits.load(Ordering::Relaxed) > 0, "surviving watcher did not resume after SuspendGuard drop");
+
+        drop(_w_child);
+        drop(_w_keep);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -83,6 +83,7 @@ fn walk(root: &Path, files: &mut Vec<PathBuf>, links: &mut Vec<PathBuf>, dirs: &
 
 /// Permanently deletes `paths`. Returns like `fileops::delete_tracked`.
 pub fn delete_permanent(paths: &[PathBuf], tracker: Arc<Tracker>, threads: usize) -> anyhow::Result<bool> {
+    let _watch_guard = crate::watch::suspend_under(paths);
     delete_inner(paths, tracker, threads, true)
 }
 
@@ -90,6 +91,7 @@ pub fn delete_permanent(paths: &[PathBuf], tracker: Arc<Tracker>, threads: usize
 /// not handed to the shell, it stays where it is and the answer is `Ok(false)` (or `Ok(false)` after a cancel; the caller looks at the
 /// tracker to tell them apart). An item that is already gone counts as deleted.
 pub fn delete_without_shell(paths: &[PathBuf], tracker: Arc<Tracker>, threads: usize) -> anyhow::Result<bool> {
+    let _watch_guard = crate::watch::suspend_under(paths);
     delete_inner(paths, tracker, threads, false)
 }
 

@@ -150,6 +150,7 @@ pub fn recycle(paths: &[PathBuf], tracker: &Arc<Tracker>) -> Vec<PathBuf> {
     if paths.iter().any(|p| p.to_string_lossy().to_lowercase().starts_with(&bin_lower) || p.parent().is_none()) {
         return all();
     }
+    let _watch_guard = crate::watch::suspend_under(paths);
     let sizes: Vec<u64> = paths.iter().map(|p| size_of(p)).collect();
     let settings = crate::organize::bin_settings(Path::new(&root));
     let Some(already) = bin_size(&root) else { return all() };

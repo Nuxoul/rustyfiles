@@ -68,7 +68,13 @@ pub(crate) async fn settle_in_use(paths: Vec<PathBuf>, why: &'static str, handle
     let mut force = false;
     loop {
         let held = paths.clone();
-        let holders = cx.background_spawn(async move { lockers::who_holds(&held) }).await.unwrap_or_default();
+        let holders = cx
+            .background_spawn(async move {
+                let _watch_guard = rf_win::watch::suspend_under(&held);
+                lockers::who_holds(&held)
+            })
+            .await
+            .unwrap_or_default();
         let closable: Vec<u32> = holders.iter().filter(|l| lockers::can_close(l)).map(|l| l.pid).collect();
         let rich = in_use_rich(&paths, &holders);
         let msg = if holders.is_empty() { format!("{why}\n\n{}", t!("Onu kullanan programı ya da pencereyi kapatıp yeniden deneyin.")) } else { why.to_string() };

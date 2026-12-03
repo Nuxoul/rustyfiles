@@ -6,10 +6,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use notify::RecursiveMode;
+
+use crate::watch::{WatchSlot, register_watcher};
 
 pub struct TreeWatch {
-    _w: RecommendedWatcher,
+    slot: Arc<WatchSlot>,
+}
+
+impl Drop for TreeWatch {
+    fn drop(&mut self) {
+        self.slot.stop_and_drop();
+    }
 }
 
 /// What changed in one burst.
@@ -32,7 +40,7 @@ pub fn watch_tree(dir: &Path, debounce: Duration, on_change: impl Fn(TreeChanges
         Rescan,
     }
     let (tx, rx) = crossbeam_channel::unbounded::<Ev>();
-    let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
+    let w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
         Ok(ev) => {
             if !matches!(ev.kind, notify::EventKind::Access(_)) {
                 let _ = tx.send(if ev.need_rescan() || ev.paths.is_empty() { Ev::Rescan } else { Ev::Paths(ev.paths) });
@@ -42,7 +50,7 @@ pub fn watch_tree(dir: &Path, debounce: Duration, on_change: impl Fn(TreeChanges
             let _ = tx.send(Ev::Rescan);
         }
     })?;
-    w.watch(dir, RecursiveMode::Recursive)?;
+    let slot = register_watcher(dir, dir.to_path_buf(), RecursiveMode::Recursive, w)?;
     let on_change = Arc::new(on_change);
     let max_wait = debounce * 5;
     std::thread::Builder::new().name("rf-tree-watch".into()).spawn(move || {
@@ -81,7 +89,7 @@ pub fn watch_tree(dir: &Path, debounce: Duration, on_change: impl Fn(TreeChanges
             on_change(ch);
         }
     })?;
-    Ok(TreeWatch { _w: w })
+    Ok(TreeWatch { slot })
 }
 
 #[cfg(test)]

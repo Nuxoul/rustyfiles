@@ -117,6 +117,7 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path) -> anyhow:
 
 /// The engine part of every transfer: `flags` as the caller wants them, `tracker` the one the sink reports to.
 fn transfer_through_engine(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, flags: u32, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+    let _watch_guard = (kind == Transfer::Move).then(|| crate::watch::suspend_under(sources));
     let op_kind = if kind == Transfer::Copy { Op::Copy } else { Op::Move };
     needs_shell(op_kind)?;
     let run = move |sources: &[PathBuf], extra: u32, tracker: Arc<Tracker>| {
@@ -187,6 +188,7 @@ pub fn delete(paths: &[PathBuf], permanent: bool) -> anyhow::Result<bool> {
 /// The engine part of every delete. With no shell: a permanent delete is our own parallel delete alone (what it cannot remove is an
 /// error that says so), the Recycle Bin is refused.
 fn delete_through_engine(paths: &[PathBuf], permanent: bool, flags: u32, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+    let _watch_guard = crate::watch::suspend_under(paths);
     let op_kind = if permanent { Op::PermanentDelete } else { Op::RecycleDelete };
     if guard::plan(op_kind, guard::shell_present()) == Plan::Own {
         let threads = crate::fastdelete::threads_for(paths);
@@ -212,6 +214,7 @@ fn delete_through_engine(paths: &[PathBuf], permanent: bool, flags: u32, tracker
 }
 
 pub fn rename(path: &Path, new_name: &str) -> anyhow::Result<bool> {
+    let _watch_guard = crate::watch::suspend_under(&[path.to_path_buf()]);
     if guard::plan(Op::Rename, guard::shell_present()) == Plan::Own {
         // no shell: the same rename as a plain file call, failing instead of replacing; the app's own undo list records it as before
         let to = path.with_file_name(new_name);
@@ -273,6 +276,7 @@ pub fn in_use(hr: HRESULT) -> bool {
 /// (`std::fs::rename` replaces on Windows).
 pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+    let _watch_guard = crate::watch::suspend_under(&[from.to_path_buf()]);
     let (a, b) = (crate::wide::long_path(from), crate::wide::long_path(to));
     unsafe { MoveFileExW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr()), MOVE_FILE_FLAGS(0)) }.map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
 }
