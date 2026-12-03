@@ -316,7 +316,7 @@ async fn receive(
             names.push(top);
         }
     }
-    let dest = if trusted && inner.cfg.auto_accept_trusted {
+    let dest = if trusted && inner.auto_accept_trusted() {
         let offer = Offer {
             id: 0,
             transfer: tid,

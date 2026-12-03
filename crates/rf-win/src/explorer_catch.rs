@@ -1,36 +1,44 @@
-//! Explorer windows that other programs open, taken over: the window is suppressed before it paints,
-//! read (its folder and the selected item), closed, and the same place is opened in rustyfiles.
+//! Explorer windows (and Windows 11 Explorer tabs) that other programs open, taken over:
+//! a new top-level frame is suppressed before it paints, read (its folder and the selected item),
+//! closed, and the same place is opened in rustyfiles. A new tab opened inside an already-open
+//! Explorer window is probed independently and closed via `IWebBrowserApp::Quit()` without
+//! disturbing sibling tabs.
 //!
-//! WHY (issue 37: download managers, browsers, chat apps, etc. open File Explorer for "Open file location"
-//! via `SHOpenFolderAndSelectItems` or `explorer.exe /select,"<file>"` by name, bypassing registry handlers).
+//! WHY (issue 37: download managers, browsers, chat apps such as WeChat, etc. open File Explorer
+//! for "Open file location" via `SHOpenFolderAndSelectItems` or hardcoded `explorer.exe /select,"<file>"`,
+//! bypassing registry handlers).
 //!
-//! HOW. A WinEvent hook (`EVENT_OBJECT_CREATE..=EVENT_OBJECT_SHOW`, out-of-context, no code injected into
-//! Explorer) intercepts brand-new top-level `CabinetWClass` frames before they become visible, sets layered
-//! alpha = 0 (without altering Explorer's saved window geometry), and polls `IShellWindows` every 25 ms:
-//! - As soon as a file-system folder + selected item appear, the invisible Explorer window is closed immediately
-//!   and handed straight to rustyfiles with zero visible flash.
-//! - If a file-system folder appears without a selection yet, a brief grace window (`SELECT_GRACE`) allows
-//!   `/select` selection to populate before taking over the folder.
-//! - Non-file-system shell pages (This PC, Control Panel, Recycle Bin, Network) are restored to full opacity
-//!   immediately (~50 ms) with their exact original style and position.
-//! - Every window opened while rustyfiles itself is launching Explorer ([`quiet_for`]) is never touched.
+//! HOW. Out-of-context WinEvent hooks (`EVENT_OBJECT_CREATE..=EVENT_OBJECT_HIDE` and
+//! `EVENT_SYSTEM_FOREGROUND`, zero code injected into Explorer or any other process) intercept:
+//! - Brand-new top-level `CabinetWClass`/`ExploreWClass` frames and Windows 11 preloaded/cached
+//!   frames when shown (`EVENT_OBJECT_SHOW` / `EVENT_SYSTEM_FOREGROUND`), setting alpha = 0 and
+//!   polling `IShellWindows` every 25 ms.
+//! - Brand-new Windows 11 `ShellTabWindowClass` tabs created inside an already-open Explorer frame.
+//! - Windows 11 often initializes a fresh Explorer frame on Home (`::{F874310E-...}`) or This PC
+//!   for 50–300 ms before navigating to `/select,<file>`. Transient non-filesystem pages get a
+//!   grace window (`TRANSIENT_NON_FS_GRACE`) before restoring; genuine virtual shell pages (Control
+//!   Panel, Recycle Bin, Network) restore promptly (`VIRTUAL_NON_FS_GRACE`) with original opacity.
+//! - Every window or tab opened while rustyfiles itself is launching Explorer ([`quiet_for`]) is
+//!   never touched.
 
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_SHOW, GA_ROOT, GWL_EXSTYLE, GetAncestor,
-    GetMessageW, GetWindowLongPtrW, IsWindow, KillTimer, LWA_ALPHA, MSG, OBJID_WINDOW, PostMessageW,
-    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, TranslateMessage, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_TIMER, WS_EX_LAYERED,
+    DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
+    EVENT_SYSTEM_FOREGROUND, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetMessageW, GetWindowLongPtrW, IsWindow,
+    IsWindowVisible, KillTimer, LWA_ALPHA, MSG, OBJID_WINDOW, PostMessageW, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_TIMER,
+    WS_EX_LAYERED,
 };
+use windows::core::BOOL;
 
 /// Where an Explorer window was: its folder, and the item selected in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,13 +47,14 @@ pub struct Caught {
     pub selected: Option<PathBuf>,
 }
 
-/// Result of probing an Explorer window via `IShellWindows`.
+/// Result of probing an Explorer window or tab via `IShellWindows`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExplorerProbe {
     /// Explorer hasn't registered its shell view yet; keep polling.
     Pending,
-    /// Explorer is showing a virtual shell namespace (This PC, Control Panel, etc.) — leave it alone.
-    NonFileSystem,
+    /// Explorer is showing a virtual shell namespace (Win11 Home, This PC, Control Panel, etc.)
+    /// with its `SIGDN_DESKTOPABSOLUTEPARSING` name if available.
+    NonFileSystem(Option<String>),
     /// Explorer is showing a real file-system folder (with optional selected item).
     FileSystem(Caught),
 }
@@ -56,12 +65,18 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 static QUIET_UNTIL: AtomicU64 = AtomicU64::new(0);
 static HANDLER: Mutex<Option<Box<dyn Fn(Caught) + Send>>> = Mutex::new(None);
 
-/// Polling interval while one or more Explorer windows are being inspected (0 idle wakeups when empty).
+/// Polling interval while one or more Explorer windows/tabs are being inspected (0 idle wakeups when empty).
 const POLL_MS: u32 = 25;
 /// Brief grace window after a file-system folder appears without a selection so `/select,<file>` can finish selecting.
-const SELECT_GRACE: Duration = Duration::from_millis(160);
+const SELECT_GRACE: Duration = Duration::from_millis(180);
+/// Grace window for transient Windows 11 startup pages (Home / Quick Access / This PC / empty) before restoring.
+const TRANSIENT_NON_FS_GRACE: Duration = Duration::from_millis(650);
+/// Brief grace window for explicit virtual shell pages (Control Panel, Recycle Bin, Network) before restoring.
+const VIRTUAL_NON_FS_GRACE: Duration = Duration::from_millis(180);
 /// Hard cap before restoring visibility on an Explorer window whose view never resolved.
-const GIVE_UP: Duration = Duration::from_millis(1500);
+const GIVE_UP: Duration = Duration::from_millis(2000);
+/// Cooldown after closing a taken-over window/tab so late teardown WinEvents cannot double-trigger it.
+const RECENT_TAKEOVER_COOLDOWN: Duration = Duration::from_millis(400);
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -89,13 +104,33 @@ pub fn set(on: bool, found: impl Fn(Caught) + Send + 'static) {
     std::thread::Builder::new().name("explorer-catch".into()).spawn(run).ok();
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingTarget {
+    /// Whole new (or newly shown preloaded) top-level Explorer window.
+    Window(isize),
+    /// Newly created Windows 11 `ShellTabWindowClass` inside an already-open Explorer window.
+    Tab { cabinet: isize, tab: isize },
+}
+
 #[derive(Clone, Debug)]
 struct PendingWindow {
-    hwnd: isize,
+    target: PendingTarget,
+    /// Optional child `ShellTabWindowClass` observed while waiting on a whole `Window`.
+    tab_hint: Option<isize>,
     first_seen: Instant,
     folder_seen_at: Option<Instant>,
+    non_fs_seen_at: Option<Instant>,
     last_caught: Option<Caught>,
     saved_ex_style: Option<isize>,
+}
+
+impl PendingWindow {
+    fn matches_hwnd(&self, key: isize) -> bool {
+        match self.target {
+            PendingTarget::Window(cab) => cab == key || self.tab_hint == Some(key),
+            PendingTarget::Tab { cabinet, tab } => cabinet == key || tab == key,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,11 +140,26 @@ enum PendingDecision {
     Restore,
 }
 
-/// Pure state transition for a pending Explorer window given the latest [`ExplorerProbe`].
+/// Whether a non-filesystem parsing name is a transient Windows 10/11 startup landing page
+/// (empty, Home, Quick Access, or This PC) that `explorer.exe /select,"..."` commonly shows
+/// briefly before navigating to the requested filesystem folder.
+pub(crate) fn is_transient_non_fs(parsing: Option<&str>) -> bool {
+    let Some(s) = parsing.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let upper = s.to_ascii_uppercase();
+    // Win11 Home, Quick Access, This PC
+    upper.contains("F874310E-B6B7-47DC-BC84-B9E6B38F5903")
+        || upper.contains("679F85CB-0220-4080-B29B-5540CC05AAB6")
+        || upper.contains("20D04FE0-3AEA-1069-A2D8-08002B30309D")
+}
+
+/// Pure state transition for a pending Explorer window or tab given the latest [`ExplorerProbe`].
 fn decide_pending(
     probe: ExplorerProbe,
     elapsed_total: Duration,
     folder_seen_elapsed: Option<Duration>,
+    non_fs_elapsed: Option<Duration>,
     last_caught: Option<&Caught>,
 ) -> PendingDecision {
     match probe {
@@ -121,14 +171,20 @@ fn decide_pending(
                 PendingDecision::KeepWaiting
             }
         }
-        ExplorerProbe::NonFileSystem => PendingDecision::Restore,
+        ExplorerProbe::NonFileSystem(parsing) => {
+            if elapsed_total >= GIVE_UP {
+                return last_caught.cloned().map_or(PendingDecision::Restore, PendingDecision::TakeOver);
+            }
+            let grace = if is_transient_non_fs(parsing.as_deref()) { TRANSIENT_NON_FS_GRACE } else { VIRTUAL_NON_FS_GRACE };
+            if non_fs_elapsed.is_some_and(|d| d >= grace) {
+                last_caught.cloned().map_or(PendingDecision::Restore, PendingDecision::TakeOver)
+            } else {
+                PendingDecision::KeepWaiting
+            }
+        }
         ExplorerProbe::Pending => {
             if elapsed_total >= GIVE_UP {
-                if let Some(c) = last_caught {
-                    PendingDecision::TakeOver(c.clone())
-                } else {
-                    PendingDecision::Restore
-                }
+                last_caught.cloned().map_or(PendingDecision::Restore, PendingDecision::TakeOver)
             } else {
                 PendingDecision::KeepWaiting
             }
@@ -137,9 +193,13 @@ fn decide_pending(
 }
 
 thread_local! {
-    /// Live top-level `CabinetWClass` windows already seen (removed on `EVENT_OBJECT_DESTROY`).
+    /// Currently visible/tracked top-level Explorer frames (removed on `DESTROY`, `HIDE`, or invisible `Restore`).
     static SEEN: std::cell::RefCell<HashSet<isize>> = std::cell::RefCell::new(HashSet::new());
-    /// Windows currently suppressed and awaiting `IShellWindows` resolution.
+    /// Currently tracked `ShellTabWindowClass` child HWNDs mapped to their parent `CabinetWClass` HWND.
+    static SEEN_TABS: std::cell::RefCell<HashMap<isize, isize>> = std::cell::RefCell::new(HashMap::new());
+    /// Recently closed Explorer window/tab HWNDs kept on a short cooldown to prevent double takeover during teardown.
+    static RECENTLY_TAKEN: std::cell::RefCell<HashMap<isize, Instant>> = std::cell::RefCell::new(HashMap::new());
+    /// Windows and tabs currently awaiting `IShellWindows` resolution.
     static WAITING: std::cell::RefCell<Vec<PendingWindow>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Active Win32 timer ID while `WAITING` is non-empty (`0` when idle).
     static TIMER_ID: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -164,6 +224,60 @@ fn stop_timer_if_idle() {
             }
         });
     }
+}
+
+fn is_explorer_frame_class(class: &str) -> bool {
+    matches!(class, "CabinetWClass" | "ExploreWClass")
+}
+
+fn is_explorer_frame(hwnd: HWND) -> bool {
+    is_explorer_frame_class(&crate::look::target::class_of(hwnd))
+}
+
+fn forget_cabinet(cab: isize) {
+    SEEN.with(|s| {
+        s.borrow_mut().remove(&cab);
+    });
+    SEEN_TABS.with(|t| {
+        t.borrow_mut().retain(|_, &mut parent| parent != cab);
+    });
+}
+
+fn mark_recently_taken(key: isize) {
+    RECENTLY_TAKEN.with(|r| {
+        let mut map = r.borrow_mut();
+        map.retain(|_, t| t.elapsed() < RECENT_TAKEOVER_COOLDOWN);
+        map.insert(key, Instant::now());
+    });
+}
+
+fn in_takeover_cooldown(key: isize) -> bool {
+    RECENTLY_TAKEN.with(|r| {
+        let mut map = r.borrow_mut();
+        map.retain(|_, t| t.elapsed() < RECENT_TAKEOVER_COOLDOWN);
+        map.contains_key(&key)
+    })
+}
+
+/// Seeds `SEEN` and `SEEN_TABS` with already-visible Explorer windows when the hook thread starts.
+/// Hidden preloaded Windows 11 `CabinetWClass` frames are deliberately NOT seeded so they get caught
+/// the moment Windows shows them for a real navigation.
+fn seed_existing_windows() {
+    unsafe extern "system" fn each(hwnd: HWND, _: LPARAM) -> BOOL {
+        if unsafe { IsWindowVisible(hwnd) }.as_bool() && is_explorer_frame(hwnd) {
+            let cab = hwnd.0 as isize;
+            SEEN.with(|s| {
+                s.borrow_mut().insert(cab);
+            });
+            for tab in crate::look::target::explorer_tabs(cab) {
+                SEEN_TABS.with(|t| {
+                    t.borrow_mut().insert(tab, cab);
+                });
+            }
+        }
+        TRUE
+    }
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(0)) };
 }
 
 /// Makes a newly created Explorer window transparent (alpha = 0) without moving or hiding it,
@@ -207,57 +321,163 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_
     }
     let key = hwnd.0 as isize;
     if event == EVENT_OBJECT_DESTROY {
-        SEEN.with(|s| {
-            s.borrow_mut().remove(&key);
+        forget_cabinet(key);
+        SEEN_TABS.with(|t| {
+            t.borrow_mut().remove(&key);
         });
-        WAITING.with(|w| w.borrow_mut().retain(|p| p.hwnd != key));
+        WAITING.with(|w| w.borrow_mut().retain(|p| !p.matches_hwnd(key)));
         stop_timer_if_idle();
+        return;
+    }
+    if event == EVENT_OBJECT_HIDE {
+        // Evict cached/hidden Explorer frames so Win11 preloaded/recycled windows are caught when shown again.
+        let known_cab = SEEN.with(|s| s.borrow().contains(&key));
+        if known_cab {
+            let pending = WAITING.with(|w| w.borrow().iter().any(|p| p.target == PendingTarget::Window(key)));
+            if !pending && !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                forget_cabinet(key);
+            }
+            return;
+        }
+        let known_tab = SEEN_TABS.with(|t| t.borrow().contains_key(&key));
+        if known_tab {
+            let pending = WAITING.with(|w| w.borrow().iter().any(|p| matches!(p.target, PendingTarget::Tab { tab, .. } if tab == key)));
+            if !pending && !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                SEEN_TABS.with(|t| {
+                    t.borrow_mut().remove(&key);
+                });
+            }
+        }
         return;
     }
     if !ON.load(Ordering::Relaxed) {
         return;
     }
-    // top-level Explorer frames only
-    if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd || crate::look::target::class_of(hwnd) != "CabinetWClass" {
-        return;
-    }
 
-    // If this window is already pending and Explorer just fired SHOW, re-assert alpha=0 so it never flashes.
-    let already_pending = WAITING.with(|w| w.borrow().iter().any(|p| p.hwnd == key));
-    if already_pending {
-        if event == EVENT_OBJECT_SHOW {
-            reassert_suppressed(hwnd);
+    let class = crate::look::target::class_of(hwnd);
+
+    // 1. Top-level Explorer frames (`CabinetWClass` / `ExploreWClass`).
+    if is_explorer_frame_class(&class) && unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd {
+        if event == EVENT_SYSTEM_FOREGROUND && !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return;
         }
-        return;
-    }
-
-    if !SEEN.with(|s| s.borrow_mut().insert(key)) {
-        return;
-    }
-    if now_ms() < QUIET_UNTIL.load(Ordering::Relaxed) {
-        return;
-    }
-
-    let saved_ex_style = suppress_window(hwnd);
-    WAITING.with(|w| {
-        w.borrow_mut().push(PendingWindow {
-            hwnd: key,
-            first_seen: Instant::now(),
-            folder_seen_at: None,
-            last_caught: None,
-            saved_ex_style,
+        let already_pending = WAITING.with(|w| w.borrow().iter().any(|p| p.target == PendingTarget::Window(key)));
+        if already_pending {
+            if matches!(event, EVENT_OBJECT_SHOW | EVENT_SYSTEM_FOREGROUND) {
+                reassert_suppressed(hwnd);
+            }
+            return;
+        }
+        if in_takeover_cooldown(key) {
+            return;
+        }
+        if !SEEN.with(|s| s.borrow_mut().insert(key)) {
+            return;
+        }
+        if now_ms() < QUIET_UNTIL.load(Ordering::Relaxed) {
+            for tab in crate::look::target::explorer_tabs(key) {
+                SEEN_TABS.with(|t| {
+                    t.borrow_mut().insert(tab, key);
+                });
+            }
+            return;
+        }
+        let saved_ex_style = suppress_window(hwnd);
+        WAITING.with(|w| {
+            w.borrow_mut().push(PendingWindow {
+                target: PendingTarget::Window(key),
+                tab_hint: None,
+                first_seen: Instant::now(),
+                folder_seen_at: None,
+                non_fs_seen_at: None,
+                last_caught: None,
+                saved_ex_style,
+            });
         });
-    });
-    ensure_timer();
+        ensure_timer();
+        return;
+    }
+
+    // 2. Windows 11 Explorer tabs (`ShellTabWindowClass`) created inside a `CabinetWClass`.
+    if class == "ShellTabWindowClass" && matches!(event, EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW) {
+        let cabinet = unsafe { GetAncestor(hwnd, GA_ROOT) };
+        if cabinet.is_invalid() || cabinet == hwnd || !is_explorer_frame(cabinet) {
+            return;
+        }
+        let cab_key = cabinet.0 as isize;
+        // If we are already tracking the whole parent window, attach this tab as a probe hint.
+        let attached_to_window = WAITING.with(|w| {
+            let mut list = w.borrow_mut();
+            if let Some(p) = list.iter_mut().find(|p| p.target == PendingTarget::Window(cab_key)) {
+                p.tab_hint = Some(key);
+                true
+            } else {
+                false
+            }
+        });
+        if attached_to_window {
+            SEEN_TABS.with(|t| {
+                t.borrow_mut().insert(key, cab_key);
+            });
+            return;
+        }
+        let already_pending_tab = WAITING.with(|w| {
+            w.borrow().iter().any(|p| matches!(p.target, PendingTarget::Tab { tab, .. } if tab == key))
+        });
+        if already_pending_tab || in_takeover_cooldown(key) || in_takeover_cooldown(cab_key) {
+            return;
+        }
+        // Ignore hidden preloaded tabs; their parent cabinet will be caught when shown.
+        if !unsafe { IsWindowVisible(cabinet) }.as_bool() {
+            return;
+        }
+        if SEEN_TABS.with(|t| t.borrow_mut().insert(key, cab_key).is_some()) {
+            return;
+        }
+        if now_ms() < QUIET_UNTIL.load(Ordering::Relaxed) {
+            return;
+        }
+        let cab_already_seen = SEEN.with(|s| s.borrow().contains(&cab_key));
+        if !cab_already_seen && crate::look::target::explorer_tabs(cab_key).len() <= 1 {
+            SEEN.with(|s| {
+                s.borrow_mut().insert(cab_key);
+            });
+            let saved_ex_style = suppress_window(cabinet);
+            WAITING.with(|w| {
+                w.borrow_mut().push(PendingWindow {
+                    target: PendingTarget::Window(cab_key),
+                    tab_hint: Some(key),
+                    first_seen: Instant::now(),
+                    folder_seen_at: None,
+                    non_fs_seen_at: None,
+                    last_caught: None,
+                    saved_ex_style,
+                });
+            });
+        } else {
+            WAITING.with(|w| {
+                w.borrow_mut().push(PendingWindow {
+                    target: PendingTarget::Tab { cabinet: cab_key, tab: key },
+                    tab_hint: Some(key),
+                    first_seen: Instant::now(),
+                    folder_seen_at: None,
+                    non_fs_seen_at: None,
+                    last_caught: None,
+                    saved_ex_style: None,
+                });
+            });
+        }
+        ensure_timer();
+    }
 }
 
 fn run() {
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    // EVENT_OBJECT_CREATE (0x8000), EVENT_OBJECT_DESTROY (0x8001), EVENT_OBJECT_SHOW (0x8002)
-    let hook = unsafe {
+    // EVENT_OBJECT_CREATE (0x8000), EVENT_OBJECT_DESTROY (0x8001), EVENT_OBJECT_SHOW (0x8002), EVENT_OBJECT_HIDE (0x8003)
+    let hook_obj = unsafe {
         SetWinEventHook(
             EVENT_OBJECT_CREATE,
-            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_HIDE,
             None,
             Some(on_event),
             0,
@@ -265,10 +485,26 @@ fn run() {
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         )
     };
-    if hook.is_invalid() {
-        log::warn!("explorer catch: the window hook could not be set");
+    if hook_obj.is_invalid() {
+        log::warn!("explorer catch: the window object hook could not be set");
         return;
     }
+    // Catch Windows 11 preloaded/recycled Explorer frames brought directly to the foreground.
+    let hook_fg = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(on_event),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    if hook_fg.is_invalid() {
+        log::warn!("explorer catch: the foreground hook could not be set (continuing with object hook)");
+    }
+    seed_existing_windows();
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
         if msg.message == WM_TIMER {
@@ -292,7 +528,9 @@ fn look_at_waiting() {
     if !ON.load(Ordering::Relaxed) {
         WAITING.with(|w| {
             for p in w.borrow_mut().drain(..) {
-                restore_window(HWND(p.hwnd as *mut _), p.saved_ex_style);
+                if let PendingTarget::Window(cab) = p.target {
+                    restore_window(HWND(cab as *mut _), p.saved_ex_style);
+                }
             }
         });
         stop_timer_if_idle();
@@ -304,37 +542,107 @@ fn look_at_waiting() {
     let mut caught_batch: Vec<Caught> = Vec::new();
 
     for mut p in list.drain(..) {
-        let hwnd = HWND(p.hwnd as *mut _);
-        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        let alive = match p.target {
+            PendingTarget::Window(cab) => unsafe { IsWindow(Some(HWND(cab as *mut _))) }.as_bool(),
+            PendingTarget::Tab { cabinet, tab } => {
+                unsafe { IsWindow(Some(HWND(cabinet as *mut _))) }.as_bool()
+                    && unsafe { IsWindow(Some(HWND(tab as *mut _))) }.as_bool()
+            }
+        };
+        if !alive {
             continue;
         }
-        let probe = crate::look::target::explorer_probe(p.hwnd);
-        if let ExplorerProbe::FileSystem(ref c) = probe {
-            if p.folder_seen_at.is_none() {
-                p.folder_seen_at = Some(Instant::now());
+        let probe = match p.target {
+            PendingTarget::Window(cab) => crate::look::target::explorer_probe_window(cab, p.tab_hint),
+            PendingTarget::Tab { tab, .. } => crate::look::target::explorer_probe_tab(tab),
+        };
+        match &probe {
+            ExplorerProbe::FileSystem(c) => {
+                p.non_fs_seen_at = None;
+                if p.folder_seen_at.is_none() {
+                    p.folder_seen_at = Some(Instant::now());
+                }
+                p.last_caught = Some(c.clone());
             }
-            p.last_caught = Some(c.clone());
+            ExplorerProbe::NonFileSystem(_) => {
+                if p.non_fs_seen_at.is_none() {
+                    p.non_fs_seen_at = Some(Instant::now());
+                }
+            }
+            ExplorerProbe::Pending => {}
         }
         let decision = decide_pending(
             probe,
             p.first_seen.elapsed(),
             p.folder_seen_at.map(|t| t.elapsed()),
+            p.non_fs_seen_at.map(|t| t.elapsed()),
             p.last_caught.as_ref(),
         );
         match decision {
             PendingDecision::KeepWaiting => {
                 // Keep transparent while waiting so Explorer can't flash if it re-styled itself.
-                reassert_suppressed(hwnd);
+                if let PendingTarget::Window(cab) = p.target {
+                    reassert_suppressed(HWND(cab as *mut _));
+                }
                 keep.push(p);
             }
             PendingDecision::TakeOver(c) => {
-                let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-                log::info!("explorer catch: took over {:?} (selected: {:?}) in {:?}", c.folder, c.selected, p.first_seen.elapsed());
+                match p.target {
+                    PendingTarget::Window(cab) => {
+                        let hwnd = HWND(cab as *mut _);
+                        let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                        mark_recently_taken(cab);
+                        log::info!(
+                            "explorer catch: took over window {:?} (selected: {:?}) in {:?}",
+                            c.folder,
+                            c.selected,
+                            p.first_seen.elapsed()
+                        );
+                    }
+                    PendingTarget::Tab { cabinet, tab } => {
+                        let closed = crate::look::target::close_explorer_tab(tab);
+                        if !closed {
+                            if crate::look::target::explorer_tabs(cabinet).len() <= 1 {
+                                let _ = unsafe {
+                                    PostMessageW(Some(HWND(cabinet as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0))
+                                };
+                                mark_recently_taken(cabinet);
+                            } else {
+                                log::warn!(
+                                    "explorer catch: could not close Explorer tab {tab:#x} inside multi-tab window {cabinet:#x}"
+                                );
+                            }
+                        }
+                        mark_recently_taken(tab);
+                        log::info!(
+                            "explorer catch: took over tab {:?} (selected: {:?}) in {:?}",
+                            c.folder,
+                            c.selected,
+                            p.first_seen.elapsed()
+                        );
+                    }
+                }
                 caught_batch.push(c);
             }
-            PendingDecision::Restore => {
-                restore_window(hwnd, p.saved_ex_style);
-            }
+            PendingDecision::Restore => match p.target {
+                PendingTarget::Window(cab) => {
+                    let hwnd = HWND(cab as *mut _);
+                    restore_window(hwnd, p.saved_ex_style);
+                    // Hidden preloaded frames stay out of SEEN so they are still caught if Windows shows them later.
+                    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                        forget_cabinet(cab);
+                    }
+                    log::debug!("explorer catch: restored window {cab:#x} after {:?}", p.first_seen.elapsed());
+                }
+                PendingTarget::Tab { tab, .. } => {
+                    if !unsafe { IsWindowVisible(HWND(tab as *mut _)) }.as_bool() {
+                        SEEN_TABS.with(|t| {
+                            t.borrow_mut().remove(&tab);
+                        });
+                    }
+                    log::debug!("explorer catch: left tab {tab:#x} alone after {:?}", p.first_seen.elapsed());
+                }
+            },
         }
     }
 
@@ -351,10 +659,24 @@ fn look_at_waiting() {
     }
 }
 
+/// Case-insensitive Windows directory path equality (handles drive-letter casing and trailing slashes).
+pub fn same_dir(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> String {
+        let s = p.to_string_lossy();
+        let trimmed = s.trim_end_matches(['\\', '/']);
+        if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+            format!("{trimmed}\\").to_ascii_lowercase()
+        } else {
+            trimmed.to_ascii_lowercase()
+        }
+    };
+    norm(a) == norm(b)
+}
+
 /// The command line that shows a caught place in rustyfiles: the selected item in its folder, or the folder.
 pub fn args_for(c: &Caught) -> Vec<std::ffi::OsString> {
     match &c.selected {
-        Some(item) if item.parent() == Some(c.folder.as_path()) => {
+        Some(item) if item.parent().is_some_and(|p| same_dir(p, c.folder.as_path())) => {
             let mut a = std::ffi::OsString::from("/select,");
             a.push(item.as_os_str());
             vec![a]
@@ -371,22 +693,36 @@ mod tests {
     fn a_selected_item_of_the_folder_is_selected_and_anything_else_opens_the_folder() {
         let c = |f: &str, s: Option<&str>| Caught { folder: PathBuf::from(f), selected: s.map(PathBuf::from) };
         assert_eq!(args_for(&c(r"C:\Downloads", Some(r"C:\Downloads\a.zip"))), vec![std::ffi::OsString::from(r"/select,C:\Downloads\a.zip")]);
+        assert_eq!(args_for(&c(r"c:\downloads\", Some(r"C:\Downloads\a.zip"))), vec![std::ffi::OsString::from(r"/select,C:\Downloads\a.zip")]);
         assert_eq!(args_for(&c(r"C:\Downloads", None)), vec![std::ffi::OsString::from(r"C:\Downloads")]);
         // (a selection outside the folder, as a search's would be: the folder)
         assert_eq!(args_for(&c(r"C:\Downloads", Some(r"D:\x\a.zip"))), vec![std::ffi::OsString::from(r"C:\Downloads")]);
     }
 
     #[test]
-    fn pending_state_machine_takes_over_immediately_with_selection_and_restores_non_fs() {
+    fn transient_non_fs_classifies_win11_home_and_this_pc_vs_control_panel() {
+        assert!(is_transient_non_fs(None));
+        assert!(is_transient_non_fs(Some("")));
+        assert!(is_transient_non_fs(Some("::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}")));
+        assert!(is_transient_non_fs(Some("::{679F85CB-0220-4080-B29B-5540CC05AAB6}")));
+        assert!(is_transient_non_fs(Some("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")));
+        assert!(!is_transient_non_fs(Some("::{26EE0668-A00A-44D7-9371-BEB064C98683}")));
+        assert!(!is_transient_non_fs(Some("::{645FF040-5081-101B-9F08-00AA002F954E}")));
+    }
+
+    #[test]
+    fn pending_state_machine_handles_win11_home_transition_and_virtual_restore() {
         let with_sel = Caught {
             folder: PathBuf::from(r"D:\Docs"),
             selected: Some(PathBuf::from(r"D:\Docs\report.pdf")),
         };
         let folder_only = Caught { folder: PathBuf::from(r"D:\Docs"), selected: None };
+        let home = Some("::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}".to_string());
+        let control_panel = Some("::{26EE0668-A00A-44D7-9371-BEB064C98683}".to_string());
 
-        // Selection ready -> instant takeover at 0 ms.
+        // Selection ready -> instant takeover.
         assert_eq!(
-            decide_pending(ExplorerProbe::FileSystem(with_sel.clone()), Duration::from_millis(30), None, None),
+            decide_pending(ExplorerProbe::FileSystem(with_sel.clone()), Duration::from_millis(30), None, None, None),
             PendingDecision::TakeOver(with_sel.clone())
         );
 
@@ -396,6 +732,7 @@ mod tests {
                 ExplorerProbe::FileSystem(folder_only.clone()),
                 Duration::from_millis(60),
                 Some(Duration::from_millis(50)),
+                None,
                 Some(&folder_only)
             ),
             PendingDecision::KeepWaiting
@@ -407,25 +744,70 @@ mod tests {
                 ExplorerProbe::FileSystem(folder_only.clone()),
                 Duration::from_millis(250),
                 Some(SELECT_GRACE),
+                None,
                 Some(&folder_only)
             ),
             PendingDecision::TakeOver(folder_only.clone())
         );
 
-        // Virtual shell folder (This PC / Control Panel) -> restore visibility immediately.
+        // Win11 Home transiently appears right after explorer.exe /select spawns -> keep waiting during TRANSIENT_NON_FS_GRACE!
         assert_eq!(
-            decide_pending(ExplorerProbe::NonFileSystem, Duration::from_millis(40), None, None),
+            decide_pending(
+                ExplorerProbe::NonFileSystem(home.clone()),
+                Duration::from_millis(80),
+                None,
+                Some(Duration::from_millis(50)),
+                None
+            ),
+            PendingDecision::KeepWaiting
+        );
+        // If it genuinely stays on Win11 Home past TRANSIENT_NON_FS_GRACE -> restore cleanly.
+        assert_eq!(
+            decide_pending(
+                ExplorerProbe::NonFileSystem(home),
+                Duration::from_millis(700),
+                None,
+                Some(TRANSIENT_NON_FS_GRACE),
+                None
+            ),
+            PendingDecision::Restore
+        );
+
+        // Control Panel restores promptly after VIRTUAL_NON_FS_GRACE.
+        assert_eq!(
+            decide_pending(
+                ExplorerProbe::NonFileSystem(control_panel.clone()),
+                Duration::from_millis(60),
+                None,
+                Some(Duration::from_millis(40)),
+                None
+            ),
+            PendingDecision::KeepWaiting
+        );
+        assert_eq!(
+            decide_pending(
+                ExplorerProbe::NonFileSystem(control_panel),
+                Duration::from_millis(220),
+                None,
+                Some(VIRTUAL_NON_FS_GRACE),
+                None
+            ),
             PendingDecision::Restore
         );
 
         // Still pending before GIVE_UP -> keep waiting; at GIVE_UP -> restore so no window is ever stuck invisible.
         assert_eq!(
-            decide_pending(ExplorerProbe::Pending, Duration::from_millis(300), None, None),
+            decide_pending(ExplorerProbe::Pending, Duration::from_millis(300), None, None, None),
             PendingDecision::KeepWaiting
         );
         assert_eq!(
-            decide_pending(ExplorerProbe::Pending, GIVE_UP, None, None),
+            decide_pending(ExplorerProbe::Pending, GIVE_UP, None, None, None),
             PendingDecision::Restore
+        );
+        // At GIVE_UP with a previously captured folder -> take over rather than abandoning it.
+        assert_eq!(
+            decide_pending(ExplorerProbe::Pending, GIVE_UP, None, None, Some(&folder_only)),
+            PendingDecision::TakeOver(folder_only)
         );
     }
 }

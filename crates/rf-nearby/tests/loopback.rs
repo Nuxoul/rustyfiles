@@ -345,3 +345,56 @@ fn pairing_started_on_both_devices_at_once_asks_once_and_pairs() {
     assert_eq!(a.nearby.trusted().len(), 1);
     assert_eq!(b.nearby.trusted().len(), 1);
 }
+
+#[test]
+fn auto_accept_trusted_can_be_toggled_live_and_requires_consent_when_off() {
+    let a = device("A", false);
+    let b = device("B", false);
+    b.nearby.set_visibility(Visibility::Everyone);
+    a.nearby.pair_with_address(addr(&b), b.nearby.id()).unwrap();
+    let Ev::Code(..) = next(&b.events) else { panic!() };
+    let Ev::Code(..) = next(&a.events) else { panic!() };
+    a.nearby.confirm_pairing(b.nearby.id(), true);
+    b.nearby.confirm_pairing(a.nearby.id(), true);
+    assert!(matches!(next(&a.events), Ev::Paired(_, true)));
+    assert!(matches!(next(&b.events), Ev::Paired(_, true)));
+
+    b.nearby.set_visibility(Visibility::Trusted);
+    let src = tempfile::tempdir().unwrap();
+    let file1 = src.path().join("asked.txt");
+    std::fs::write(&file1, b"need consent").unwrap();
+
+    // Auto-accept OFF: trusted peer must be asked; rejecting delivers nothing.
+    assert!(!b.nearby.auto_accept_trusted());
+    a.nearby.send_to_address(addr(&b), vec![file1.to_string_lossy().into()]).unwrap();
+    let Ev::Offer(offer) = next(&b.events) else { panic!("B was not asked when auto_accept_trusted=false") };
+    assert!(offer.trusted);
+    b.nearby.reject(offer.id);
+    let Ev::Finished(_, r) = next(&a.events) else { panic!() };
+    assert!(!r.ok && !r.cancelled, "{r:?}");
+    assert!(!b.inbox.path().join("asked.txt").exists());
+
+    // Accepting receives the file.
+    a.nearby.send_to_address(addr(&b), vec![file1.to_string_lossy().into()]).unwrap();
+    let Ev::Offer(offer) = next(&b.events) else { panic!("B was not asked") };
+    b.nearby.accept(offer.id, b.inbox.path().to_string_lossy().into());
+    let Ev::Finished(_, br) = next(&b.events) else { panic!() };
+    assert!(br.ok, "{br:?}");
+    let Ev::Finished(_, ar) = next(&a.events) else { panic!() };
+    assert!(ar.ok, "{ar:?}");
+    assert_eq!(std::fs::read(b.inbox.path().join("asked.txt")).unwrap(), b"need consent");
+
+    // Flip auto-accept ON live without restarting: next trusted send goes straight through.
+    b.nearby.set_auto_accept_trusted(true);
+    assert!(b.nearby.auto_accept_trusted());
+    let file2 = src.path().join("auto.txt");
+    std::fs::write(&file2, b"auto ok").unwrap();
+    a.nearby.send_to_address(addr(&b), vec![file2.to_string_lossy().into()]).unwrap();
+    let Ev::Receiving(offer) = next(&b.events) else { panic!("B was asked after enabling auto_accept_trusted") };
+    assert!(offer.trusted);
+    let Ev::Finished(_, br) = next(&b.events) else { panic!() };
+    assert!(br.ok, "{br:?}");
+    let Ev::Finished(_, ar) = next(&a.events) else { panic!() };
+    assert!(ar.ok, "{ar:?}");
+    assert_eq!(std::fs::read(b.inbox.path().join("auto.txt")).unwrap(), b"auto ok");
+}

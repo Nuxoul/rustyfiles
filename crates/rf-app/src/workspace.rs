@@ -943,11 +943,21 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
             .update(cx, |_, window, cx| {
                 ws.update(cx, |w, cx| w.open_tab_selecting(target, sel, window, cx));
                 // In front, as Explorer's window comes: the request comes from another program (Win+E caught by the dock, the
-                // desktop, a download manager), so this program is not the one in front and a plain request to come forward was
-                // refused (issue 379). The switcher's way to the front tries harder and flashes the button at worst.
+                // desktop, a download manager, WeChat), so this program is not the one in front and a plain request to come
+                // forward can be refused (issue 379). Restore synchronously if minimized and fall back to bring_to_front if
+                // Windows only flashed the taskbar button.
                 let hwnd = crate::look::window::hwnd_of(window);
-                if hwnd == 0 || rf_win::switcher::activate::activate(&mut rf_win::switcher::activate::Win32Ops, hwnd) == rf_win::switcher::activate::Outcome::Gone {
+                if hwnd == 0 {
                     window.activate_window();
+                } else {
+                    if rf_win::window::is_minimized(hwnd) {
+                        rf_win::window::restore(hwnd);
+                    }
+                    match rf_win::switcher::activate::activate(&mut rf_win::switcher::activate::Win32Ops, hwnd) {
+                        rf_win::switcher::activate::Outcome::Done => {}
+                        rf_win::switcher::activate::Outcome::Flashed => rf_win::window::bring_to_front(hwnd),
+                        rf_win::switcher::activate::Outcome::Gone => window.activate_window(),
+                    }
                 }
             })
             .is_ok();
@@ -959,7 +969,18 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
     *START_SELECT.lock().unwrap() = select;
     let start = launch_window_start(&msg, has_browser_window(cx), loc);
     // (a new window comes to the front the same way: issue 379)
-    let made = crate::open_main_window_in_front(start, cx).is_some();
+    let outcome = crate::open_main_window_in_front(start, cx);
+    if outcome == Some(rf_win::switcher::activate::Outcome::Flashed) {
+        if let Some((handle, _)) = cx.try_global::<OpenWorkspaces>().and_then(|g| g.0.last().cloned()) {
+            let _ = handle.update(cx, |_, window, _| {
+                let hwnd = crate::look::window::hwnd_of(window);
+                if hwnd != 0 {
+                    rf_win::window::bring_to_front(hwnd);
+                }
+            });
+        }
+    }
+    let made = outcome.is_some();
     crate::shell::desktop::open::mark("main: a new window was made for the place");
     made
 }

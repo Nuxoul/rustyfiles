@@ -2635,4 +2635,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Takma ad…", "Nickname…"),
     ("Cihaz takma adı", "Device nickname"),
     ("Yalnız bu bilgisayarda görünür. Boş bırakırsanız cihazın kendi adı kullanılır.", "Shown only on this PC. Leave blank to use the device's own name."),
+    ("Çevrimiçi", "Online"),
+    ("Çevrimdışı", "Offline"),
+    ("Otomatik kabul et", "Auto-accept"),
 ];

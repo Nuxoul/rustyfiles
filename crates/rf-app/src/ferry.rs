@@ -112,11 +112,11 @@ impl Question {
 }
 
 /// What it was started with: a change of any of these starts it anew (the crate takes them once).
+/// `auto_accept_trusted` and visibility are updated live on the running [`Nearby`] instance.
 #[derive(Clone, PartialEq)]
 struct Started {
     name: String,
     inbox: String,
-    auto_accept_trusted: bool,
 }
 
 /// An active incoming file transfer currently shown in the bottom-right Ferry HUD card.
@@ -219,7 +219,8 @@ pub fn apply(cx: &mut App) {
         return;
     }
     let s = cx.global::<Settings>();
-    let want = s.ferry_enabled.then(|| Started { name: name_of(s), inbox: inbox_of(s).to_string_lossy().into_owned(), auto_accept_trusted: s.ferry_auto_accept_trusted });
+    let want = s.ferry_enabled.then(|| Started { name: name_of(s), inbox: inbox_of(s).to_string_lossy().into_owned() });
+    let auto_accept_trusted = s.ferry_auto_accept_trusted;
     let vis = match s.ferry_visibility {
         FerryVisibility::Off => Visibility::Off,
         FerryVisibility::Trusted => Visibility::Trusted,
@@ -228,18 +229,21 @@ pub fn apply(cx: &mut App) {
     if cx.global::<Ferry>().started != want {
         stop(cx);
         if let Some(w) = want {
-            start(w, cx);
+            start(w, auto_accept_trusted, cx);
         }
         cx.refresh_windows();
     }
-    if let Some(n) = cx.global::<Ferry>().nearby.clone()
-        && n.visibility() != vis
-    {
-        n.set_visibility(vis);
+    if let Some(n) = cx.global::<Ferry>().nearby.clone() {
+        if n.visibility() != vis {
+            n.set_visibility(vis);
+        }
+        if n.auto_accept_trusted() != auto_accept_trusted {
+            n.set_auto_accept_trusted(auto_accept_trusted);
+        }
     }
 }
 
-fn start(w: Started, cx: &mut App) {
+fn start(w: Started, auto_accept_trusted: bool, cx: &mut App) {
     let Some(tx) = cx.global::<Ferry>().events.clone() else { return };
     let Some(dir) = settings::app_dir().map(|d| d.join("ferry")) else { return };
     let config = Config {
@@ -247,7 +251,7 @@ fn start(w: Started, cx: &mut App) {
         os: "windows".into(),
         state_dir: dir.to_string_lossy().into_owned(),
         inbox: w.inbox.clone(),
-        auto_accept_trusted: w.auto_accept_trusted,
+        auto_accept_trusted,
         port: 0,
         discovery: true,
         everyone_minutes: EVERYONE_MINUTES,
@@ -1139,23 +1143,105 @@ fn primary(id: &'static str, p: &Palette, label: &str, run: impl Fn(&mut Window,
 
 // ------------------------------------------------------------------------------------------------------------------ sending
 
-/// The "Send with Ferry" submenu for `paths`: the devices seen now (the trusted ones first), and the way to the settings.
+/// Status dot colors for Settings cards (high-contrast green for online, red for offline).
+fn status_dot_color(online: bool, dark: bool) -> Hsla {
+    if online {
+        if dark { rgb(0x4ade80).into() } else { rgb(0x16a34a).into() }
+    } else if dark {
+        rgb(0xf87171).into()
+    } else {
+        rgb(0xdc2626).into()
+    }
+}
+
+/// Theme-neutral vibrant status dot for menus (good contrast on both light and dark surfaces).
+fn menu_status_dot_color(online: bool) -> Hsla {
+    if online { rgb(0x22c55e).into() } else { rgb(0xef4444).into() }
+}
+
+/// A peer entry for the right-click "Send with Ferry" submenu: online discovered peers merged with offline trusted peers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MenuPeer {
+    pub peer: Peer,
+    pub display_name: String,
+    pub online: bool,
+}
+
+/// Merges currently discovered online peers with all saved trusted peers so offline trusted devices remain visible with their
+/// offline status dot. Order: online trusted -> online unpaired -> offline trusted (each group sorted by display name).
+pub(crate) fn build_menu_peers(
+    online_peers: &[Peer],
+    trusted_peers: &[Peer],
+    aliases: &std::collections::BTreeMap<String, String>,
+) -> Vec<MenuPeer> {
+    let online_ids: std::collections::HashSet<&str> = online_peers.iter().map(|p| p.id.as_str()).collect();
+    let mut rows: Vec<MenuPeer> = online_peers
+        .iter()
+        .map(|p| MenuPeer {
+            display_name: peer_display_name(&p.id, &p.name, aliases),
+            peer: p.clone(),
+            online: true,
+        })
+        .collect();
+    for t in trusted_peers {
+        if !online_ids.contains(t.id.as_str()) {
+            rows.push(MenuPeer {
+                display_name: peer_display_name(&t.id, &t.name, aliases),
+                peer: t.clone(),
+                online: false,
+            });
+        }
+    }
+    rows.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then_with(|| b.peer.trusted.cmp(&a.peer.trusted))
+            .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+            .then_with(|| a.peer.id.cmp(&b.peer.id))
+    });
+    rows
+}
+
+/// The "Send with Ferry" submenu for `paths`: online peers (green dot) + offline trusted peers (red dot),
+/// quick auto-accept toggle, and the shortcut to Settings > Ferry.
 pub(crate) fn menu_items(paths: &[PathBuf], cx: &App) -> Vec<Item> {
-    let peers = cx.try_global::<Ferry>().map(|f| f.peers.clone()).unwrap_or_default();
-    let aliases = cx.try_global::<Settings>().map(|s| &s.ferry_peer_aliases);
-    let mut v: Vec<Item> = peers
+    let (online_peers, trusted_peers) = cx
+        .try_global::<Ferry>()
+        .map(|f| (f.peers.clone(), f.nearby.as_ref().map(|n| n.trusted()).unwrap_or_default()))
+        .unwrap_or_default();
+    let empty_aliases = std::collections::BTreeMap::new();
+    let (aliases, auto_accept) = cx
+        .try_global::<Settings>()
+        .map(|s| (&s.ferry_peer_aliases, s.ferry_auto_accept_trusted))
+        .unwrap_or((&empty_aliases, false));
+
+    let rows = build_menu_peers(&online_peers, &trusted_peers, aliases);
+    let mut v: Vec<Item> = rows
         .into_iter()
-        .map(|peer| {
-            let paths = paths.to_vec();
-            let label = aliases.map(|a| peer_display_name(&peer.id, &peer.name, a)).unwrap_or_else(|| peer.name.clone());
-            let icon = MenuIcon::Lucide(if peer.trusted { L::ShieldCheck } else { L::Monitor });
-            Item::action(label, icon, move |_, cx| send(&peer, paths.clone(), cx))
+        .map(|row| {
+            let icon = MenuIcon::Lucide(if row.peer.trusted { L::ShieldCheck } else { L::Monitor });
+            let dot = menu_status_dot_color(row.online);
+            let status = if row.online { t!("Çevrimiçi") } else { t!("Çevrimdışı") };
+            if row.online {
+                let paths = paths.to_vec();
+                let peer = row.peer;
+                Item::action(row.display_name, icon, move |_, cx| send(&peer, paths.clone(), cx)).dot(dot).hint(status)
+            } else {
+                Item::action(row.display_name, icon, |_, _| {}).dot(dot).hint(status).enabled(false)
+            }
         })
         .collect();
     if v.is_empty() {
         v.push(Item::action(t!("Yakında cihaz yok"), MenuIcon::Lucide(L::Wifi), |_, _| {}).enabled(false));
     }
     v.push(Item::Separator);
+    v.push(
+        Item::action(t!("Otomatik kabul et"), MenuIcon::Lucide(L::Download), move |_, cx| {
+            settings::update(cx, |s| s.ferry_auto_accept_trusted = !auto_accept);
+        })
+        .checked(auto_accept)
+        .hint(if auto_accept { t!("Açık") } else { t!("Kapalı") }),
+    );
     v.push(Item::action(t!("Ferry ayarları…"), MenuIcon::Lucide(L::Settings), |_, cx| open_settings(cx)));
     v
 }
@@ -1175,6 +1261,55 @@ fn send(peer: &Peer, paths: Vec<PathBuf>, cx: &mut App) {
 }
 
 // ------------------------------------------------------------------------------------------------------------------ settings
+
+/// Settings card for a Ferry device with an inline green (online) or red (offline) status indicator beside its name.
+fn peer_card(p: &Palette, icon: L, title: &str, online: bool, desc: Option<&str>, control: AnyElement) -> AnyElement {
+    let dot_color = status_dot_color(online, p.dark);
+    let status_label = if online { t!("Çevrimiçi") } else { t!("Çevrimdışı") };
+    crate::settings_view::shell(p)
+        .child(
+            h_flex()
+                .min_h(px(64.))
+                .px_4()
+                .py_3()
+                .gap_x_4()
+                .gap_y_2()
+                .items_center()
+                .flex_wrap()
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w(px(crate::settings_view::WORDS_MIN + 34.))
+                        .gap_4()
+                        .items_center()
+                        .child(Icon::new(icon).size(px(18.)).flex_shrink_0().text_color(if online { p.text } else { p.text_secondary }))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .child(div().text_sm().child(title.to_string()))
+                                        .child(
+                                            h_flex()
+                                                .gap(px(5.))
+                                                .items_center()
+                                                .flex_shrink_0()
+                                                .child(div().size(px(8.)).rounded_full().bg(dot_color))
+                                                .child(div().text_xs().text_color(dot_color).child(status_label)),
+                                        ),
+                                )
+                                .children(desc.map(|d| div().text_xs().text_color(p.text_secondary).child(d.to_string()))),
+                        ),
+                )
+                .child(crate::settings_view::beside(control)),
+        )
+        .into_any_element()
+}
 
 /// Settings > Ferry.
 pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
@@ -1325,13 +1460,22 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 button(("ferry-pair", i), p, t!("Eşleştir"), move |_, cx| pair(id.clone(), cx))
             }))
             .into_any_element();
-        v.push(card(p, if peer.trusted { L::ShieldCheck } else { L::Monitor }, &shown, Some(desc.as_str()), control));
+        v.push(peer_card(p, if peer.trusted { L::ShieldCheck } else { L::Monitor }, &shown, true, Some(desc.as_str()), control));
     }
 
-    let trusted = nearby.map(|n| n.trusted()).unwrap_or_default();
+    let mut trusted = nearby.map(|n| n.trusted()).unwrap_or_default();
     if !trusted.is_empty() {
+        let online_ids: std::collections::HashSet<&str> = peers.iter().map(|p| p.id.as_str()).collect();
+        trusted.sort_by(|a, b| {
+            let a_on = online_ids.contains(a.id.as_str());
+            let b_on = online_ids.contains(b.id.as_str());
+            let a_name = peer_display_name(&a.id, &a.name, &s.ferry_peer_aliases).to_lowercase();
+            let b_name = peer_display_name(&b.id, &b.name, &s.ferry_peer_aliases).to_lowercase();
+            b_on.cmp(&a_on).then_with(|| a_name.cmp(&b_name)).then_with(|| a.id.cmp(&b.id))
+        });
         v.push(section(p, t!("Güvenilir cihazlar")));
         for (i, peer) in trusted.iter().enumerate() {
+            let is_online = online_ids.contains(peer.id.as_str());
             let shown = peer_display_name(&peer.id, &peer.name, &s.ferry_peer_aliases);
             let aliased = shown != peer.name;
             let rename_id = peer.id.clone();
@@ -1355,7 +1499,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     cx.refresh_windows();
                 }))
                 .into_any_element();
-            v.push(card(p, L::ShieldCheck, &shown, aliased.then_some(peer.name.as_str()), controls));
+            v.push(peer_card(p, L::ShieldCheck, &shown, is_online, aliased.then_some(peer.name.as_str()), controls));
         }
     }
     v
@@ -1602,5 +1746,29 @@ mod tests {
         set_peer_alias(&mut aliases, "dev-1", "   ");
         assert!(!aliases.contains_key("dev-1"));
         assert_eq!(peer_display_name("dev-1", "DESKTOP-XYZ", &aliases), "DESKTOP-XYZ");
+    }
+
+    #[test]
+    fn menu_peers_merges_online_and_offline_trusted_devices_with_aliases() {
+        use super::build_menu_peers;
+        use rf_nearby::Peer;
+
+        let mk = |id: &str, name: &str, trusted: bool| Peer {
+            id: id.into(),
+            name: name.into(),
+            trusted,
+            ..Default::default()
+        };
+        let online = vec![mk("t-on", "PC-A", true), mk("u-on", "Guest-Mac", false)];
+        let trusted = vec![mk("t-off", "PC-B", true), mk("t-on", "PC-A", true)];
+        let mut aliases = std::collections::BTreeMap::new();
+        aliases.insert("t-on".into(), "老詹".into());
+        aliases.insert("t-off".into(), "办公室电脑".into());
+
+        let rows = build_menu_peers(&online, &trusted, &aliases);
+        assert_eq!(rows.len(), 3);
+        assert_eq!((rows[0].peer.id.as_str(), rows[0].display_name.as_str(), rows[0].online, rows[0].peer.trusted), ("t-on", "老詹", true, true));
+        assert_eq!((rows[1].peer.id.as_str(), rows[1].display_name.as_str(), rows[1].online, rows[1].peer.trusted), ("u-on", "Guest-Mac", true, false));
+        assert_eq!((rows[2].peer.id.as_str(), rows[2].display_name.as_str(), rows[2].online, rows[2].peer.trusted), ("t-off", "办公室电脑", false, true));
     }
 }

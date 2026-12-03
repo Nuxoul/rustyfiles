@@ -1150,8 +1150,19 @@ mod com {
                 let real = real_dialog(if self.save { &FileSaveDialog } else { &FileOpenDialog })?;
                 return unsafe { real.query(iid, object).ok() };
             }
-            let unk = make(self.save)?;
-            unsafe { unk.query(iid, object).ok() }
+            let unk = match make(self.save) {
+                Ok(u) => u,
+                Err(e) => {
+                    crate::log(&format!("create: make(save={}) failed: {e}", self.save));
+                    return Err(e);
+                }
+            };
+            let hr = unsafe { unk.query(iid, object) };
+            if hr.is_err() {
+                let requested = unsafe { *iid };
+                crate::log(&format!("create: QueryInterface({requested:?}, save={}) failed: {hr:?}", self.save));
+            }
+            hr.ok()
         }
         fn LockServer(&self, _lock: WBOOL) -> Result<()> {
             Ok(())

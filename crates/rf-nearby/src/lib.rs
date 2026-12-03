@@ -20,7 +20,7 @@ mod trust;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Incoming connections that may wait for their hello at the same time (see the accept loop).
@@ -201,6 +201,7 @@ impl Nearby {
             trust: Mutex::new(trust::TrustStore::load(&dir)),
             vis: AtomicU8::new(Visibility::Trusted as u8),
             vis_epoch: AtomicU64::new(0),
+            auto_accept_trusted: AtomicBool::new(config.auto_accept_trusted),
             peers: Mutex::new(HashMap::new()),
             offers: Mutex::new(HashMap::new()),
             pairings: Mutex::new(HashMap::new()),
@@ -274,6 +275,16 @@ impl Nearby {
 
     pub fn visibility(&self) -> Visibility {
         self.inner.visibility()
+    }
+
+    /// Whether files from trusted devices are currently accepted automatically without asking.
+    pub fn auto_accept_trusted(&self) -> bool {
+        self.inner.auto_accept_trusted()
+    }
+
+    /// Switches automatic acceptance for trusted devices on or off live, without restarting discovery or dropping transfers.
+    pub fn set_auto_accept_trusted(&self, on: bool) {
+        self.inner.auto_accept_trusted.store(on, Ordering::Relaxed);
     }
 
     pub fn set_visibility(&self, v: Visibility) {
@@ -514,6 +525,8 @@ pub(crate) struct Inner {
     vis: AtomicU8,
     /// Bumped by every visibility change, so a pending fall-back knows when it is out of date.
     vis_epoch: AtomicU64,
+    /// Whether incoming offers from trusted devices bypass user confirmation (can be toggled live).
+    auto_accept_trusted: AtomicBool,
     peers: Mutex<HashMap<String, discovery::Seen>>,
     offers: Mutex<HashMap<u64, oneshot::Sender<Option<PathBuf>>>>,
     pairings: Mutex<HashMap<String, PairingWait>>,
@@ -545,6 +558,10 @@ impl Inner {
             2 => Visibility::Everyone,
             _ => Visibility::Trusted,
         }
+    }
+
+    pub(crate) fn auto_accept_trusted(&self) -> bool {
+        self.auto_accept_trusted.load(Ordering::Relaxed)
     }
 
     fn advertise(&self) {

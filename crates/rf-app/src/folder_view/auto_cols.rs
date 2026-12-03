@@ -160,7 +160,7 @@ impl FolderView {
             probes: [format::datetime(now - 400 * DAY), format::size(1023)],
             language: t!("Boyut").as_ptr() as usize,
             explorer_look,
-            calc_link: !self.folder_sizes_here(cx),
+            calc_link: !(self.folder_sizes_here(cx) || self.auto_folder_sizes_for_sort(cx)),
             git: self.git.as_ref().map_or(0, |g| Arc::as_ptr(g) as usize),
             font: style.font_family.clone(),
             rem: rem.to_bits(),

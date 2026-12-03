@@ -6,8 +6,9 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, IDataObject, IDispatch, IServiceProvider};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::{
-    CSIDL_DESKTOP, IShellBrowser, IShellItemArray, IShellWindows, SHCreateShellItemArrayFromDataObject, SID_STopLevelBrowser,
-    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SVGIO_SELECTION, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
+    CSIDL_DESKTOP, IFolderView, IPersistFolder2, IShellBrowser, IShellItemArray, IShellWindows, IWebBrowserApp,
+    SHCreateShellItemArrayFromDataObject, SHGetNameFromIDList, SID_STopLevelBrowser, SIGDN, SIGDN_DESKTOPABSOLUTEPARSING,
+    SIGDN_FILESYSPATH, SVGIO_SELECTION, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GA_ROOT, GUI_CARETBLINKING, GUI_INMENUMODE, GUI_POPUPMENUMODE, GUITHREADINFO, GetAncestor, GetClassNameW,
@@ -78,9 +79,31 @@ fn browser_of(disp: &IDispatch) -> Option<IShellBrowser> {
     unsafe { sp.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) }.ok()
 }
 
-fn explorer_browser(windows: &IShellWindows, hwnd: HWND) -> Option<IShellBrowser> {
-    // Windows 11 sekmeleri: etkin sekme, en üstteki ShellTabWindowClass çocuğudur.
-    let tab = child(hwnd, "ShellTabWindowClass");
+/// Lists direct `ShellTabWindowClass` child window handles of an Explorer `CabinetWClass` frame.
+pub fn explorer_tabs(cabinet_hwnd: isize) -> Vec<isize> {
+    let parent = HWND(cabinet_hwnd as *mut _);
+    let cls = wide("ShellTabWindowClass");
+    let mut out = Vec::new();
+    let mut after: Option<HWND> = None;
+    loop {
+        let next = unsafe { FindWindowExW(Some(parent), after, PCWSTR(cls.as_ptr()), PCWSTR::null()) }
+            .ok()
+            .filter(|h| !h.is_invalid());
+        let Some(h) = next else { break };
+        out.push(h.0 as isize);
+        after = Some(h);
+    }
+    out
+}
+
+/// Finds the `(IShellBrowser, Option<IWebBrowserApp>)` for a top-level Explorer frame, preferring `preferred_tab`
+/// (or the top-most `ShellTabWindowClass` child) and falling back to any tab/browser belonging to `hwnd`.
+fn explorer_entry_for_window(
+    windows: &IShellWindows,
+    hwnd: HWND,
+    preferred_tab: Option<HWND>,
+) -> Option<(IShellBrowser, Option<IWebBrowserApp>)> {
+    let tab = preferred_tab.or_else(|| child(hwnd, "ShellTabWindowClass"));
     let count = unsafe { windows.Count() }.ok()?;
     let mut fallback = None;
     for i in 0..count {
@@ -88,13 +111,188 @@ fn explorer_browser(windows: &IShellWindows, hwnd: HWND) -> Option<IShellBrowser
         let Some(b) = browser_of(&disp) else { continue };
         let Ok(bh) = (unsafe { b.GetWindow() }) else { continue };
         if Some(bh) == tab {
-            return Some(b);
+            return Some((b, disp.cast::<IWebBrowserApp>().ok()));
         }
         if bh == hwnd || unsafe { GetAncestor(bh, GA_ROOT) } == hwnd {
-            fallback.get_or_insert(b);
+            fallback.get_or_insert_with(|| (b, disp.cast::<IWebBrowserApp>().ok()));
         }
     }
     fallback
+}
+
+/// Finds the `(IShellBrowser, Option<IWebBrowserApp>)` for one specific Windows 11 `ShellTabWindowClass` tab.
+/// Never falls back to another tab of the same `CabinetWClass` frame.
+fn explorer_entry_for_tab(windows: &IShellWindows, exact_tab: HWND) -> Option<(IShellBrowser, Option<IWebBrowserApp>)> {
+    let count = unsafe { windows.Count() }.ok()?;
+    for i in 0..count {
+        let Ok(disp) = (unsafe { windows.Item(&VARIANT::from(i)) }) else { continue };
+        let Some(b) = browser_of(&disp) else { continue };
+        let Ok(bh) = (unsafe { b.GetWindow() }) else { continue };
+        if bh == exact_tab {
+            return Some((b, disp.cast::<IWebBrowserApp>().ok()));
+        }
+    }
+    None
+}
+
+fn explorer_browser(windows: &IShellWindows, hwnd: HWND) -> Option<IShellBrowser> {
+    explorer_entry_for_window(windows, hwnd, None).map(|(b, _)| b)
+}
+
+/// Closes a single Windows 11 Explorer tab (`ShellTabWindowClass`) via `IWebBrowserApp::Quit()`,
+/// leaving other tabs in the same `CabinetWClass` window open. COM must be started on the calling thread.
+pub fn close_explorer_tab(tab_hwnd: isize) -> bool {
+    let Ok(windows): Result<IShellWindows, _> = (unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) }) else {
+        return false;
+    };
+    let Some((_, Some(wb))) = explorer_entry_for_tab(&windows, HWND(tab_hwnd as *mut _)) else {
+        return false;
+    };
+    unsafe { wb.Quit() }.is_ok()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let raw = input.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len()
+            && let (Some(hi), Some(lo)) = (hex_val(raw[i + 1]), hex_val(raw[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Parses an Explorer `IWebBrowserApp::LocationURL` (`file:///C:/...` or `file://server/share/...`) into a local/UNC path.
+pub(crate) fn parse_file_url(url: &str) -> Option<PathBuf> {
+    let trimmed = url.trim();
+    if !trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("file://")) {
+        return None;
+    }
+    let rest = &trimmed[7..];
+    if rest.is_empty() {
+        return None;
+    }
+    if rest.starts_with("///") {
+        // file://///server/share/... (5 slashes)
+        let stripped = rest.trim_start_matches('/');
+        if stripped.is_empty() {
+            return None;
+        }
+        let decoded = percent_decode_utf8(stripped)?.replace('/', "\\");
+        return Some(PathBuf::from(format!(r"\\{decoded}")));
+    }
+    if let Some(local) = rest.strip_prefix('/') {
+        let mut decoded = percent_decode_utf8(local)?.replace('/', "\\");
+        let b = decoded.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            if decoded.len() == 2 {
+                decoded.push('\\');
+            }
+            return Some(PathBuf::from(decoded));
+        }
+        if decoded.starts_with(r"\\") && decoded.len() > 2 {
+            return Some(PathBuf::from(decoded));
+        }
+        return None;
+    }
+    if let Some(after_localhost) = rest.get(..10).filter(|p| p.eq_ignore_ascii_case("localhost/")).map(|_| &rest[10..]) {
+        let mut decoded = percent_decode_utf8(after_localhost)?.replace('/', "\\");
+        let b = decoded.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            if decoded.len() == 2 {
+                decoded.push('\\');
+            }
+            return Some(PathBuf::from(decoded));
+        }
+        return None;
+    }
+    // file://server/share/...
+    let decoded = percent_decode_utf8(rest)?.replace('/', "\\");
+    if decoded.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(format!(r"\\{decoded}")))
+}
+
+fn location_url_path(wb: Option<&IWebBrowserApp>) -> Option<PathBuf> {
+    let wb = wb?;
+    let url = unsafe { wb.LocationURL() }.ok()?;
+    parse_file_url(&url.to_string())
+}
+
+fn pidl_name(pidl: *const windows::Win32::UI::Shell::Common::ITEMIDLIST, sigdn: SIGDN) -> Option<String> {
+    let name = unsafe { SHGetNameFromIDList(pidl, sigdn) }.ok()?;
+    let s = unsafe { name.to_string() }.ok();
+    unsafe { CoTaskMemFree(Some(name.0 as *const _)) };
+    s.filter(|s| !s.is_empty())
+}
+
+fn probe_entry(browser: &IShellBrowser, wb: Option<&IWebBrowserApp>) -> crate::explorer_catch::ExplorerProbe {
+    let Ok(view) = (unsafe { browser.QueryActiveShellView() }) else {
+        if let Some(folder) = location_url_path(wb) {
+            return crate::explorer_catch::ExplorerProbe::FileSystem(crate::explorer_catch::Caught { folder, selected: None });
+        }
+        return crate::explorer_catch::ExplorerProbe::Pending;
+    };
+    let Ok(fv): Result<IFolderView, _> = view.cast() else {
+        if let Some(folder) = location_url_path(wb) {
+            return crate::explorer_catch::ExplorerProbe::FileSystem(crate::explorer_catch::Caught {
+                folder,
+                selected: first_selected(&view),
+            });
+        }
+        return crate::explorer_catch::ExplorerProbe::NonFileSystem(None);
+    };
+    let Ok(pf): Result<IPersistFolder2, _> = (unsafe { fv.GetFolder() }) else {
+        if let Some(folder) = location_url_path(wb) {
+            return crate::explorer_catch::ExplorerProbe::FileSystem(crate::explorer_catch::Caught {
+                folder,
+                selected: first_selected(&view),
+            });
+        }
+        return crate::explorer_catch::ExplorerProbe::Pending;
+    };
+    let Ok(pidl) = (unsafe { pf.GetCurFolder() }) else {
+        if let Some(folder) = location_url_path(wb) {
+            return crate::explorer_catch::ExplorerProbe::FileSystem(crate::explorer_catch::Caught {
+                folder,
+                selected: first_selected(&view),
+            });
+        }
+        return crate::explorer_catch::ExplorerProbe::Pending;
+    };
+    let fs_path = pidl_name(pidl, SIGDN_FILESYSPATH);
+    let parsing = if fs_path.is_none() { pidl_name(pidl, SIGDN_DESKTOPABSOLUTEPARSING) } else { None };
+    unsafe { CoTaskMemFree(Some(pidl as *const _)) };
+    if let Some(folder) = fs_path {
+        return crate::explorer_catch::ExplorerProbe::FileSystem(crate::explorer_catch::Caught {
+            folder: PathBuf::from(folder),
+            selected: first_selected(&view),
+        });
+    }
+    if let Some(folder) = location_url_path(wb) {
+        return crate::explorer_catch::ExplorerProbe::FileSystem(crate::explorer_catch::Caught {
+            folder,
+            selected: first_selected(&view),
+        });
+    }
+    crate::explorer_catch::ExplorerProbe::NonFileSystem(parsing)
 }
 
 fn desktop_browser(windows: &IShellWindows) -> Option<IShellBrowser> {
@@ -117,42 +315,34 @@ pub fn selected_path(kind: TargetKind, hwnd: isize) -> Option<PathBuf> {
     first_selected(&view)
 }
 
-/// Probes an Explorer window's current view without conflating "still initializing" with "non-filesystem shell page"
-/// (This PC, Control Panel, Recycle Bin, Network). COM must be started on the calling thread.
-pub fn explorer_probe(hwnd: isize) -> crate::explorer_catch::ExplorerProbe {
-    use windows::Win32::UI::Shell::{IFolderView, IPersistFolder2, SHGetNameFromIDList};
+/// Probes an Explorer window's current view (optionally preferring a known child `ShellTabWindowClass`)
+/// without conflating "still initializing" with "non-filesystem shell page". COM must be started on the calling thread.
+pub fn explorer_probe_window(hwnd: isize, preferred_tab: Option<isize>) -> crate::explorer_catch::ExplorerProbe {
     let Ok(windows): Result<IShellWindows, _> = (unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) }) else {
         return crate::explorer_catch::ExplorerProbe::Pending;
     };
-    let Some(browser) = explorer_browser(&windows, HWND(hwnd as *mut _)) else {
+    let Some((browser, wb)) = explorer_entry_for_window(&windows, HWND(hwnd as *mut _), preferred_tab.map(|t| HWND(t as *mut _))) else {
         return crate::explorer_catch::ExplorerProbe::Pending;
     };
-    let Ok(view) = (unsafe { browser.QueryActiveShellView() }) else {
+    probe_entry(&browser, wb.as_ref())
+}
+
+/// Probes one exact Windows 11 `ShellTabWindowClass` tab inside an existing Explorer window.
+/// Never falls back to sibling tabs. COM must be started on the calling thread.
+pub fn explorer_probe_tab(tab_hwnd: isize) -> crate::explorer_catch::ExplorerProbe {
+    let Ok(windows): Result<IShellWindows, _> = (unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) }) else {
         return crate::explorer_catch::ExplorerProbe::Pending;
     };
-    let Ok(fv): Result<IFolderView, _> = view.cast() else {
-        return crate::explorer_catch::ExplorerProbe::NonFileSystem;
-    };
-    let Ok(pf): Result<IPersistFolder2, _> = (unsafe { fv.GetFolder() }) else {
+    let Some((browser, wb)) = explorer_entry_for_tab(&windows, HWND(tab_hwnd as *mut _)) else {
         return crate::explorer_catch::ExplorerProbe::Pending;
     };
-    let Ok(pidl) = (unsafe { pf.GetCurFolder() }) else {
-        return crate::explorer_catch::ExplorerProbe::Pending;
-    };
-    let name = unsafe { SHGetNameFromIDList(pidl, SIGDN_FILESYSPATH) };
-    unsafe { CoTaskMemFree(Some(pidl as *const _)) };
-    let Ok(name) = name else {
-        return crate::explorer_catch::ExplorerProbe::NonFileSystem;
-    };
-    let folder = unsafe { name.to_string() }.ok();
-    unsafe { CoTaskMemFree(Some(name.0 as *const _)) };
-    let Some(folder) = folder.filter(|s| !s.is_empty()) else {
-        return crate::explorer_catch::ExplorerProbe::NonFileSystem;
-    };
-    crate::explorer_catch::ExplorerProbe::FileSystem(crate::explorer_catch::Caught {
-        folder: PathBuf::from(folder),
-        selected: first_selected(&view),
-    })
+    probe_entry(&browser, wb.as_ref())
+}
+
+/// Probes an Explorer window's current view without conflating "still initializing" with "non-filesystem shell page"
+/// (This PC, Control Panel, Recycle Bin, Network). COM must be started on the calling thread.
+pub fn explorer_probe(hwnd: isize) -> crate::explorer_catch::ExplorerProbe {
+    explorer_probe_window(hwnd, None)
 }
 
 /// The folder an Explorer window shows (a file-system folder only) and the item selected in it (issue 37). COM must be started
@@ -198,6 +388,21 @@ mod tests {
         assert_eq!(classify("dopus.lister", "", false, false), TargetKind::DirectoryOpus);
         assert_eq!(classify("EVERYTHING", "", false, false), TargetKind::Everything);
         assert_eq!(classify("Notepad", "", false, false), TargetKind::None);
+    }
+
+    #[test]
+    fn parses_explorer_file_urls() {
+        assert_eq!(parse_file_url("file:///C:/Users/Alice/Downloads"), Some(PathBuf::from(r"C:\Users\Alice\Downloads")));
+        assert_eq!(
+            parse_file_url("file:///D:/WeChat%20Files/%E6%96%87%E4%BB%B6/a%23b"),
+            Some(PathBuf::from(r"D:\WeChat Files\文件\a#b"))
+        );
+        assert_eq!(parse_file_url("file:///D:"), Some(PathBuf::from(r"D:\")));
+        assert_eq!(parse_file_url("file://nas/share/sub%20dir"), Some(PathBuf::from(r"\\nas\share\sub dir")));
+        assert_eq!(parse_file_url("file://///nas/share/sub"), Some(PathBuf::from(r"\\nas\share\sub")));
+        assert_eq!(parse_file_url("file://localhost/C:/Temp"), Some(PathBuf::from(r"C:\Temp")));
+        assert_eq!(parse_file_url(""), None);
+        assert_eq!(parse_file_url("http://example.com"), None);
     }
 
     /// Geçici bir klasörde Explorer açar, bir dosyayı seçtirir ve seçimi okur; pencereyi kapatır.

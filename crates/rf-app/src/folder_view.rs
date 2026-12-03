@@ -4260,7 +4260,9 @@ impl FolderView {
         .then(|| self.path_of(ei))
         .flatten()
         .and_then(|path| {
-            let calc = self.folder_sizes_here(cx) || cx.global::<crate::settings::Settings>().folder_sizes_everything;
+            let calc = self.folder_sizes_here(cx)
+                || cx.global::<crate::settings::Settings>().folder_sizes_everything
+                || self.auto_folder_sizes_for_sort(cx);
             let on_disk = cx.global::<crate::settings::Settings>().folder_size_on_disk;
             if calc { self.folder_size(path, cx).shown(on_disk) } else { self.folder_sizes.get(&path).and_then(|z| z.shown(on_disk)) }
         });
@@ -5318,9 +5320,23 @@ impl FolderView {
     /// Re-sorts when measured folder sizes changed what a Size sort shows.
     fn resort_for_sizes(&mut self, cx: &App) {
         let on_disk = cx.global::<crate::settings::Settings>().folder_size_on_disk;
-        if self.apply_dir_sizes(on_disk) && self.sort.key == SortKey::Size {
+        if self.apply_dir_sizes(on_disk) && self.uses_size_sort() {
             self.rebuild_visible();
         }
+    }
+
+    fn uses_size_sort(&self) -> bool {
+        sort_uses_size(self.sort.key, &self.secondary_sort)
+    }
+
+    /// Cancels in-flight folder size walks when the user switches away from a Size sort while
+    /// automatic folder-size calculation is off. Already-finished sizes are preserved.
+    fn cancel_incomplete_size_walks(&mut self) {
+        self.size_queue.clear();
+        for (b, _) in self.size_batches.drain(..) {
+            b.cancel();
+        }
+        self.folder_sizes.retain(|_, v| !matches!(v, DirSize::Partial(_)));
     }
 
     /// Narrow panes (dual pane, small windows) drop columns: Type first, then Date.
@@ -5342,41 +5358,63 @@ impl FolderView {
         DirSize::Partial(0)
     }
 
-    /// Sorted by Size with folder sizes on: every folder of the listing is measured, not only those on the screen, so the biggest
-    /// one comes to the top without scrolling down to it first (issue 283: "Largest folder is somewhere on the list, but not on top").
+    /// Sorted by Size: automatically measures every folder in the listing (even when Settings ›
+    /// "Calculate folder sizes" is off), so a folder full of subfolders sorts by real size immediately
+    /// as results arrive (and falls back to disk walk if Everything does not know a folder).
     fn measure_all_for_size_sort(&mut self, cx: &mut Context<Self>) {
-        if self.sort.key != SortKey::Size || !(self.folder_sizes_here(cx) || cx.global::<crate::settings::Settings>().folder_sizes_everything) {
+        if !self.uses_size_sort() {
+            if !self.folder_sizes_here(cx) {
+                self.cancel_incomplete_size_walks();
+            }
             return;
         }
         if self.location().path().is_some_and(crate::archive_view::is_browsable_path) {
             return;
         }
+        let on_disk = cx.global::<crate::settings::Settings>().folder_size_on_disk;
+        self.apply_dir_sizes(on_disk);
+        let can_walk = self.can_walk_here(cx);
+        if !(can_walk || cx.global::<crate::settings::Settings>().folder_sizes_everything) {
+            return;
+        }
         let dirs: Vec<PathBuf> = (0..self.entries.len()).filter(|&i| self.entries[i].is_dir()).filter_map(|i| self.path_of(i as u32)).collect();
         for d in dirs {
+            if can_walk && matches!(self.folder_sizes.get(&d), Some(DirSize::Unknown)) {
+                self.size_walk_only.insert(d.clone());
+                self.folder_sizes.remove(&d);
+            }
             self.folder_size(d, cx);
         }
+    }
+
+    fn is_network_place(&self) -> bool {
+        let Some(dir) = self.location().path() else { return false };
+        let mut memo = self.net_place.borrow_mut();
+        match &*memo {
+            Some((d, net)) if d.as_path() == dir => *net,
+            _ => {
+                let net = rf_win::drives::is_network_path(dir);
+                *memo = Some((dir.to_path_buf(), net));
+                net
+            }
+        }
+    }
+
+    fn can_walk_here(&self, cx: &App) -> bool {
+        cx.global::<crate::settings::Settings>().folder_sizes_on_network || !self.is_network_place()
     }
 
     /// Whether folder sizes are measured in this listing: the setting, and on a network drive the setting for those too. Whether the
     /// place is on the network is asked once per place (`net_place`).
     pub(crate) fn folder_sizes_here(&self, cx: &App) -> bool {
-        let s = cx.global::<crate::settings::Settings>();
-        if !s.calculate_folder_sizes {
-            return false;
-        }
-        if s.folder_sizes_on_network {
-            return true;
-        }
-        let Some(dir) = self.location().path() else { return true };
-        let mut memo = self.net_place.borrow_mut();
-        match &*memo {
-            Some((d, net)) if d.as_path() == dir => !*net,
-            _ => {
-                let net = rf_win::drives::is_network_path(dir);
-                *memo = Some((dir.to_path_buf(), net));
-                !net
-            }
-        }
+        cx.global::<crate::settings::Settings>().calculate_folder_sizes && self.can_walk_here(cx)
+    }
+
+    /// Whether sorting by Size automatically calculates folder sizes in this listing even when `calculate_folder_sizes` is off.
+    pub(crate) fn auto_folder_sizes_for_sort(&self, cx: &App) -> bool {
+        self.uses_size_sort()
+            && !self.location().path().is_some_and(crate::archive_view::is_browsable_path)
+            && (self.can_walk_here(cx) || cx.global::<crate::settings::Settings>().folder_sizes_everything)
     }
 
     fn known_folder_size(&self, path: &Path, on_disk: bool) -> Option<String> {
@@ -5389,9 +5427,9 @@ impl FolderView {
             return;
         }
         // Settings › "Folder sizes from Everything": its index is asked first (one query per parent folder, a few milliseconds);
-        // what it does not know is walked only with "Calculate folder sizes" on, or when asked for by hand (walked as that setting
-        // says, network drives included or not)
-        let (everything, walk_unknown) = (cx.global::<crate::settings::Settings>().folder_sizes_everything, self.folder_sizes_here(cx));
+        // what it does not know is walked when "Calculate folder sizes" is on, when sorting by Size, or when asked for by hand.
+        let everything = cx.global::<crate::settings::Settings>().folder_sizes_everything;
+        let walk_unknown = self.folder_sizes_here(cx) || (self.uses_size_sort() && self.can_walk_here(cx));
         if !everything {
             self.walk_sizes(dirs, cx);
             return;
@@ -6496,7 +6534,7 @@ impl FolderView {
         let alternating = prefs.alternating_rows;
         // folders inside an archive have no size of their own to measure
         let measurable = !self.location().path().is_some_and(crate::archive_view::is_browsable_path);
-        let folder_sizes = self.folder_sizes_here(cx) || prefs.folder_sizes_everything;
+        let folder_sizes = self.folder_sizes_here(cx) || prefs.folder_sizes_everything || self.auto_folder_sizes_for_sort(cx);
         let on_disk = prefs.folder_size_on_disk;
         let vis = self.visible_cols(cx);
         let show_date = vis.modified;
@@ -9735,5 +9773,24 @@ mod autoscroll_tests {
         assert!(near > 0. && far > near, "{near} {far}");
         assert_eq!(super::autoscroll_step(-200.), -far, "above: the same speed upwards");
         assert!(super::autoscroll_step(5000.) <= 120.);
+    }
+}
+
+/// Whether sorting currently depends on item sizes (primary sort or Ctrl+click secondary sort).
+pub(crate) fn sort_uses_size(primary: SortKey, secondary: &[(SortKey, SortDir)]) -> bool {
+    primary == SortKey::Size || secondary.iter().any(|(k, _)| *k == SortKey::Size)
+}
+
+#[cfg(test)]
+mod size_sort_tests {
+    use super::sort_uses_size;
+    use rf_core::sort::{SortDir, SortKey};
+
+    #[test]
+    fn detects_primary_and_secondary_size_sort() {
+        assert!(sort_uses_size(SortKey::Size, &[]));
+        assert!(sort_uses_size(SortKey::Type, &[(SortKey::Size, SortDir::Desc)]));
+        assert!(!sort_uses_size(SortKey::Name, &[]));
+        assert!(!sort_uses_size(SortKey::Name, &[(SortKey::Modified, SortDir::Desc)]));
     }
 }

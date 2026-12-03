@@ -1284,7 +1284,7 @@ pub struct Settings {
     pub ferry_inbox: String,
     /// Where HyperDownload puts what the browsers hand it; empty: the Downloads folder (HyperDownload issues 1 and 3).
     pub hd_downloads: String,
-    /// Files from a trusted device are taken without asking, into the folder above (on).
+    /// Files from a trusted device are taken without asking, into the folder above (off by default: receiver confirms first).
     pub ferry_auto_accept_trusted: bool,
     /// User-defined local nicknames for Ferry devices, keyed by peer ID (shown only on this PC).
     pub ferry_peer_aliases: std::collections::BTreeMap<String, String>,
@@ -1610,7 +1610,7 @@ impl Default for Settings {
             ferry_name: String::new(),
             ferry_inbox: String::new(),
             hd_downloads: String::new(),
-            ferry_auto_accept_trusted: true,
+            ferry_auto_accept_trusted: false,
             ferry_peer_aliases: Default::default(),
         }
     }

@@ -166,7 +166,7 @@ pub fn init(cx: &mut App) {
 
 fn on_explorer_caught(c: rf_win::explorer_catch::Caught, cx: &mut App) {
     let msg = match &c.selected {
-        Some(item) if item.parent() == Some(c.folder.as_path()) => {
+        Some(item) if item.parent().is_some_and(|p| rf_win::explorer_catch::same_dir(p, c.folder.as_path())) => {
             format!("{}{}", crate::workspace::SELECT_PREFIX, item.display())
         }
         _ => c.folder.display().to_string(),
