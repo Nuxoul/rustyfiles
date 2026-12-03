@@ -179,6 +179,10 @@ pub struct Ferry {
     /// away (issue 398: pairing again within three minutes, the panel went at the first try's end).
     asked: HashMap<String, u64>,
     next_ask: u64,
+    /// Cached Windows Defender Firewall status for the running `rustyfiles.exe` binary.
+    firewall: Option<rf_win::firewall::FerryFirewallState>,
+    /// True while an elevated `netsh` firewall allow operation is in progress.
+    firewall_busy: bool,
 }
 
 /// Settings > Ferry on screen, in `window`, last drawn at `seen`; `restore` is the visibility to go back to when it goes.
@@ -264,6 +268,7 @@ fn start(w: Started, auto_accept_trusted: bool, cx: &mut App) {
             f.nearby = Some(n);
             f.problem = None;
             watch_link(cx);
+            refresh_firewall_status(cx);
         }
         Err(e) => {
             log::warn!("ferry: cannot start: {e}");
@@ -513,7 +518,11 @@ fn failure_text(error: Option<&str>) -> String {
     } else if has("declined") {
         t!("Karşı taraf reddetti.").to_string()
     } else if has("did not answer") || has("no answer") || has("timed out") {
-        t!("Cihaz yanıt vermedi.").to_string()
+        if let Some(addr) = e.strip_suffix(" did not answer").filter(|s| s.parse::<std::net::SocketAddr>().is_ok()) {
+            format!("{addr} · {}", t!("Cihaz yanıt vermedi."))
+        } else {
+            t!("Cihaz yanıt vermedi.").to_string()
+        }
     } else if has("busy with another speed test") {
         t!("O cihazla az önce hız ölçüldü; birkaç saniye sonra yeniden deneyin.").to_string()
     } else if has("busy with other offers") {
@@ -1325,9 +1334,27 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     if !on {
         return v;
     }
-    let (nearby, peers, problem) = cx.try_global::<Ferry>().map(|f| (f.nearby.clone(), f.peers.clone(), f.problem.clone())).unwrap_or_default();
+    let (nearby, peers, problem, firewall, firewall_busy) = cx
+        .try_global::<Ferry>()
+        .map(|f| (f.nearby.clone(), f.peers.clone(), f.problem.clone(), f.firewall, f.firewall_busy))
+        .unwrap_or_default();
     if let Some(problem) = problem {
         v.push(card(p, L::TriangleAlert, t!("Yakındaki cihazlar aranamıyor"), Some(problem.as_str()), div().into_any_element()));
+    }
+    if matches!(firewall, Some(rf_win::firewall::FerryFirewallState::Blocked | rf_win::firewall::FerryFirewallState::Missing)) {
+        let title = if firewall == Some(rf_win::firewall::FerryFirewallState::Blocked) {
+            t!("Windows Güvenlik Duvarı Ferry'yi engelliyor")
+        } else {
+            t!("Windows Güvenlik Duvarı Ferry'yi engelliyor olabilir")
+        };
+        let label = if firewall_busy { t!("İzin veriliyor…") } else { t!("Güvenlik duvarında izin ver") };
+        v.push(card(
+            p,
+            L::TriangleAlert,
+            title,
+            Some(t!("Ağdaki cihazlar çevrimiçi görünse de hız testi ve dosya gönderimi yanıt vermez. Gelen UDP trafiğine izin verin (her iki bilgisayarda da).")),
+            button("ferry-firewall", p, label, move |_, cx| allow_firewall(cx)),
+        ));
     }
     let auto = s.ferry_auto_accept_trusted;
     v.push(card(
@@ -1358,11 +1385,16 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ),
     ));
     let name = name_of(s);
+    let local_endpoint = nearby.as_ref().and_then(|n| n.local_addrs().into_iter().next());
+    let name_desc = match local_endpoint {
+        Some(ep) => format!("{name} · {ep}"),
+        None => name,
+    };
     v.push(card(
         p,
         L::Pencil,
         t!("Cihaz adı"),
-        Some(name.as_str()),
+        Some(name_desc.as_str()),
         button("ferry-name", p, t!("Değiştir…"), move |window, cx| {
             let ok = crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, |text, _, cx| {
                 let text = text.unwrap_or_default().trim().to_string();
@@ -1439,6 +1471,9 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         let mut desc = os_name(&peer.os).to_string();
         if aliased {
             desc = format!("{} · {desc}", peer.name);
+        }
+        if !peer.addr.is_empty() {
+            desc = format!("{desc} · {}", peer.addr);
         }
         if peer.trusted {
             desc = format!("{desc} · {}", t!("Güvenilir"));
@@ -1526,6 +1561,7 @@ pub(crate) fn page_seen(window: AnyWindowHandle, cx: &mut App) {
     CHOSEN.store(false, Ordering::Relaxed);
     let restore = (vis != FerryVisibility::Everyone).then_some(vis);
     f.viewing = Some(Viewing { window, seen: std::time::Instant::now(), restore });
+    refresh_firewall_status(cx);
     if restore.is_some() {
         // (not while the page is drawn)
         cx.defer(|cx| settings::update(cx, |s| s.ferry_visibility = FerryVisibility::Everyone));
@@ -1647,6 +1683,60 @@ fn pair(peer_id: String, cx: &mut App) {
     if let Err(e) = n.pair(peer_id) {
         log::warn!("ferry: cannot pair: {e}");
     }
+}
+
+/// Checks Windows Defender Firewall inbound UDP rules for the running executable off the UI thread.
+fn refresh_firewall_status(cx: &mut App) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    cx.spawn(async move |cx| {
+        let state = cx.background_executor().spawn(async move { rf_win::firewall::ferry_status(&exe) }).await;
+        let _ = cx.update(|cx| {
+            if cx.has_global::<Ferry>() {
+                let f = cx.global_mut::<Ferry>();
+                if f.firewall != Some(state) {
+                    f.firewall = Some(state);
+                    cx.refresh_windows();
+                }
+            }
+        });
+    })
+    .detach();
+}
+
+/// Runs one elevated `netsh` command (UAC) to clear blocking rules and allow inbound Ferry UDP on all profiles.
+fn allow_firewall(cx: &mut App) {
+    if !cx.has_global::<Ferry>() {
+        return;
+    }
+    let f = cx.global_mut::<Ferry>();
+    if f.firewall_busy {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    f.firewall_busy = true;
+    cx.refresh_windows();
+    cx.spawn(async move |cx| {
+        let (outcome, state) = cx
+            .background_executor()
+            .spawn(async move {
+                let outcome = rf_win::firewall::allow_ferry(&exe);
+                let state = rf_win::firewall::ferry_status(&exe);
+                (outcome, state)
+            })
+            .await;
+        let _ = cx.update(|cx| {
+            if cx.has_global::<Ferry>() {
+                let f = cx.global_mut::<Ferry>();
+                f.firewall_busy = false;
+                f.firewall = Some(state);
+            }
+            if outcome == rf_win::firewall::Outcome::Failed {
+                log::warn!("ferry: failed to add Windows Firewall allow rule");
+            }
+            cx.refresh_windows();
+        });
+    })
+    .detach();
 }
 
 #[cfg(test)]

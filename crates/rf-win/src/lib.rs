@@ -39,6 +39,7 @@ pub mod fastcopy;
 pub mod fastdelete;
 pub mod fastrecycle;
 pub mod fileops;
+pub mod firewall;
 pub mod foldersize;
 pub mod everything;
 pub mod sysparams;

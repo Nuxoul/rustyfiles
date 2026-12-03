@@ -3,7 +3,7 @@
 ; automatic process shutdown, system integration tasks, and full registry cleanup on uninstall.
 
 #define MyAppName "rustyfiles"
-#define MyAppVersion "1.0.11"
+#define MyAppVersion "1.0.12"
 #define MyAppPublisher "rustyfiles"
 #define MyAppExeName "rustyfiles.exe"
 
@@ -82,6 +82,7 @@ Root: HKCU; Subkey: "Software\Classes\CLSID\{{52205fd8-5dfb-447d-801a-d0b52f2e83
 Root: HKCU; Subkey: "Software\Classes\CLSID\{{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command"; ValueType: string; ValueName: "DelegateExecute"; ValueData: ""; Tasks: defaultfm
 
 [Run]
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""rustyfiles Ferry (UDP-In)"" dir=in action=allow program=""{app}\{#MyAppExeName}"" protocol=UDP profile=any enable=yes"; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--register-dialogs"; Tasks: dialogs; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
 

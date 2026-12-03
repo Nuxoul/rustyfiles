@@ -353,6 +353,8 @@ struct Marquee {
 }
 
 pub enum FolderEvent {
+    /// Open a folder normally (Workspace switches to an existing tab if `reuse_open_folder_tab` is on, else navigates this pane).
+    OpenFolder(Location),
     OpenInNewTab(Location),
     /// Open a folder in a new tab without switching to it, whatever the "switch to new tabs" setting says.
     OpenInBackgroundTab(Location),
@@ -5864,6 +5866,8 @@ impl FolderView {
         };
         if cx.global::<crate::settings::Settings>().open_folders_in_new_tab {
             cx.emit(FolderEvent::OpenInNewTab(loc));
+        } else if !self.picking && cx.global::<crate::settings::Settings>().reuse_open_folder_tab {
+            cx.emit(FolderEvent::OpenFolder(loc));
         } else {
             self.navigate(loc, cx);
         }
@@ -5935,6 +5939,8 @@ impl FolderView {
         } else if e.is_dir() || browse {
             if self.tab_locked || cx.global::<crate::settings::Settings>().open_folders_in_new_tab {
                 cx.emit(FolderEvent::OpenInNewTab(Location::Path(path)));
+            } else if !self.picking && cx.global::<crate::settings::Settings>().reuse_open_folder_tab {
+                cx.emit(FolderEvent::OpenFolder(Location::Path(path)));
             } else {
                 self.navigate(Location::Path(path), cx);
             }
@@ -5957,6 +5963,9 @@ impl FolderView {
                 Some(dir) if this.tab_locked || cx.global::<crate::settings::Settings>().open_folders_in_new_tab => {
                     cx.emit(FolderEvent::OpenInNewTab(Location::Path(dir)))
                 }
+                Some(dir) if !this.picking && cx.global::<crate::settings::Settings>().reuse_open_folder_tab => {
+                    cx.emit(FolderEvent::OpenFolder(Location::Path(dir)))
+                }
                 Some(dir) => this.navigate(Location::Path(dir), cx),
                 None => open_in_background(path, cx),
             });
@@ -5968,7 +5977,11 @@ impl FolderView {
         // Home's recent item, from rustyfiles' menu on it
         if let Some(path) = self.home_target() {
             if path.is_dir() {
-                self.navigate(Location::Path(path), cx);
+                if !self.picking && cx.global::<crate::settings::Settings>().reuse_open_folder_tab {
+                    cx.emit(FolderEvent::OpenFolder(Location::Path(path)));
+                } else {
+                    self.navigate(Location::Path(path), cx);
+                }
             } else {
                 open_in_background(path, cx);
             }

@@ -15989,5 +15989,47 @@
   "key": "Otomatik kabul et",
   "tr": "Otomatik kabul et",
   "en": "Auto-accept"
+ },
+ {
+  "id": "1f0e9279",
+  "key": "Açık klasör için mevcut sekmeye geç",
+  "tr": "Açık klasör için mevcut sekmeye geç",
+  "en": "Switch to existing tab for open folders"
+ },
+ {
+  "id": "68f36dc4",
+  "key": "Açmak istediğiniz klasör başka bir sekmede ya da pencerede zaten açıksa, yeni sekme açmak yerine doğrudan ona geçer. Sekmeyi çoğalt (Ctrl+Shift+K) ve yeni sekme (Ctrl+T) yine yeni sekme açar.",
+  "tr": "Açmak istediğiniz klasör başka bir sekmede ya da pencerede zaten açıksa, yeni sekme açmak yerine doğrudan ona geçer. Sekmeyi çoğalt (Ctrl+Shift+K) ve yeni sekme (Ctrl+T) yine yeni sekme açar.",
+  "en": "When a folder you open is already open in another tab or window, switches to it instead of opening a duplicate. Duplicate tab (Ctrl+Shift+K) and New tab (Ctrl+T) still open a new tab."
+ },
+ {
+  "id": "77cccf41",
+  "key": "Windows Güvenlik Duvarı Ferry'yi engelliyor olabilir",
+  "tr": "Windows Güvenlik Duvarı Ferry'yi engelliyor olabilir",
+  "en": "Windows Firewall may be blocking Ferry"
+ },
+ {
+  "id": "3a2e9f4d",
+  "key": "Windows Güvenlik Duvarı Ferry'yi engelliyor",
+  "tr": "Windows Güvenlik Duvarı Ferry'yi engelliyor",
+  "en": "Windows Firewall is blocking Ferry"
+ },
+ {
+  "id": "b3a2ed85",
+  "key": "Ağdaki cihazlar çevrimiçi görünse de hız testi ve dosya gönderimi yanıt vermez. Gelen UDP trafiğine izin verin (her iki bilgisayarda da).",
+  "tr": "Ağdaki cihazlar çevrimiçi görünse de hız testi ve dosya gönderimi yanıt vermez. Gelen UDP trafiğine izin verin (her iki bilgisayarda da).",
+  "en": "Devices appear online over mDNS, but speed tests and transfers will time out. Allow inbound UDP for rustyfiles (required on both PCs)."
+ },
+ {
+  "id": "d3b5df93",
+  "key": "Güvenlik duvarında izin ver",
+  "tr": "Güvenlik duvarında izin ver",
+  "en": "Allow in firewall"
+ },
+ {
+  "id": "3e47e363",
+  "key": "İzin veriliyor…",
+  "tr": "İzin veriliyor…",
+  "en": "Allowing…"
  }
 ]

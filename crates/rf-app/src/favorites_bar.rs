@@ -366,8 +366,10 @@ impl Workspace {
             return;
         }
         let keep = self.active;
-        self.open_tab(loc, window, cx);
-        self.activate(keep, window, cx);
+        let reused = self.open_tab(loc, window, cx);
+        if !reused {
+            self.activate(keep, window, cx);
+        }
     }
 
     /// The folders of the bar whose localized names were not read yet are read off the interface's thread, then the bar is drawn again.

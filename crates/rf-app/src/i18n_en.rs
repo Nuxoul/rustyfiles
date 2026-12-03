@@ -2638,4 +2638,11 @@ pub const EN: &[(&str, &str)] = &[
     ("Çevrimiçi", "Online"),
     ("Çevrimdışı", "Offline"),
     ("Otomatik kabul et", "Auto-accept"),
+    ("Açık klasör için mevcut sekmeye geç", "Switch to existing tab for open folders"),
+    ("Açmak istediğiniz klasör başka bir sekmede ya da pencerede zaten açıksa, yeni sekme açmak yerine doğrudan ona geçer. Sekmeyi çoğalt (Ctrl+Shift+K) ve yeni sekme (Ctrl+T) yine yeni sekme açar.", "When a folder you open is already open in another tab or window, switches to it instead of opening a duplicate. Duplicate tab (Ctrl+Shift+K) and New tab (Ctrl+T) still open a new tab."),
+    ("Windows Güvenlik Duvarı Ferry'yi engelliyor olabilir", "Windows Firewall may be blocking Ferry"),
+    ("Windows Güvenlik Duvarı Ferry'yi engelliyor", "Windows Firewall is blocking Ferry"),
+    ("Ağdaki cihazlar çevrimiçi görünse de hız testi ve dosya gönderimi yanıt vermez. Gelen UDP trafiğine izin verin (her iki bilgisayarda da).", "Devices appear online over mDNS, but speed tests and transfers will time out. Allow inbound UDP for rustyfiles (required on both PCs)."),
+    ("Güvenlik duvarında izin ver", "Allow in firewall"),
+    ("İzin veriliyor…", "Allowing…"),
 ];

@@ -84,6 +84,8 @@ pub struct Peer {
     pub estimate_source: EstimateSource,
     /// The round trip seen on the last connection with it, ms (0: none yet).
     pub rtt_ms: u32,
+    /// Best ranked reachable `IP:port` currently resolved for this peer (empty when offline/unknown).
+    pub addr: String,
 }
 
 /// A device's network link, as its app tells the crate ([`Nearby::set_link`]).
@@ -271,6 +273,32 @@ impl Nearby {
     /// The UDP port this device listens on.
     pub fn port(&self) -> u16 {
         self.inner.endpoint.local_addr().map(|a| a.port()).unwrap_or(0)
+    }
+
+    /// Ranked local non-loopback IPv4 `IP:port` endpoints this device is listening on (LAN subnets first).
+    pub fn local_addrs(&self) -> Vec<String> {
+        let port = self.port();
+        if port == 0 {
+            return Vec::new();
+        }
+        let mut nets = local_ipv4_nets();
+        nets.sort_by_key(|(ip, mask)| {
+            let m = u32::from(*mask);
+            let is_lan_mask = m != 0 && m.leading_ones() < 30;
+            let [a, b, ..] = ip.octets();
+            let common_lan = (a == 192 && b == 168) || a == 10;
+            let tier = if is_lan_mask && common_lan {
+                0u8
+            } else if is_lan_mask {
+                1
+            } else if common_lan {
+                2
+            } else {
+                3
+            };
+            (tier, u32::from(*ip))
+        });
+        nets.into_iter().map(|(ip, _)| SocketAddr::new(IpAddr::V4(ip), port).to_string()).collect()
     }
 
     pub fn visibility(&self) -> Visibility {
@@ -703,10 +731,17 @@ impl Inner {
     fn peer_list(&self) -> Vec<Peer> {
         let trust = self.trust.lock().unwrap_or_else(|e| e.into_inner());
         let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let allow_v6 = self.endpoint.local_addr().is_ok_and(|a| a.is_ipv6());
+        let local_v4s = local_ipv4_nets();
         let mut list: Vec<Peer> = peers
             .values()
             .map(|s| {
                 let (estimate_bps, estimate_source, rtt_ms) = self.estimate(&s.id, (s.link_kind, s.link_mbps), &trust);
+                let addr = rank_addrs(&s.addrs, &local_v4s, s.port, allow_v6)
+                    .into_iter()
+                    .next()
+                    .map(|a| a.to_string())
+                    .unwrap_or_default();
                 Peer {
                     id: s.id.clone(),
                     name: s.name.clone(),
@@ -717,6 +752,7 @@ impl Inner {
                     estimate_bps,
                     estimate_source,
                     rtt_ms,
+                    addr,
                 }
             })
             // (a device that shows itself to its trusted devices only is listed by those alone)

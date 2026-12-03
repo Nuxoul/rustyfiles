@@ -1140,6 +1140,13 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     v.push(card(p, L::SquarePlus, t!("Her zaman yeni açılan sekmeye geç"), None, sw("focus-tab", p, s.focus_new_tab, |s, v| s.focus_new_tab = v)));
     v.push(card(
         p,
+        L::FolderOpen,
+        t!("Açık klasör için mevcut sekmeye geç"),
+        Some(t!("Açmak istediğiniz klasör başka bir sekmede ya da pencerede zaten açıksa, yeni sekme açmak yerine doğrudan ona geçer. Sekmeyi çoğalt (Ctrl+Shift+K) ve yeni sekme (Ctrl+T) yine yeni sekme açar.")),
+        sw("reuse-folder-tab", p, s.reuse_open_folder_tab, |s, v| s.reuse_open_folder_tab = v),
+    ));
+    v.push(card(
+        p,
         L::PanelLeftOpen,
         t!("Benzer komutlar satırın yanında düğme olarak"),
         Some(t!("Sağ tık menüsünde yönetici olarak çalıştırma, yeni sekmede açma, sola döndürme ve diğer panele taşıma, ana komutun satırının solunda küçük bir düğmedir. Kapalıyken her biri ayrı bir satırdır.")),

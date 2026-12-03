@@ -1085,13 +1085,23 @@ impl Workspace {
         match ev {
             // not `navigate`: that gives the focus to the file list, and the tree keeps it like Explorer's navigation pane does
             TreeEvent::Navigate(path) => {
-                self.active_tab().clone().update(cx, |v, cx| v.navigate(Location::Path(path.clone()), cx));
-                self.search.update(cx, |s, cx| s.set_value("", window, cx));
+                let loc = Location::Path(path.clone());
+                if self.picker.is_none()
+                    && cx.global::<crate::settings::Settings>().reuse_open_folder_tab
+                    && let Some((ix, is_right)) = self.tab_showing_match(&loc, true, cx)
+                {
+                    self.activate_matching_tab(ix, is_right, window, cx);
+                } else {
+                    self.active_tab().clone().update(cx, |v, cx| v.navigate(loc, cx));
+                    self.search.update(cx, |s, cx| s.set_value("", window, cx));
+                }
             }
             TreeEvent::OpenTab(path) => {
                 let keep = self.active;
-                self.open_tab(Location::Path(path.clone()), window, cx);
-                self.activate(keep, window, cx);
+                let reused = self.open_tab(Location::Path(path.clone()), window, cx);
+                if !reused {
+                    self.activate(keep, window, cx);
+                }
             }
             TreeEvent::Menu(path) => self.sidebar_menu(path.clone(), window, cx),
             // from the keyboard: not the physical Shift key's classic menu, and next to the row, not at the mouse

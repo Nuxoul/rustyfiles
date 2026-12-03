@@ -412,6 +412,11 @@ impl Workspace {
                 let loc = Location::Path(path);
                 if new_tab {
                     self.open_tab(loc, window, cx);
+                } else if self.picker.is_none()
+                    && cx.global::<crate::settings::Settings>().reuse_open_folder_tab
+                    && let Some((ix, is_right)) = self.tab_showing_match(&loc, true, cx)
+                {
+                    self.activate_matching_tab(ix, is_right, window, cx);
                 } else {
                     self.active_tab().clone().update(cx, |v, cx| v.navigate(loc, cx));
                 }
