@@ -96,6 +96,13 @@ pub fn is_minimized(hwnd: isize) -> bool {
     unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(HWND(hwnd as *mut _)).as_bool() }
 }
 
+pub fn restore(hwnd: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, ShowWindow};
+    unsafe {
+        let _ = ShowWindow(HWND(hwnd as *mut _), SW_RESTORE);
+    }
+}
+
 pub fn maximize(hwnd: isize) {
     use windows::Win32::UI::WindowsAndMessaging::{SW_MAXIMIZE, ShowWindow};
     unsafe {
@@ -282,10 +289,11 @@ pub fn bring_to_front_quietly(hwnd: isize) {
 fn bring_to_front_inner(hwnd: isize, alt_tap: bool) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-    use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SW_SHOW, SetForegroundWindow, ShowWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow};
     unsafe {
         let h = HWND(hwnd as *mut _);
-        let _ = ShowWindow(h, SW_SHOW);
+        let cmd = if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW };
+        let _ = ShowWindow(h, cmd);
         if SetForegroundWindow(h).as_bool() && GetForegroundWindow() == h {
             return;
         }

@@ -841,6 +841,10 @@ pub struct Settings {
     /// Folder name of a freedesktop pack under `%APPDATA%\rustyfiles\icon-themes` (empty = none).
     pub icon_theme_pack: String,
     pub animations: AnimPref,
+    /// A folder's contents fade in when another folder (or page) opens in the pane: Back, Forward, Up, a double click, the
+    /// address bar, the sidebar. Only while [`animations`] says animations play ("Windows ayarına uy" follows Windows'
+    /// Animation effects); never delays the listing itself.
+    pub folder_fade: bool,
     /// Extend the Windows File Explorer look to the navigation, toolbar, and file-list appearance.
     pub windows_file_explorer_theme: bool,
     pub menu_material: MenuMaterial,
@@ -1282,6 +1286,8 @@ pub struct Settings {
     pub hd_downloads: String,
     /// Files from a trusted device are taken without asking, into the folder above (on).
     pub ferry_auto_accept_trusted: bool,
+    /// User-defined local nicknames for Ferry devices, keyed by peer ID (shown only on this PC).
+    pub ferry_peer_aliases: std::collections::BTreeMap<String, String>,
 }
 
 /// Settings -> General: closing the window's only tab.
@@ -1414,6 +1420,7 @@ impl Default for Settings {
             icon_theme: IconThemePref::Windows,
             icon_theme_pack: String::new(),
             animations: AnimPref::System,
+            folder_fade: true,
             windows_file_explorer_theme: false,
             menu_material: MenuMaterial::default(),
             compact_window: true,
@@ -1533,7 +1540,7 @@ impl Default for Settings {
             show_flatten: false,
             space_quicklook: false,
             directlook_enabled: true,
-            quick_search: true,
+            quick_search: false,
             quick_search_keys: "alt-space".into(),
             web_search: WebSearch::Google,
             quick_search_bookmarks: true,
@@ -1604,6 +1611,7 @@ impl Default for Settings {
             ferry_inbox: String::new(),
             hd_downloads: String::new(),
             ferry_auto_accept_trusted: true,
+            ferry_peer_aliases: Default::default(),
         }
     }
 }
@@ -2534,6 +2542,15 @@ theme = \"dark\"
         assert_eq!(s.backdrop, BackdropPref::Mica);
         assert!(s.show_hidden);
         assert_eq!(s.theme, super::ThemePref::Dark);
+    }
+
+    #[test]
+    fn ferry_peer_aliases_round_trip() {
+        let mut s = Settings::default();
+        s.ferry_peer_aliases.insert("peer-1".into(), "Work Laptop".into());
+        let text = toml::to_string_pretty(&s).unwrap();
+        let back = Settings::parse_lenient(&text).unwrap();
+        assert_eq!(back.ferry_peer_aliases.get("peer-1").map(String::as_str), Some("Work Laptop"));
     }
 }
 

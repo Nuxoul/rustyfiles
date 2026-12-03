@@ -25,6 +25,10 @@ use crate::settings::{Settings, WebSearch};
 use crate::t;
 use crate::theme::{self, Palette};
 
+/// HyperSearch (standalone quick launcher + global hotkey) is disabled in this build;
+/// shared search helpers (`search_local`, `search_files`, `fold`, `apps`) remain available for Dock/Settings.
+pub const ENABLED: bool = false;
+
 /// The shortcut editor records into the quick-search hotkey under this name (keymap_editor).
 pub const CAPTURE_ACTION: &str = "@quick-search";
 /// `rustyfiles.exe --quick-search` opens it too (in the running rustyfiles).
@@ -86,6 +90,15 @@ fn launch(f: impl FnOnce() + Send + 'static) {
 /// Settings applied: holds the configured hotkey (or none). Registering waits for the hotkey
 /// thread, a few microseconds.
 pub fn sync(s: &Settings) {
+    if !ENABLED {
+        if let Ok(mut held) = HELD.lock()
+            && held.as_ref().is_some_and(|(k, _)| k.is_some())
+        {
+            let _ = rf_win::hotkey::set(None);
+            *held = Some((None, None));
+        }
+        return;
+    }
     if !hotkey_owner() {
         return;
     }
@@ -124,7 +137,7 @@ pub fn problem() -> Option<rf_win::hotkey::HotkeyError> {
 
 /// Routes hotkey presses to the app and warms the app list (call once at startup).
 pub fn init(cx: &mut App) {
-    if !hotkey_owner() {
+    if !ENABLED || !hotkey_owner() {
         return;
     }
     let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
@@ -976,6 +989,9 @@ pub fn close(cx: &mut App) {
 
 /// The hotkey: opens the window, or closes it when it is open.
 pub fn toggle(cx: &mut App) {
+    if !ENABLED {
+        return;
+    }
     if let Some(w) = host(cx).window {
         // (closed some other way, Alt+F4: the press opens a new one)
         if w.update(cx, |_, _, _| ()).is_ok() {

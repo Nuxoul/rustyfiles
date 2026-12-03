@@ -36,6 +36,7 @@ pub enum Page {
     Tags,
     Look,
     Ferry,
+    #[allow(dead_code)]
     Search,
     Addons,
     Advanced,
@@ -44,7 +45,7 @@ pub enum Page {
     About,
 }
 
-const PAGES: [(Page, L, &str); 18] = [
+const PAGES: [(Page, L, &str); 17] = [
     (Page::General, L::Settings, "Genel"),
     (Page::Integration, L::Power, "Başlatma ve tümleştirme"),
     (Page::Appearance, L::Palette, "Görünüm"),
@@ -56,7 +57,6 @@ const PAGES: [(Page, L, &str); 18] = [
     (Page::Actions, L::Keyboard, "Eylemler"),
     (Page::Tags, L::Tag, "Etiketler"),
     (Page::Look, L::Eye, "DirectLook"),
-    (Page::Search, L::Search, "HyperSearch"),
     (Page::Ferry, L::Send, "Ferry"),
     (Page::Addons, L::Package, "Eklentiler"),
     (Page::Advanced, L::Wrench, "Gelişmiş"),
@@ -2007,6 +2007,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 ],
                 |s, v| s.animations = v,
             ),
+        )),
+        (AppearanceGroup::Window, card(
+            p,
+            L::FolderOpen,
+            t!("Klasör geçişinde yumuşak belirme"),
+            Some(t!("Başka bir klasöre ya da sayfaya geçince içerik kısa bir solma ile belirir. Animasyonlar kapalıysa (ya da Windows'ta animasyon efektleri kapalıysa) olmaz; listelemeyi hiç geciktirmez.")),
+            sw("folder-fade", p, s.folder_fade, |s, v| s.folder_fade = v),
         )),
         (AppearanceGroup::Window, card(
             p,
@@ -4255,9 +4262,6 @@ fn download_update_now(cx: &mut App) {
 }
 
 const REPO_URL: &str = crate::installer::REPO;
-const SITE_URL: &str = "https://rustyfiles.com";
-const DISCORD_URL: &str = "https://discord.gg/K2banZ36zJ";
-const ISSUES_URL: &str = "https://github.com/Nuxoul/rustyfiles/issues/new";
 const RELEASES_URL: &str = "https://github.com/Nuxoul/rustyfiles/releases";
 
 /// The About page's top: the logo beside the name (the brand wordmark, as on rustyfiles.com and the speed test card), drawn once per
@@ -4319,12 +4323,7 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         ),
         section(p, "GitHub"),
         link_row(p, "gh-star", L::Star, t!("GitHub'da yıldız ver"), Some(t!("rustyfiles işinize yarıyorsa başkalarının da bulmasına yardım eder.")), |_, _| open_url(REPO_URL)),
-        link_row(p, "coffee", L::Coffee, t!("Geliştiriciye bir kahve ısmarla"), Some(t!("rustyfiles'ı tek başıma geliştiriyorum; her destek, devam etmeme yardım eder.")), |_, _| open_url(crate::installer::DONATE)),
-        link_row(p, "gh-issue", L::MessageSquare, t!("Hata bildir ya da öneride bulun"), None, |_, _| open_url(ISSUES_URL)),
         link_row(p, "gh-notes", L::ScrollText, t!("Sürüm notları"), None, |_, _| open_url(RELEASES_URL)),
-        section(p, t!("Topluluk")),
-        link_row(p, "site", L::Globe, t!("Web sitesi"), Some("rustyfiles.com"), |_, _| open_url(SITE_URL)),
-        link_row(p, "discord", L::Users, t!("Discord sunucusu"), Some(t!("Soru sor, fikir paylaş, yeni sürümlerden haberdar ol.")), |_, _| open_url(DISCORD_URL)),
         div()
             .px_1()
             .text_xs()

@@ -28,6 +28,12 @@ use crate::theme::{self, Palette};
 const EVERYONE_MINUTES: u32 = 10;
 /// An unanswered question goes away a little after the other side stops waiting (the crate waits three minutes).
 const QUESTION_LIFE: Duration = Duration::from_secs(185);
+/// How long a completed "files received" card stays visible in the bottom-right corner before auto-closing.
+const ARRIVAL_LIFE: Duration = Duration::from_secs(10);
+/// Minimum interval between progress repaints on the bottom-right receiving card.
+const PROGRESS_DRAW_GAP: Duration = Duration::from_millis(80);
+/// Minimum gap between notification chimes so a sub-second transfer chimes once rather than twice.
+const CHIME_DEBOUNCE: Duration = Duration::from_millis(1500);
 const WINDOW_W: f32 = 380.;
 const WINDOW_H: f32 = 176.;
 
@@ -43,6 +49,7 @@ enum Ev {
     Visibility(Visibility),
     Status(NetStatus),
     /// A click on one of our toasts: its argument (`ferry:yes:<key>`, `ferry:no:<key>`, `ferry:show:<key>`, `ferry:open:<path>`).
+    #[allow(dead_code)]
     Toast(String),
     Speed(String, SpeedResult),
 }
@@ -112,6 +119,35 @@ struct Started {
     auto_accept_trusted: bool,
 }
 
+/// An active incoming file transfer currently shown in the bottom-right Ferry HUD card.
+#[derive(Clone, Debug)]
+struct ActiveReceive {
+    transfer: u64,
+    from_name: String,
+    summary: String,
+    done: u64,
+    total: u64,
+    last_draw: std::time::Instant,
+}
+
+/// A completed incoming file arrival shown in the bottom-right Ferry HUD card with a one-click reveal button.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ArrivalNotice {
+    id: u64,
+    from_name: String,
+    summary: String,
+    folder_label: String,
+    first_path: String,
+}
+
+/// What the bottom-right Ferry popup window currently displays (in priority order).
+#[derive(Clone)]
+enum PopupCard {
+    Question(Question),
+    Receiving(ActiveReceive),
+    Arrived(ArrivalNotice),
+}
+
 #[derive(Default)]
 pub struct Ferry {
     nearby: Option<Arc<Nearby>>,
@@ -120,10 +156,17 @@ pub struct Ferry {
     /// Why discovery or the whole service could not start, for the Settings page.
     problem: Option<String>,
     transfers: HashMap<u64, std::sync::mpsc::Sender<Step>>,
-    /// The transfers coming in, with the name of the device they come from (for the toast when they arrive).
+    /// The transfers coming in, with the name of the device they come from.
     incoming: HashMap<u64, String>,
+    /// Active incoming transfers displayed in the bottom-right HUD card with live progress.
+    active_receives: Vec<ActiveReceive>,
+    /// Completed incoming arrivals displayed in the bottom-right HUD card until clicked or timed out.
+    arrivals: Vec<ArrivalNotice>,
+    next_arrival: u64,
+    /// Last notification chime time (prevents double-chime on instant transfers).
+    last_chime: Option<std::time::Instant>,
     questions: Vec<Question>,
-    /// The questions asked in a toast (by key); the others are asked in the window.
+    /// The questions asked in a toast (by key); kept for cleanup if any legacy toast was posted.
     in_toast: std::collections::HashSet<String>,
     window: Option<WindowHandle<QuestionView>>,
     events: Option<mpsc::UnboundedSender<Ev>>,
@@ -235,6 +278,8 @@ fn stop(cx: &mut App) {
         rf_win::toast_post::remove(crate::installer::APP_ID, &key);
     }
     f.incoming.clear();
+    f.active_receives.clear();
+    f.arrivals.clear();
     f.viewing = None;
     // (the cards' workers see their channel go and end as cancelled)
     f.transfers.clear();
@@ -264,6 +309,54 @@ fn inbox_of(s: &Settings) -> PathBuf {
     dirs::download_dir().or_else(|| dirs::home_dir().map(|h| h.join("Downloads"))).unwrap_or_default()
 }
 
+/// Returns the user's custom nickname for `peer_id` when set and non-empty, otherwise the device's advertised name.
+pub(crate) fn peer_display_name(
+    peer_id: &str,
+    advertised_name: &str,
+    aliases: &std::collections::BTreeMap<String, String>,
+) -> String {
+    aliases
+        .get(peer_id)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| advertised_name.to_string())
+}
+
+/// Sets or clears a local nickname for `peer_id`. Blank input removes the override so the device's own name is shown.
+pub(crate) fn set_peer_alias(aliases: &mut std::collections::BTreeMap<String, String>, peer_id: &str, raw_alias: &str) {
+    let trimmed = raw_alias.trim();
+    if trimmed.is_empty() {
+        aliases.remove(peer_id);
+    } else {
+        aliases.insert(peer_id.to_string(), trimmed.to_string());
+    }
+}
+
+fn display_name_for(peer_id: &str, advertised_name: &str, cx: &App) -> String {
+    cx.try_global::<Settings>()
+        .map(|s| peer_display_name(peer_id, advertised_name, &s.ferry_peer_aliases))
+        .unwrap_or_else(|| advertised_name.to_string())
+}
+
+fn prompt_rename_peer(peer_id: String, original_name: String, window: &mut Window, cx: &mut App) {
+    let current = cx.global::<Settings>().ferry_peer_aliases.get(&peer_id).cloned().unwrap_or_default();
+    let ok = crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, move |text, _, cx| {
+        let text = text.unwrap_or_default();
+        let id = peer_id.clone();
+        settings::update(cx, |s| set_peer_alias(&mut s.ferry_peer_aliases, &id, &text));
+        Ok(())
+    });
+    crate::prompt::show(
+        t!("Cihaz takma adı"),
+        Some(t!("Yalnız bu bilgisayarda görünür. Boş bırakırsanız cihazın kendi adı kullanılır.").to_string()),
+        Some((current, original_name)),
+        vec![ok, crate::prompt::Button::cancel()],
+        window,
+        cx,
+    );
+}
+
 /// Whether Ferry runs (the menu offers it only then).
 pub(crate) fn running(cx: &App) -> bool {
     cx.try_global::<Ferry>().is_some_and(|f| f.nearby.is_some())
@@ -275,24 +368,51 @@ fn on_event(ev: Ev, cx: &mut App) {
             cx.global_mut::<Ferry>().peers = peers;
             cx.refresh_windows();
         }
-        Ev::Offer(offer) => ask(Question::Offer(offer), cx),
-        Ev::Receiving(offer) => {
+        Ev::Offer(mut offer) => {
+            offer.from_name = display_name_for(&offer.from_id, &offer.from_name, cx);
+            ask(Question::Offer(offer), cx);
+        }
+        Ev::Receiving(mut offer) => {
+            offer.from_name = display_name_for(&offer.from_id, &offer.from_name, cx);
             let dest = inbox_of(cx.global::<Settings>());
             cx.global_mut::<Ferry>().incoming.insert(offer.transfer, offer.from_name.clone());
             incoming_started(&offer, cx);
             track(cx, offer.transfer, format!("{}: {}", t!("Ferry ile alınıyor"), offer.from_name), Some(dest));
         }
         Ev::Progress(transfer, done, total) => {
-            if let Some(tx) = cx.global::<Ferry>().transfers.get(&transfer) {
-                let _ = tx.send(Step::Progress(done, total));
+            let mut should_redraw = false;
+            {
+                let f = cx.global_mut::<Ferry>();
+                if let Some(tx) = f.transfers.get(&transfer) {
+                    let _ = tx.send(Step::Progress(done, total));
+                }
+                if let Some(rx) = f.active_receives.iter_mut().find(|r| r.transfer == transfer) {
+                    rx.done = done;
+                    if total > 0 {
+                        rx.total = total;
+                    }
+                    if rx.last_draw.elapsed() >= PROGRESS_DRAW_GAP || (total > 0 && done >= total) {
+                        rx.last_draw = std::time::Instant::now();
+                        should_redraw = true;
+                    }
+                }
+            }
+            if should_redraw {
+                sync_window(cx);
             }
         }
         Ev::Finished(transfer, result) => {
-            let from = cx.global_mut::<Ferry>().incoming.remove(&transfer);
+            let from = {
+                let f = cx.global_mut::<Ferry>();
+                f.active_receives.retain(|r| r.transfer != transfer);
+                f.incoming.remove(&transfer)
+            };
             if let Some(from) = from
                 && result.ok
             {
                 arrived(transfer, from, result.paths.clone(), cx);
+            } else {
+                sync_window(cx);
             }
             if let Some(tx) = cx.global_mut::<Ferry>().transfers.remove(&transfer) {
                 let _ = tx.send(Step::End(result));
@@ -306,8 +426,8 @@ fn on_event(ev: Ev, cx: &mut App) {
             cx.refresh_windows();
         }
         Ev::Code(peer, code) => {
-            let f = cx.global::<Ferry>();
-            let name = f.peers.iter().find(|p| p.id == peer).map(|p| p.name.clone()).unwrap_or_else(|| peer.clone());
+            let raw = cx.global::<Ferry>().peers.iter().find(|p| p.id == peer).map(|p| p.name.clone()).unwrap_or_else(|| peer.clone());
+            let name = display_name_for(&peer, &raw, cx);
             ask(Question::Pair { peer, name, code }, cx);
         }
         Ev::Paired(peer) => {
@@ -405,19 +525,75 @@ fn failure_text(error: Option<&str>) -> String {
 
 // ------------------------------------------------------------------------------------------------------------------ questions
 
-/// Asks: in a toast with the answers as its buttons (the installed app), else in the window.
+/// Plays the Windows notification sound, debounced so a very fast transfer chimes once rather than twice.
+fn chime(cx: &mut App) {
+    let play = {
+        let f = cx.global_mut::<Ferry>();
+        let due = f.last_chime.is_none_or(|t| t.elapsed() >= CHIME_DEBOUNCE);
+        if due {
+            f.last_chime = Some(std::time::Instant::now());
+        }
+        due
+    };
+    if play {
+        rf_win::sound::notify();
+    }
+}
+
+/// Human-readable summary of an offer's items ("photo.jpg", or "photo.jpg and 3 items"). Pure.
+fn offer_summary(names: &[String], file_count: u64) -> String {
+    match names.len() {
+        0 => crate::i18n::items(file_count as usize),
+        1 => names[0].clone(),
+        n => format!("{} {} {}", names[0], t!("ve"), crate::i18n::items(n - 1)),
+    }
+}
+
+/// Human-readable summary and destination folder label for received file paths. Pure.
+fn arrival_summary(paths: &[String]) -> (String, String) {
+    let first = paths.first().map(String::as_str).unwrap_or_default();
+    let p = std::path::Path::new(first);
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| first.to_string());
+    let what = if paths.len() <= 1 {
+        name
+    } else {
+        format!("{name} {} {}", t!("ve"), crate::i18n::items(paths.len() - 1))
+    };
+    let folder = p.parent().map(|d| d.display().to_string()).unwrap_or_default();
+    (what, folder)
+}
+
+/// Transfer completion percentage (0..=100), or `None` when total byte count is unknown. Pure.
+fn progress_percent(done: u64, total: u64) -> Option<u8> {
+    (total > 0).then(|| ((done.min(total).saturating_mul(100)) / total).min(100) as u8)
+}
+
+/// Picks the next card to display in the bottom-right Ferry popup (Questions > Active receives > Arrivals).
+fn pick_popup_card(f: &Ferry) -> Option<(PopupCard, usize)> {
+    let qs: Vec<Question> = f.questions.iter().filter(|q| !f.in_toast.contains(&q.key())).cloned().collect();
+    let total = qs.len() + f.active_receives.len() + f.arrivals.len();
+    if let Some(q) = qs.into_iter().next() {
+        return Some((PopupCard::Question(q), total.saturating_sub(1)));
+    }
+    if let Some(rx) = f.active_receives.first().cloned() {
+        return Some((PopupCard::Receiving(rx), total.saturating_sub(1)));
+    }
+    if let Some(arr) = f.arrivals.last().cloned() {
+        return Some((PopupCard::Arrived(arr), total.saturating_sub(1)));
+    }
+    None
+}
+
+/// Asks in the bottom-right Ferry popup window (reliable regardless of Windows Toast AUMID or Focus Assist).
 fn ask(q: Question, cx: &mut App) {
     let key = q.key();
-    let toasted = toast_question(&q, cx);
     let f = cx.global_mut::<Ferry>();
     f.questions.retain(|x| x.key() != key);
     f.questions.push(q);
-    if toasted {
-        f.in_toast.insert(key.clone());
-    }
     f.next_ask += 1;
     let this = f.next_ask;
     f.asked.insert(key.clone(), this);
+    chime(cx);
     sync_window(cx);
     // the other side stops waiting after three minutes: the question goes with it (only this asking of it)
     cx.spawn(async move |cx| {
@@ -438,12 +614,50 @@ fn answer(q: &Question, yes: bool, cx: &mut App) {
         Question::Offer(o) if yes => {
             let dest = inbox_of(cx.global::<Settings>());
             n.accept(o.id, dest.to_string_lossy().into_owned());
-            cx.global_mut::<Ferry>().incoming.insert(o.transfer, o.from_name.clone());
+            {
+                let f = cx.global_mut::<Ferry>();
+                f.incoming.insert(o.transfer, o.from_name.clone());
+                f.active_receives.retain(|r| r.transfer != o.transfer);
+                f.active_receives.push(ActiveReceive {
+                    transfer: o.transfer,
+                    from_name: o.from_name.clone(),
+                    summary: offer_summary(&o.names, o.file_count),
+                    done: 0,
+                    total: o.total_bytes,
+                    last_draw: std::time::Instant::now(),
+                });
+            }
+            sync_window(cx);
             track(cx, o.transfer, format!("{}: {}", t!("Ferry ile alınıyor"), o.from_name), Some(dest));
         }
         Question::Offer(o) => n.reject(o.id),
         Question::Pair { peer, .. } => n.confirm_pairing(peer.clone(), yes),
     }
+}
+
+fn cancel_receive(transfer: u64, cx: &mut App) {
+    let nearby = {
+        let f = cx.global_mut::<Ferry>();
+        f.active_receives.retain(|r| r.transfer != transfer);
+        f.nearby.clone()
+    };
+    if let Some(n) = nearby {
+        n.cancel(transfer);
+    }
+    sync_window(cx);
+}
+
+fn dismiss_arrival(id: u64, cx: &mut App) {
+    if !cx.has_global::<Ferry>() {
+        return;
+    }
+    cx.global_mut::<Ferry>().arrivals.retain(|a| a.id != id);
+    sync_window(cx);
+}
+
+fn open_arrival(id: u64, path: String, cx: &mut App) {
+    dismiss_arrival(id, cx);
+    crate::workspace::route_ipc_shown(format!("{}{path}", crate::workspace::SELECT_PREFIX), cx);
 }
 
 /// A question is no longer asked (answered, given up, or out of time): out of the window, and its toast taken away.
@@ -489,10 +703,12 @@ fn texts(q: &Question) -> (String, Vec<String>, Option<String>, &'static str, &'
 
 /// Windows shows our toasts only for the installed app: its Start menu shortcut carries the AppUserModelID. A build from the source
 /// tree or the portable zip has none, and a toast would vanish without a word: those ask in the window.
+#[allow(dead_code)]
 fn toasts_usable() -> bool {
     dirs::data_dir().is_some_and(|d| d.join(r"Microsoft\Windows\Start Menu\Programs\rustyfiles.lnk").exists())
 }
 
+#[allow(dead_code)]
 fn toast_question(q: &Question, cx: &App) -> bool {
     if !toasts_usable() {
         return false;
@@ -541,32 +757,28 @@ fn on_toast(arg: &str, cx: &mut App) {
     }
 }
 
-/// A trusted device's files started coming in without a question: said in a toast, with Windows' notification sound, so the user knows. Without toasts, the sound alone.
+/// A trusted device's files started coming in without a question: opens the bottom-right receiving card
+/// with live progress and plays the notification chime so the receiver immediately sees the transfer.
 fn incoming_started(offer: &Offer, cx: &mut App) {
-    let what = match offer.names.len() {
-        0 => crate::i18n::items(offer.file_count as usize),
-        1 => offer.names[0].clone(),
-        n => format!("{} {} {}", offer.names[0], t!("ve"), crate::i18n::items(n - 1)),
-    };
-    let line = format!("{what} · {}", rf_core::format::size(offer.total_bytes));
-    let shown = toasts_usable()
-        && cx.global::<Ferry>().events.clone().is_some_and(|tx| {
-            let title = format!("{} {}", offer.from_name, t!("dosya gönderiyor"));
-            let lines = [line.as_str()];
-            let toast = rf_win::toast_post::Toast { tag: &format!("in-{}", offer.transfer), title: &title, lines: &lines, launch: "ferry:none:", buttons: &[], stays: false };
-            rf_win::toast_post::show(crate::installer::APP_ID, &toast, move |arg| {
-                let _ = tx.unbounded_send(Ev::Toast(arg));
-            })
-            .is_ok()
+    {
+        let f = cx.global_mut::<Ferry>();
+        f.active_receives.retain(|r| r.transfer != offer.transfer);
+        f.active_receives.push(ActiveReceive {
+            transfer: offer.transfer,
+            from_name: offer.from_name.clone(),
+            summary: offer_summary(&offer.names, offer.file_count),
+            done: 0,
+            total: offer.total_bytes,
+            last_draw: std::time::Instant::now(),
         });
-    if !shown {
-        rf_win::sound::notify();
     }
+    chime(cx);
+    sync_window(cx);
 }
 
-/// Files came in: each is marked as come from another computer (SmartScreen asks before a program among them runs), and the installed
-/// app says so in a toast that opens them.
-fn arrived(transfer: u64, from: String, paths: Vec<String>, cx: &mut App) {
+/// Files came in: each is marked as come from another computer (SmartScreen asks before a program among them runs),
+/// and a bottom-right arrival card appears with a one-click "Show in folder" button (auto-closes after 10 seconds).
+fn arrived(_transfer: u64, from: String, paths: Vec<String>, cx: &mut App) {
     let referrer = format!("ferry://{from}");
     let marked = paths.clone();
     std::thread::spawn(move || {
@@ -574,21 +786,34 @@ fn arrived(transfer: u64, from: String, paths: Vec<String>, cx: &mut App) {
             mark_tree(std::path::Path::new(p), &referrer);
         }
     });
-    let Some(first) = paths.first().cloned() else { return };
-    if !toasts_usable() {
+    let Some(first) = paths.first().cloned() else {
+        sync_window(cx);
         return;
-    }
-    let Some(tx) = cx.global::<Ferry>().events.clone() else { return };
-    let name = std::path::Path::new(&first).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let what = if paths.len() == 1 { name } else { format!("{name} {} {}", t!("ve"), crate::i18n::items(paths.len() - 1)) };
-    let title = format!("{from} {}", t!("dosya gönderdi"));
-    let lines = [what.as_str(), t!("Görmek için tıklayın")];
-    let toast = rf_win::toast_post::Toast { tag: &format!("got-{transfer}"), title: &title, lines: &lines, launch: &format!("ferry:open:{first}"), buttons: &[], stays: false };
-    if let Err(e) = rf_win::toast_post::show(crate::installer::APP_ID, &toast, move |arg| {
-        let _ = tx.unbounded_send(Ev::Toast(arg));
-    }) {
-        log::info!("ferry: no toast for an arrival: {e}");
-    }
+    };
+    let (summary, folder_label) = arrival_summary(&paths);
+    let id = {
+        let f = cx.global_mut::<Ferry>();
+        f.next_arrival += 1;
+        let id = f.next_arrival;
+        f.arrivals.push(ArrivalNotice {
+            id,
+            from_name: from,
+            summary,
+            folder_label,
+            first_path: first,
+        });
+        if f.arrivals.len() > 5 {
+            f.arrivals.remove(0);
+        }
+        id
+    };
+    chime(cx);
+    sync_window(cx);
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(ARRIVAL_LIFE).await;
+        cx.update(|cx| dismiss_arrival(id, cx));
+    })
+    .detach();
 }
 
 /// Marks a received file, or every file in a received folder (links are not followed).
@@ -607,10 +832,10 @@ fn mark_tree(path: &std::path::Path, from: &str) {
     }
 }
 
-/// The question window: open while a question is asked in it (not in a toast), closed when none is, redrawn when they change.
+/// The bottom-right Ferry HUD window: open while any question, active receive, or arrival notice is pending.
 fn sync_window(cx: &mut App) {
     let Some(f) = cx.try_global::<Ferry>() else { return };
-    let empty = f.questions.iter().all(|q| f.in_toast.contains(&q.key()));
+    let empty = pick_popup_card(f).is_none();
     let window = f.window;
     // (an answer comes from a click IN the window, while the window is busy and cannot be updated: the update failed, the handle
     // was dropped all the same, and the empty window stayed on the screen with nothing to close it, issue 394; so it is done next)
@@ -692,13 +917,9 @@ impl QuestionView {
 impl Render for QuestionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
-        // (the questions asked in a toast are not asked here too)
-        let questions: Vec<Question> = cx
-            .try_global::<Ferry>()
-            .map(|f| f.questions.iter().filter(|q| !f.in_toast.contains(&q.key())).cloned().collect())
-            .unwrap_or_default();
-        let Some(q) = questions.first().cloned() else {
-            // nothing left to ask: the window goes, whatever lost it (it stayed on the screen, empty, issue 394)
+        let next = cx.try_global::<Ferry>().and_then(pick_popup_card);
+        let Some((card, waiting)) = next else {
+            // nothing left to show: the window goes, whatever lost it (it stayed on the screen, empty, issue 394)
             let me = window.window_handle().window_id();
             if cx.try_global::<Ferry>().is_some_and(|f| f.window.is_some_and(|w| w.window_id() == me)) {
                 cx.global_mut::<Ferry>().window = None;
@@ -706,52 +927,165 @@ impl Render for QuestionView {
             window.remove_window();
             return div().into_any_element();
         };
-        let waiting = questions.len() - 1;
-        let (title, lines, code, no, yes) = texts(&q);
-        let (qn, qy, qx) = (q.clone(), q.clone(), q);
         // over glass a wash, or the plain fill until the glass runs (never a see-through window with nothing behind it)
         // (a solid popup material: the window is opaque, so the panel paints its own card)
         let opaque = cx.global::<Settings>().menu_material.for_panel(false, false, crate::settings::materials_available()).is_some_and(|(_, _, o)| o);
         let fill = if opaque { Some(p.card_bg) } else { self.glass.as_ref().map(|g| crate::glass_watch::panel_fill(p.dark, g.fallback())).or_else(|| crate::theme::popup_fill(&p)) };
-        let content = v_flex()
-            .w_full()
-            .p_4()
-            .gap_1()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(Icon::new(L::Send).size(px(16.)).text_color(p.accent))
-                    .child(div().text_xs().text_color(p.text_secondary).child("Ferry"))
-                    .children((waiting > 0).then(|| div().ml_auto().text_xs().text_color(p.text_secondary).child(format!("+{waiting}"))))
-                    // (it can always be closed: as its "no", issue 394)
+
+        let content = match card {
+            PopupCard::Question(q) => {
+                let (title, lines, code, no, yes) = texts(&q);
+                let (qn, qy, qx) = (q.clone(), q.clone(), q);
+                v_flex()
+                    .w_full()
+                    .p_4()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Icon::new(L::Send).size(px(16.)).text_color(p.accent))
+                            .child(div().text_xs().text_color(p.text_secondary).child("Ferry"))
+                            .children((waiting > 0).then(|| div().ml_auto().text_xs().text_color(p.text_secondary).child(format!("+{waiting}"))))
+                            // (it can always be closed: as its "no", issue 394)
+                            .child(
+                                div()
+                                    .id("ferry-close")
+                                    .when(waiting == 0, |d| d.ml_auto())
+                                    .size(px(24.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(crate::theme::RADIUS_SM)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.hover))
+                                    .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Kapat")).build(w, cx))
+                                    .child(Icon::new(L::X).size(px(14.)).text_color(p.text_secondary))
+                                    .on_click(move |_, _, cx| answer(&qx, false, cx)),
+                            ),
+                    )
+                    .child(div().mt_1().text_sm().font_weight(FontWeight::SEMIBOLD).whitespace_normal().child(title))
+                    .children(lines.into_iter().map(|line| div().text_xs().text_color(p.text_secondary).whitespace_normal().child(line)))
+                    .children(code.map(|c| div().mt_1().text_2xl().font_weight(FontWeight::BOLD).child(c)))
+                    .child(
+                        h_flex()
+                            .mt_3()
+                            .gap_2()
+                            .justify_end()
+                            .child(crate::settings_view::button("ferry-no", &p, no, move |_, cx| answer(&qn, false, cx)))
+                            .child(primary("ferry-yes", &p, yes, move |_, cx| answer(&qy, true, cx))),
+                    )
+            }
+            PopupCard::Receiving(rx) => {
+                let pct = progress_percent(rx.done, rx.total);
+                let transfer = rx.transfer;
+                let title = format!("{} {}", rx.from_name, t!("dosya gönderiyor"));
+                let progress_line = if rx.total > 0 {
+                    format!(
+                        "{} · {} / {} ({}%)",
+                        rx.summary,
+                        rf_core::format::size(rx.done.min(rx.total)),
+                        rf_core::format::size(rx.total),
+                        pct.unwrap_or(0)
+                    )
+                } else {
+                    rx.summary.clone()
+                };
+                let bar_frac = pct.map_or(0.15_f32, |v| (v as f32 / 100.0).clamp(0.02, 1.0));
+                v_flex()
+                    .w_full()
+                    .p_4()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Icon::new(L::Download).size(px(16.)).text_color(p.accent))
+                            .child(div().text_xs().text_color(p.text_secondary).child("Ferry"))
+                            .children((waiting > 0).then(|| div().ml_auto().text_xs().text_color(p.text_secondary).child(format!("+{waiting}"))))
+                            .child(
+                                div()
+                                    .id("ferry-rx-cancel-x")
+                                    .when(waiting == 0, |d| d.ml_auto())
+                                    .size(px(24.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(crate::theme::RADIUS_SM)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.hover))
+                                    .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("İptal")).build(w, cx))
+                                    .child(Icon::new(L::X).size(px(14.)).text_color(p.text_secondary))
+                                    .on_click(move |_, _, cx| cancel_receive(transfer, cx)),
+                            ),
+                    )
+                    .child(div().mt_1().text_sm().font_weight(FontWeight::SEMIBOLD).whitespace_normal().child(title))
+                    .child(div().text_xs().text_color(p.text_secondary).whitespace_normal().child(progress_line))
                     .child(
                         div()
-                            .id("ferry-close")
-                            .when(waiting == 0, |d| d.ml_auto())
-                            .size(px(24.))
-                            .flex()
+                            .mt_2()
+                            .w_full()
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(p.hover)
+                            .overflow_hidden()
+                            .child(div().h_full().w(relative(bar_frac)).rounded_full().bg(p.accent)),
+                    )
+                    .child(
+                        h_flex()
+                            .mt_3()
+                            .gap_2()
+                            .justify_end()
+                            .child(crate::settings_view::button("ferry-rx-cancel", &p, t!("İptal"), move |_, cx| cancel_receive(transfer, cx))),
+                    )
+            }
+            PopupCard::Arrived(arr) => {
+                let id = arr.id;
+                let path = arr.first_path.clone();
+                let title = format!("{} {}", arr.from_name, t!("dosya gönderdi"));
+                let ok_color: Hsla = if p.dark { rgb(0x6ccb5f).into() } else { rgb(0x0f7b0f).into() };
+                v_flex()
+                    .w_full()
+                    .p_4()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .gap_2()
                             .items_center()
-                            .justify_center()
-                            .rounded(crate::theme::RADIUS_SM)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(p.hover))
-                            .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Kapat")).build(w, cx))
-                            .child(Icon::new(L::X).size(px(14.)).text_color(p.text_secondary))
-                            .on_click(move |_, _, cx| answer(&qx, false, cx)),
-                    ),
-            )
-            .child(div().mt_1().text_sm().font_weight(FontWeight::SEMIBOLD).whitespace_normal().child(title))
-            .children(lines.into_iter().map(|line| div().text_xs().text_color(p.text_secondary).whitespace_normal().child(line)))
-            .children(code.map(|c| div().mt_1().text_2xl().font_weight(FontWeight::BOLD).child(c)))
-            .child(
-                h_flex()
-                    .mt_3()
-                    .gap_2()
-                    .justify_end()
-                    .child(crate::settings_view::button("ferry-no", &p, no, move |_, cx| answer(&qn, false, cx)))
-                    .child(primary("ferry-yes", &p, yes, move |_, cx| answer(&qy, true, cx))),
-            );
+                            .child(Icon::new(L::CircleCheck).size(px(16.)).text_color(ok_color))
+                            .child(div().text_xs().text_color(p.text_secondary).child("Ferry"))
+                            .children((waiting > 0).then(|| div().ml_auto().text_xs().text_color(p.text_secondary).child(format!("+{waiting}"))))
+                            .child(
+                                div()
+                                    .id("ferry-arr-close-x")
+                                    .when(waiting == 0, |d| d.ml_auto())
+                                    .size(px(24.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(crate::theme::RADIUS_SM)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.hover))
+                                    .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Kapat")).build(w, cx))
+                                    .child(Icon::new(L::X).size(px(14.)).text_color(p.text_secondary))
+                                    .on_click(move |_, _, cx| dismiss_arrival(id, cx)),
+                            ),
+                    )
+                    .child(div().mt_1().text_sm().font_weight(FontWeight::SEMIBOLD).whitespace_normal().child(title))
+                    .child(div().text_xs().text_color(p.text).whitespace_normal().child(arr.summary))
+                    .when(!arr.folder_label.is_empty(), |d| {
+                        d.child(div().text_xs().text_color(p.text_secondary).whitespace_normal().child(arr.folder_label))
+                    })
+                    .child(
+                        h_flex()
+                            .mt_3()
+                            .gap_2()
+                            .justify_end()
+                            .child(crate::settings_view::button("ferry-arr-close", &p, t!("Kapat"), move |_, cx| dismiss_arrival(id, cx)))
+                            .child(primary("ferry-arr-open", &p, t!("Klasörde göster"), move |_, cx| open_arrival(id, path.clone(), cx))),
+                    )
+            }
+        };
         // the window is as tall as what it says, growing upwards (its bottom stays above the taskbar)
         let vh = window.viewport_size().height;
         div()
@@ -808,12 +1142,14 @@ fn primary(id: &'static str, p: &Palette, label: &str, run: impl Fn(&mut Window,
 /// The "Send with Ferry" submenu for `paths`: the devices seen now (the trusted ones first), and the way to the settings.
 pub(crate) fn menu_items(paths: &[PathBuf], cx: &App) -> Vec<Item> {
     let peers = cx.try_global::<Ferry>().map(|f| f.peers.clone()).unwrap_or_default();
+    let aliases = cx.try_global::<Settings>().map(|s| &s.ferry_peer_aliases);
     let mut v: Vec<Item> = peers
         .into_iter()
         .map(|peer| {
             let paths = paths.to_vec();
+            let label = aliases.map(|a| peer_display_name(&peer.id, &peer.name, a)).unwrap_or_else(|| peer.name.clone());
             let icon = MenuIcon::Lucide(if peer.trusted { L::ShieldCheck } else { L::Monitor });
-            Item::action(peer.name.clone(), icon, move |_, cx| send(&peer, paths.clone(), cx))
+            Item::action(label, icon, move |_, cx| send(&peer, paths.clone(), cx))
         })
         .collect();
     if v.is_empty() {
@@ -831,9 +1167,10 @@ pub(crate) fn open_settings(cx: &mut App) {
 
 fn send(peer: &Peer, paths: Vec<PathBuf>, cx: &mut App) {
     let Some(n) = cx.global::<Ferry>().nearby.clone() else { return };
+    let shown = display_name_for(&peer.id, &peer.name, cx);
     match n.send(peer.id.clone(), paths.iter().map(|p| p.to_string_lossy().into_owned()).collect()) {
-        Ok(transfer) => track(cx, transfer, format!("{}: {}", t!("Ferry ile gönderiliyor"), peer.name), None),
-        Err(e) => log::warn!("ferry: cannot send to {}: {e}", peer.name),
+        Ok(transfer) => track(cx, transfer, format!("{}: {}", t!("Ferry ile gönderiliyor"), shown), None),
+        Err(e) => log::warn!("ferry: cannot send to {}: {e}", shown),
     }
 }
 
@@ -962,7 +1299,12 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     }
     for (i, peer) in peers.iter().enumerate() {
         let (measuring, last) = cx.try_global::<Ferry>().map(|f| (f.measuring.contains(&peer.id), f.speeds.get(&peer.id).cloned())).unwrap_or_default();
+        let shown = peer_display_name(&peer.id, &peer.name, &s.ferry_peer_aliases);
+        let aliased = shown != peer.name;
         let mut desc = os_name(&peer.os).to_string();
+        if aliased {
+            desc = format!("{} · {desc}", peer.name);
+        }
         if peer.trusted {
             desc = format!("{desc} · {}", t!("Güvenilir"));
         }
@@ -973,33 +1315,47 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         let control = h_flex()
             .gap_2()
             .child(button(("ferry-speed", i), p, if measuring { t!("Ölçülüyor…") } else { t!("Hızı ölç") }, move |_, cx| measure(id.clone(), cx)))
+            .children(peer.trusted.then(|| {
+                let id = peer.id.clone();
+                let orig = peer.name.clone();
+                button(("ferry-peer-rename", i), p, t!("Takma ad…"), move |window, cx| prompt_rename_peer(id.clone(), orig.clone(), window, cx))
+            }))
             .children((!peer.trusted).then(|| {
                 let id = peer.id.clone();
                 button(("ferry-pair", i), p, t!("Eşleştir"), move |_, cx| pair(id.clone(), cx))
             }))
             .into_any_element();
-        v.push(card(p, if peer.trusted { L::ShieldCheck } else { L::Monitor }, &peer.name, Some(desc.as_str()), control));
+        v.push(card(p, if peer.trusted { L::ShieldCheck } else { L::Monitor }, &shown, Some(desc.as_str()), control));
     }
 
     let trusted = nearby.map(|n| n.trusted()).unwrap_or_default();
     if !trusted.is_empty() {
         v.push(section(p, t!("Güvenilir cihazlar")));
         for (i, peer) in trusted.iter().enumerate() {
-            let id = peer.id.clone();
-            v.push(card(
-                p,
-                L::ShieldCheck,
-                &peer.name,
-                None,
-                button(("ferry-forget", i), p, t!("Unut"), move |_, cx| {
+            let shown = peer_display_name(&peer.id, &peer.name, &s.ferry_peer_aliases);
+            let aliased = shown != peer.name;
+            let rename_id = peer.id.clone();
+            let orig_name = peer.name.clone();
+            let forget_id = peer.id.clone();
+            let controls = h_flex()
+                .gap_2()
+                .child(button(("ferry-rename", i), p, t!("Takma ad…"), move |window, cx| {
+                    prompt_rename_peer(rename_id.clone(), orig_name.clone(), window, cx);
+                }))
+                .child(button(("ferry-forget", i), p, t!("Unut"), move |_, cx| {
                     if let Some(n) = cx.global::<Ferry>().nearby.clone()
-                        && let Err(e) = n.forget(id.clone())
+                        && let Err(e) = n.forget(forget_id.clone())
                     {
                         log::warn!("ferry: cannot forget a device: {e}");
                     }
+                    let id = forget_id.clone();
+                    settings::update(cx, |s| {
+                        s.ferry_peer_aliases.remove(&id);
+                    });
                     cx.refresh_windows();
-                }),
-            ));
+                }))
+                .into_any_element();
+            v.push(card(p, L::ShieldCheck, &shown, aliased.then_some(peer.name.as_str()), controls));
         }
     }
     v
@@ -1194,5 +1550,57 @@ mod tests {
             assert_ne!(failure_text(Some(reason)), reason, "{reason}");
         }
         assert_eq!(failure_text(Some("something new")), "something new");
+    }
+
+    #[test]
+    fn receiver_hud_progress_and_card_priority() {
+        use super::{ActiveReceive, ArrivalNotice, Ferry, PopupCard, arrival_summary, pick_popup_card, progress_percent};
+        assert_eq!(progress_percent(0, 0), None);
+        assert_eq!(progress_percent(500, 1000), Some(50));
+        assert_eq!(progress_percent(1500, 1000), Some(100));
+
+        let (what, folder) = arrival_summary(&[r"C:\Users\me\Downloads\clip.mp4".into()]);
+        assert_eq!(what, "clip.mp4");
+        assert_eq!(folder, r"C:\Users\me\Downloads");
+
+        let mut f = Ferry::default();
+        assert!(pick_popup_card(&f).is_none());
+
+        f.arrivals.push(ArrivalNotice {
+            id: 1,
+            from_name: "Laptop".into(),
+            summary: "clip.mp4".into(),
+            folder_label: r"C:\Downloads".into(),
+            first_path: r"C:\Downloads\clip.mp4".into(),
+        });
+        assert!(matches!(pick_popup_card(&f), Some((PopupCard::Arrived(_), 0))));
+
+        f.active_receives.push(ActiveReceive {
+            transfer: 42,
+            from_name: "Laptop".into(),
+            summary: "big.zip".into(),
+            done: 50,
+            total: 100,
+            last_draw: std::time::Instant::now(),
+        });
+        assert!(matches!(pick_popup_card(&f), Some((PopupCard::Receiving(_), 1))));
+
+        f.questions.push(Question::Offer(offer(false, &["a.txt"])));
+        assert!(matches!(pick_popup_card(&f), Some((PopupCard::Question(_), 2))));
+    }
+
+    #[test]
+    fn peer_aliases_override_name_and_blank_restores_original() {
+        use super::{peer_display_name, set_peer_alias};
+        let mut aliases = std::collections::BTreeMap::new();
+        assert_eq!(peer_display_name("dev-1", "DESKTOP-XYZ", &aliases), "DESKTOP-XYZ");
+
+        set_peer_alias(&mut aliases, "dev-1", "  办公室电脑  ");
+        assert_eq!(peer_display_name("dev-1", "DESKTOP-XYZ", &aliases), "办公室电脑");
+        assert_eq!(peer_display_name("dev-2", "MacBook", &aliases), "MacBook");
+
+        set_peer_alias(&mut aliases, "dev-1", "   ");
+        assert!(!aliases.contains_key("dev-1"));
+        assert_eq!(peer_display_name("dev-1", "DESKTOP-XYZ", &aliases), "DESKTOP-XYZ");
     }
 }

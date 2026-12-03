@@ -994,11 +994,17 @@ pub(crate) fn trigger_launch(action: crate::settings::LaunchAction, folder: &str
                     ws.update(cx, |w, cx| w.open_tab_selecting(loc, None, window, cx));
                 }
                 let hwnd = crate::look::window::hwnd_of(window);
-                if hwnd == 0
-                    || rf_win::switcher::activate::activate(&mut rf_win::switcher::activate::Win32Ops, hwnd)
-                        == rf_win::switcher::activate::Outcome::Gone
-                {
+                if hwnd == 0 {
                     window.activate_window();
+                } else {
+                    if rf_win::window::is_minimized(hwnd) {
+                        rf_win::window::restore(hwnd);
+                    }
+                    match rf_win::switcher::activate::activate(&mut rf_win::switcher::activate::Win32Ops, hwnd) {
+                        rf_win::switcher::activate::Outcome::Done => {}
+                        rf_win::switcher::activate::Outcome::Flashed => rf_win::window::bring_to_front(hwnd),
+                        rf_win::switcher::activate::Outcome::Gone => window.activate_window(),
+                    }
                 }
             })
             .is_ok()
@@ -1021,7 +1027,18 @@ pub(crate) fn trigger_launch(action: crate::settings::LaunchAction, folder: &str
         }
     }
     let start = trigger_window_start(folder, has_browser_window(cx));
-    crate::open_main_window_in_front(start, cx).is_some()
+    let outcome = crate::open_main_window_in_front(start, cx);
+    if outcome == Some(rf_win::switcher::activate::Outcome::Flashed) {
+        if let Some((handle, _)) = cx.try_global::<OpenWorkspaces>().and_then(|g| g.0.last().cloned()) {
+            let _ = handle.update(cx, |_, window, _| {
+                let hwnd = crate::look::window::hwnd_of(window);
+                if hwnd != 0 {
+                    rf_win::window::bring_to_front(hwnd);
+                }
+            });
+        }
+    }
+    outcome.is_some()
 }
 
 /// Puts a search at the front of the remembered ones (once, whatever its case; ten are kept).
@@ -7006,8 +7023,8 @@ impl Render for Workspace {
                 .child(action("star-yes", t!("Yıldız ver"), true))
                 .child(action("star-no", t!("Bir daha gösterme"), false))
         });
-        // now and then, a note from the author; its message changes each time it is answered
-        let donate_strip = (self.picker.is_none() && crate::installer::donate_due(cx.global::<crate::settings::Settings>())).then(|| {
+        // Coffee donation reminder strip disabled in this build.
+        let donate_strip = (false && self.picker.is_none() && crate::installer::donate_due(cx.global::<crate::settings::Settings>())).then(|| {
             let s = cx.global::<crate::settings::Settings>();
             let all = crate::donate::messages(s.starts);
             let message = all[s.donate_seen as usize % all.len()].clone();

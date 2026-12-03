@@ -849,6 +849,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Sekme açılırken ve kapanırken kısa geçişler. Hiçbir işi geciktirmez.", "Short transitions when tabs open and close. Never delays anything."),
     ("Windows ayarına uy", "Follow Windows"),
     ("Mica masaüstü renginden ton alır; Mica Alt daha renklidir.", "Mica takes a tint from the desktop color; Mica Alt is more colorful."),
+    ("Klasör geçişinde yumuşak belirme", "Fade in when changing folders"),
+    ("Başka bir klasöre ya da sayfaya geçince içerik kısa bir solma ile belirir. Animasyonlar kapalıysa (ya da Windows'ta animasyon efektleri kapalıysa) olmaz; listelemeyi hiç geciktirmez.", "When another folder or page opens, its contents fade in briefly. Not with animations off (or Windows' animation effects off); never delays the listing."),
     ("Akrilik", "Acrylic"),
     ("Düz", "Solid"),
     ("Son kullanılanlarda rustyfiles menüsü", "rustyfiles' menu on Recent items"),
@@ -2630,4 +2632,7 @@ pub const EN: &[(&str, &str)] = &[
     ("İki yönlü eşitle", "Two-way sync"),
     ("İçerik (SHA-256)", "Content (SHA-256)"),
     ("Şimdi", "Now"),
+    ("Takma ad…", "Nickname…"),
+    ("Cihaz takma adı", "Device nickname"),
+    ("Yalnız bu bilgisayarda görünür. Boş bırakırsanız cihazın kendi adı kullanılır.", "Shown only on this PC. Leave blank to use the device's own name."),
 ];

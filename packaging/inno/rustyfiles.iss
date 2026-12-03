@@ -3,7 +3,7 @@
 ; automatic process shutdown, system integration tasks, and full registry cleanup on uninstall.
 
 #define MyAppName "rustyfiles"
-#define MyAppVersion "1.0.7"
+#define MyAppVersion "1.0.8"
 #define MyAppPublisher "rustyfiles"
 #define MyAppExeName "rustyfiles.exe"
 
@@ -59,7 +59,7 @@ Source: "..\..\target\release\rustyfiles_dialog.dll"; DestDir: "{app}"; Flags: i
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; AppUserModelID: "velopack.rustyfiles"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Registry]

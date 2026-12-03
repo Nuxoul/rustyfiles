@@ -862,6 +862,15 @@ pub struct FolderView {
     /// Bumped on every navigation; a late watcher for an old folder is discarded.
     watch_gen: u64,
     load_started: Instant,
+    /// The folder fade (Settings → Appearance → "Klasör geçişinde yumuşak belirme"): armed when another location opens, it waits
+    /// for that location's first entries; then the moment the fade began. See [`FolderView::fade_opacity`].
+    fade_armed: bool,
+    fade_from: Option<Instant>,
+    /// The fade's opacity for the frame being drawn (1: no fade), worked out once at the top of `render` and given to the list's
+    /// items only, so that the header and the pane's background never blink (see `render_details`).
+    fade_now: f32,
+    /// When this pane last went to another location: a new one within FADE_QUIET of it opens without the fade.
+    last_nav: Option<Instant>,
     _load_task: Option<Task<()>>,
     scroll: UniformListScrollHandle,
     // Inactive tabs leave the element tree, but their settings scroll position lives with the pane.
@@ -1166,6 +1175,10 @@ impl FolderView {
             generation: 0,
             watch_gen: 0,
             load_started: Instant::now(),
+            fade_armed: false,
+            fade_from: None,
+            fade_now: 1.0,
+            last_nav: None,
             _load_task: None,
             scroll: UniformListScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
@@ -1274,8 +1287,46 @@ impl FolderView {
     fn finish_location_change(&mut self, from: Location, to: Location, cx: &mut Context<Self>) {
         self.ghost_trail = crate::tab_extras::update_ghost_trail(self.ghost_trail.take(), &from, &to);
         if from != to {
+            self.arm_fade(cx);
             cx.emit(FolderEvent::Navigated { from, to });
         }
+    }
+
+    /// Another location opened in this pane: its contents fade in once they are there (or once the slow-listing placeholder
+    /// shows). Off with the setting, with animations off (or Windows' animation effects, under "Windows ayarına uy"), in the
+    /// columns layout, where opening a folder adds a column and the columns that stay must not flash, and when the user is
+    /// moving fast: within FADE_QUIET of the last change of location the new one is shown at once (a fade at every step of a
+    /// quick walk through folders tired the eyes), and a fade still running is ended.
+    fn arm_fade(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let calm = fade_calm(self.last_nav, now);
+        self.last_nav = Some(now);
+        self.fade_armed = calm
+            && self.view_mode != ViewMode::Columns
+            && cx.global::<crate::settings::Settings>().folder_fade
+            && crate::settings::animations();
+        self.fade_from = None;
+    }
+
+    /// The opacity the new location's items are drawn with in this frame: FADE_FROM while an armed fade waits for the first
+    /// entries (at most until SLOW_LOAD, when the placeholder shows), then up to 1 over FOLDER_FADE. Only drawing waits: the
+    /// listing, the selection and the keyboard work as without the fade. Asks for the next frame while the fade runs.
+    fn fade_opacity(&mut self, window: &mut Window) -> f32 {
+        if self.fade_armed {
+            if self.loading && self.entries.is_empty() && self.error.is_none() && self.load_started.elapsed() < SLOW_LOAD {
+                return FADE_FROM;
+            }
+            self.fade_armed = false;
+            self.fade_from = Some(Instant::now());
+        }
+        let Some(from) = self.fade_from else { return 1.0 };
+        let t = from.elapsed().as_secs_f32() / FOLDER_FADE.as_secs_f32();
+        if t >= 1.0 {
+            self.fade_from = None;
+            return 1.0;
+        }
+        window.request_animation_frame();
+        fade_curve(t)
     }
 
     pub fn set_flat_mode(&mut self, mode: flat::FlatViewMode, cx: &mut Context<Self>) {
@@ -3988,6 +4039,7 @@ impl FolderView {
             .flex_1()
             .min_h_0()
             .overflow_x_scroll()
+            .opacity(self.fade_now)
             .track_scroll(&base)
             // the wheel's turn up and down moves the columns sideways, as in Explorer's List
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
@@ -6996,6 +7048,7 @@ impl FolderView {
             let rows = if self.grid_grouped() { self.grid_units_now().0.len() } else { count.div_ceil(cols) };
             list_body = true;
             uniform_list("grid", rows, cx.processor(|this, range, window, cx| this.render_grid_rows(range, window, cx)))
+                .opacity(self.fade_now)
                 .track_scroll(&self.scroll)
                 .flex_1()
                 .py_2()
@@ -7005,6 +7058,7 @@ impl FolderView {
             let n_rows = if self.grouped() { self.rows.len() } else { count };
             list_body = true;
             uniform_list("rows", n_rows, cx.processor(|this, range, window, cx| this.render_rows(range, window, cx)))
+                .opacity(self.fade_now)
                 .track_scroll(&self.scroll)
                 .flex_1()
                 .py_1()
@@ -8314,6 +8368,63 @@ const DEFAULT_ROW_SIZE: u8 = 1;
 
 const SLOW_LOAD: std::time::Duration = std::time::Duration::from_millis(400);
 
+/// How long a folder's contents take to fade in after another location opened (see [`FolderView::fade_opacity`]): short, a light
+/// settle rather than a show.
+const FOLDER_FADE: std::time::Duration = std::time::Duration::from_millis(180);
+
+/// Where the fade starts: the new items come in mostly there already, so the change of light is small (from 0, and then from
+/// 0.35, it was a flash or a pulse that tired the eyes when seen often).
+const FADE_FROM: f32 = 0.6;
+
+/// A change of location this soon after the last one opens without the fade: walking quickly through folders (double clicks,
+/// Back / Up held or repeated) shows each at once.
+const FADE_QUIET: std::time::Duration = std::time::Duration::from_millis(1200);
+
+/// Whether a change of location at `now` may fade: not within [`FADE_QUIET`] of the last one (`last`).
+fn fade_calm(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= FADE_QUIET)
+}
+
+/// The folder fade's opacity at `t` in 0..=1: from [`FADE_FROM`] to 1 along an ease-in-out sine, soft at both ends.
+fn fade_curve(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let eased = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+    FADE_FROM + (1.0 - FADE_FROM) * eased
+}
+
+#[cfg(test)]
+mod fade_calm_tests {
+    use super::{FADE_QUIET, fade_calm};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_quick_walk_does_not_fade_a_calm_step_does() {
+        let t0 = Instant::now();
+        assert!(fade_calm(None, t0), "the first change of location fades");
+        assert!(!fade_calm(Some(t0), t0 + Duration::from_millis(300)), "one soon after the last does not");
+        assert!(fade_calm(Some(t0), t0 + FADE_QUIET), "one a while later fades again");
+    }
+}
+
+#[cfg(test)]
+mod fade_tests {
+    use super::{FADE_FROM, fade_curve};
+
+    #[test]
+    fn starts_partly_there_ends_whole_and_never_dips() {
+        assert!((fade_curve(0.0) - FADE_FROM).abs() < 1e-6);
+        assert!((fade_curve(1.0) - 1.0).abs() < 1e-6);
+        let mut last = fade_curve(0.0);
+        for i in 1..=100 {
+            let o = fade_curve(i as f32 / 100.0);
+            assert!(o >= last, "the fade went back at {i}%");
+            last = o;
+        }
+        // (soft at the start: the first tenth of the time adds only a little light)
+        assert!(fade_curve(0.1) - FADE_FROM < 0.05);
+    }
+}
+
 fn empty_state(p: &Palette, icon: L, title: String, sub: &'static str) -> impl IntoElement {
     v_flex()
         .flex_1()
@@ -8466,6 +8577,9 @@ impl Render for FolderView {
         if self.view_mode == ViewMode::Details {
             self.refresh_auto_cols(window, cx);
         }
+        // (the folder fade: the list's items take it in `render_details`; the other pages below fade whole)
+        let fade = self.fade_opacity(window);
+        self.fade_now = fade;
         let content = match self.location() {
             Location::Home => self.render_home(&p, window, cx),
             Location::Settings => crate::settings_view::render(&p, window, cx, self.lens_owner, &self.settings_scroll),
@@ -8517,6 +8631,8 @@ impl Render for FolderView {
             }
             _ => self.render_details(&p, window, cx),
         };
+        let page = matches!(self.location(), Location::Home | Location::Settings | Location::DiskUsage(_) | Location::Downloads | Location::RecycleBin);
+        let content = if page && fade < 1.0 { div().size_full().opacity(fade).child(content).into_any_element() } else { content };
         div()
             .id("folder-view")
             .key_context(FOLDER_CTX)

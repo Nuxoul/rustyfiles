@@ -332,7 +332,7 @@ fn show_ex(
     cx: &mut App,
 ) -> Entity<MenuView> {
     if host(cx).is_some() {
-        close(window, cx);
+        close_ex(window, cx, false);
     }
     let material = cx.global::<crate::settings::Settings>().menu_material;
     let auto_liquid = auto_liquid.unwrap_or_else(|| crate::glass::liquid(crate::look::window::hwnd_of(window)));
@@ -457,7 +457,7 @@ fn watch_orphan(view: Entity<MenuView>, cx: &mut App) {
                     });
                 if geo::menu_orphaned(outside, front_is_ours(), opened.elapsed().as_millis() as u64) {
                     log::info!("menu: put away by its watch (it was not the window in front)");
-                    let _ = h.main.update(cx, |_, window, cx| close(window, cx));
+                    let _ = h.main.update(cx, |_, window, cx| close_ex(window, cx, false));
                     return false;
                 }
                 true
@@ -470,9 +470,24 @@ fn watch_orphan(view: Entity<MenuView>, cx: &mut App) {
     .detach();
 }
 
-/// Closes the open menu (if any) and gives focus back. `window` is the window whose handler
-/// asks (the app window, or one of the menu's own popups).
+/// Whether closing a popup menu should return OS focus to the owner window (`main`).
+///
+/// Only true when the close was explicit inside the menu (e.g. Escape), no replacement menu opened
+/// meanwhile (issue 203), and our process still owns the foreground. When the user clicked outside
+/// the app window (desktop, taskbar, or another app), re-activating `main` triggers GPUI's
+/// `activate_window()` (`set_window_placement` + synthetic Alt + `SetForegroundWindow`), causing
+/// the app window to visibly flash or steal focus back.
+fn should_reactivate_on_close(reactivate: bool, menu_reopened: bool, foreground_is_ours: bool) -> bool {
+    reactivate && !menu_reopened && foreground_is_ours
+}
+
+/// Closes the open menu (if any) and returns focus to its owner window when our process is still in front.
+/// `window` is the window whose handler asks (the app window, or one of the menu's own popups).
 pub fn close(window: &mut Window, cx: &mut App) {
+    close_ex(window, cx, true);
+}
+
+fn close_ex(window: &mut Window, cx: &mut App, reactivate: bool) {
     let Some(h) = host(cx) else { return };
     cx.set_global(Host(None));
     if !h.popup {
@@ -486,6 +501,28 @@ pub fn close(window: &mut Window, cx: &mut App) {
     let wins: Vec<AnyWindowHandle> = h.wins.borrow().iter().map(|w| w.0).collect();
     // after the current update: a window can't be removed while it is the one being updated
     cx.defer(move |cx| {
+        // Check foreground ownership BEFORE destroying the popup: if the user pressed Escape, our
+        // popup is still the foreground window (`true`); if the user clicked outside the app window,
+        // another process already owns the foreground (`false`).
+        let fg_ours = front_is_ours();
+        // Activate `main` via plain `SetForegroundWindow` (not GPUI's `activate_window()`, which
+        // re-applies window placement and injects fake Alt key events) BEFORE destroying the popup
+        // so Windows never bounces focus to an unrelated window underneath.
+        let want_reactivate = should_reactivate_on_close(reactivate, host(cx).is_some(), fg_ours);
+        if want_reactivate {
+            let _ = h.main.update(cx, |_, window, _| {
+                let hwnd = crate::look::window::hwnd_of(window);
+                if hwnd != 0 {
+                    // SAFETY: our process already owns the foreground; plain SetForegroundWindow
+                    // transfers activation to our own owner window with zero placement/Alt flicker.
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(
+                            windows::Win32::Foundation::HWND(hwnd as *mut _),
+                        );
+                    }
+                }
+            });
+        }
         for w in wins {
             let _ = w.update(cx, |_, window, _| window.remove_window());
         }
@@ -495,9 +532,12 @@ pub fn close(window: &mut Window, cx: &mut App) {
         if host(cx).is_some() {
             return;
         }
+        let main_is_active = want_reactivate || cx.active_window() == Some(h.main);
         let _ = h.main.update(cx, |_, window, cx| {
-            window.activate_window();
-            if let Some(f) = &h.restore {
+            if main_is_active
+                && (want_reactivate || window.focused(cx).is_none())
+                && let Some(f) = &h.restore
+            {
                 window.focus(f, cx);
             }
             window.refresh();
@@ -701,7 +741,7 @@ impl LevelView {
                     let ours: Vec<AnyWindowHandle> = h.wins.borrow().iter().map(|w| w.0).collect();
                     let active = cx.active_window();
                     if active.is_none_or(|a| !ours.contains(&a)) {
-                        let _ = h.main.update(cx, |_, window, cx| close(window, cx));
+                        let _ = h.main.update(cx, |_, window, cx| close_ex(window, cx, false));
                     }
                 });
             }),
@@ -1843,6 +1883,16 @@ mod tests {
         assert_eq!(mnemonic_candidates("g", Some("g"), true, false), [None, None]);
         assert_eq!(mnemonic_candidates("g", Some("g"), false, true), [None, None]);
         assert_eq!(mnemonic_candidates("enter", None, false, false), [None, None]);
+    }
+
+    #[test]
+    fn menu_owner_is_not_reactivated_when_dismissed_by_outside_click() {
+        use super::should_reactivate_on_close;
+        assert!(should_reactivate_on_close(true, false, true), "Escape while menu is foreground returns focus to owner");
+        assert!(!should_reactivate_on_close(false, false, false), "click outside app window must not reactivate or flash owner");
+        assert!(!should_reactivate_on_close(false, false, true), "click inside owner/sibling window does not force reactivation");
+        assert!(!should_reactivate_on_close(true, true, true), "replacement menu opened meanwhile");
+        assert!(!should_reactivate_on_close(true, false, false), "another app already owns foreground");
     }
 
     #[test]

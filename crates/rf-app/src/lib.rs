@@ -1020,7 +1020,7 @@ pub fn main() {
                     "appearance" => settings_view::Page::Appearance,
                     "dock" => settings_view::Page::Dock,
                     "filetypes" => settings_view::Page::FileTypes,
-                    "hypersearch" => settings_view::Page::Search,
+                    "hypersearch" => settings_view::Page::General,
                     "advanced" => settings_view::Page::Advanced,
                     "addons" => settings_view::Page::Addons,
                     "about" => settings_view::Page::About,

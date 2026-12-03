@@ -15941,5 +15941,35 @@
   "key": "Şimdi",
   "tr": "Şimdi",
   "en": "Now"
+ },
+ {
+  "id": "01713b52",
+  "key": "Takma ad…",
+  "tr": "Takma ad…",
+  "en": "Nickname…"
+ },
+ {
+  "id": "9d4d4fc4",
+  "key": "Cihaz takma adı",
+  "tr": "Cihaz takma adı",
+  "en": "Device nickname"
+ },
+ {
+  "id": "17e69d0f",
+  "key": "Yalnız bu bilgisayarda görünür. Boş bırakırsanız cihazın kendi adı kullanılır.",
+  "tr": "Yalnız bu bilgisayarda görünür. Boş bırakırsanız cihazın kendi adı kullanılır.",
+  "en": "Shown only on this PC. Leave blank to use the device's own name."
+ },
+ {
+  "id": "d18f4588",
+  "key": "Klasör geçişinde yumuşak belirme",
+  "tr": "Klasör geçişinde yumuşak belirme",
+  "en": "Fade in when changing folders"
+ },
+ {
+  "id": "2c489692",
+  "key": "Başka bir klasöre ya da sayfaya geçince içerik kısa bir solma ile belirir. Animasyonlar kapalıysa (ya da Windows'ta animasyon efektleri kapalıysa) olmaz; listelemeyi hiç geciktirmez.",
+  "tr": "Başka bir klasöre ya da sayfaya geçince içerik kısa bir solma ile belirir. Animasyonlar kapalıysa (ya da Windows'ta animasyon efektleri kapalıysa) olmaz; listelemeyi hiç geciktirmez.",
+  "en": "When another folder or page opens, its contents fade in briefly. Not with animations off (or Windows' animation effects off); never delays the listing."
  }
 ]
