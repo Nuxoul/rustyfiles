@@ -798,7 +798,7 @@ fn select_in_open_folder(file: &std::path::Path, cx: &mut App) -> bool {
         let name = name.clone();
         if handle
             .update(cx, |_, window, cx| {
-                focus_window_in_front(window);
+                focus_window_in_front(window, cx);
                 ws.update(cx, |w, cx| {
                     w.activate_matching_tab(ix, is_right, window, cx);
                     w.active_tab().update(cx, |v, cx| v.select_now(name, cx));
@@ -1031,26 +1031,31 @@ pub(crate) fn same_folder_location(a: &Location, b: &Location) -> bool {
     }
 }
 
-/// Brings a window to the foreground (restoring from minimized and falling back to `bring_to_front`
-/// whenever Windows refuses a plain foreground request or only flashes the taskbar button).
-fn focus_window_in_front(window: &mut Window) {
+/// Brings a window to the foreground on the next foreground executor turn (avoiding reentrant
+/// GPUI `RefCell already borrowed` errors when Win32 `ShowWindow(SW_RESTORE)` / `SetForegroundWindow`
+/// synchronously dispatches `WM_MOVE` / `WM_SIZE` / `WM_ACTIVATE` while `App` is mutably borrowed).
+fn focus_window_in_front(window: &mut Window, cx: &App) {
     let hwnd = crate::look::window::hwnd_of(window);
     if hwnd == 0 {
         window.activate_window();
         return;
     }
-    if rf_win::window::is_minimized(hwnd) {
-        rf_win::window::restore(hwnd);
-    }
-    match rf_win::switcher::activate::activate(&mut rf_win::switcher::activate::Win32Ops, hwnd) {
-        rf_win::switcher::activate::Outcome::Done => {
-            if !rf_win::window::is_foreground(hwnd) {
-                rf_win::window::bring_to_front(hwnd);
+    cx.foreground_executor()
+        .spawn(async move {
+            if rf_win::window::is_minimized(hwnd) {
+                rf_win::window::restore(hwnd);
             }
-        }
-        rf_win::switcher::activate::Outcome::Flashed => rf_win::window::bring_to_front(hwnd),
-        rf_win::switcher::activate::Outcome::Gone => window.activate_window(),
-    }
+            match rf_win::switcher::activate::activate(&mut rf_win::switcher::activate::Win32Ops, hwnd) {
+                rf_win::switcher::activate::Outcome::Done => {
+                    if !rf_win::window::is_foreground(hwnd) {
+                        rf_win::window::bring_to_front(hwnd);
+                    }
+                }
+                rf_win::switcher::activate::Outcome::Flashed => rf_win::window::bring_to_front(hwnd),
+                rf_win::switcher::activate::Outcome::Gone => {}
+            }
+        })
+        .detach();
 }
 
 /// If `reuse_open_folder_tab` is enabled and any open non-picker window already has `loc` open,
@@ -1074,7 +1079,7 @@ fn activate_existing_folder_in_any_window(loc: &Location, select: Option<&str>, 
         let sel = select.map(str::to_string);
         if handle
             .update(cx, |_, window, cx| {
-                focus_window_in_front(window);
+                focus_window_in_front(window, cx);
                 ws.update(cx, |w, cx| {
                     w.activate_matching_tab(ix, is_right, window, cx);
                     if let Some(name) = sel {
@@ -1179,7 +1184,7 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
                 // In front, as Explorer's window comes: the request comes from another program (Win+E caught by the dock, the
                 // desktop, a download manager, WeChat), so this program is not the one in front and a plain request to come
                 // forward can be refused (issue 379).
-                focus_window_in_front(window);
+                focus_window_in_front(window, cx);
                 ws.update(cx, |w, cx| w.open_tab_selecting(target, sel, window, cx));
             })
             .is_ok();
@@ -1238,7 +1243,7 @@ pub(crate) fn trigger_launch(action: crate::settings::LaunchAction, folder: &str
     let activate_existing = |handle: &AnyWindowHandle, cx: &mut App, open_tab: Option<Location>, ws: Option<Entity<Workspace>>| -> bool {
         handle
             .update(cx, |_, window, cx| {
-                focus_window_in_front(window);
+                focus_window_in_front(window, cx);
                 if let (Some(loc), Some(ws)) = (open_tab, ws) {
                     ws.update(cx, |w, cx| w.open_tab_selecting(loc, None, window, cx));
                 }
@@ -1406,7 +1411,7 @@ impl Workspace {
                     let (loc, select) = parse_launch(&msg);
                     let ok = this
                         .update_in(cx, |ws, window, cx| {
-                            focus_window_in_front(window);
+                            focus_window_in_front(window, cx);
                             ws.open_tab_selecting(loc, select, window, cx);
                         })
                         .is_ok();

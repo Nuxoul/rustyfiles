@@ -102,19 +102,28 @@ fn explorer_entry_for_window(
     windows: &IShellWindows,
     hwnd: HWND,
     preferred_tab: Option<HWND>,
-) -> Option<(IShellBrowser, Option<IWebBrowserApp>)> {
+) -> Option<(Option<IShellBrowser>, Option<IWebBrowserApp>)> {
     let tab = preferred_tab.or_else(|| child(hwnd, "ShellTabWindowClass"));
     let count = unsafe { windows.Count() }.ok()?;
-    let mut fallback = None;
+    let mut fallback: Option<(Option<IShellBrowser>, Option<IWebBrowserApp>)> = None;
+    let target_raw = hwnd.0 as isize;
     for i in 0..count {
         let Ok(disp) = (unsafe { windows.Item(&VARIANT::from(i)) }) else { continue };
-        let Some(b) = browser_of(&disp) else { continue };
-        let Ok(bh) = (unsafe { b.GetWindow() }) else { continue };
-        if Some(bh) == tab {
-            return Some((b, disp.cast::<IWebBrowserApp>().ok()));
+        let wb = disp.cast::<IWebBrowserApp>().ok();
+        let wb_matches = wb.as_ref().and_then(|w| unsafe { w.HWND() }.ok()).is_some_and(|h| h.0 == target_raw);
+        if let Some(b) = browser_of(&disp) {
+            if let Ok(bh) = unsafe { b.GetWindow() } {
+                if Some(bh) == tab {
+                    return Some((Some(b), wb));
+                }
+                if bh == hwnd || unsafe { GetAncestor(bh, GA_ROOT) } == hwnd || wb_matches {
+                    fallback.get_or_insert_with(|| (Some(b), wb));
+                    continue;
+                }
+            }
         }
-        if bh == hwnd || unsafe { GetAncestor(bh, GA_ROOT) } == hwnd {
-            fallback.get_or_insert_with(|| (b, disp.cast::<IWebBrowserApp>().ok()));
+        if wb_matches && fallback.is_none() {
+            fallback = Some((None, wb));
         }
     }
     fallback
@@ -136,7 +145,38 @@ fn explorer_entry_for_tab(windows: &IShellWindows, exact_tab: HWND) -> Option<(I
 }
 
 fn explorer_browser(windows: &IShellWindows, hwnd: HWND) -> Option<IShellBrowser> {
-    explorer_entry_for_window(windows, hwnd, None).map(|(b, _)| b)
+    explorer_entry_for_window(windows, hwnd, None).and_then(|(b, _)| b)
+}
+
+/// Closes every `IWebBrowserApp` registered under a top-level Explorer `CabinetWClass` window via COM `Quit()`.
+/// Returns the number of shell browser entries that accepted `Quit()`. COM must be started on the calling thread.
+pub fn close_explorer_window(cabinet_hwnd: isize) -> usize {
+    let Ok(windows): Result<IShellWindows, _> = (unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) }) else {
+        return 0;
+    };
+    let Ok(count) = (unsafe { windows.Count() }) else {
+        return 0;
+    };
+    let cab = HWND(cabinet_hwnd as *mut _);
+    let mut to_quit = Vec::new();
+    for i in 0..count {
+        let Ok(disp) = (unsafe { windows.Item(&VARIANT::from(i)) }) else { continue };
+        let Ok(wb) = disp.cast::<IWebBrowserApp>() else { continue };
+        let wb_matches = unsafe { wb.HWND() }.ok().is_some_and(|h| h.0 == cabinet_hwnd);
+        let browser_matches = browser_of(&disp)
+            .and_then(|b| unsafe { b.GetWindow() }.ok())
+            .is_some_and(|bh| bh == cab || unsafe { GetAncestor(bh, GA_ROOT) } == cab);
+        if wb_matches || browser_matches {
+            to_quit.push(wb);
+        }
+    }
+    let mut closed = 0usize;
+    for wb in to_quit {
+        if unsafe { wb.Quit() }.is_ok() {
+            closed += 1;
+        }
+    }
+    closed
 }
 
 /// Closes a single Windows 11 Explorer tab (`ShellTabWindowClass`) via `IWebBrowserApp::Quit()`,
@@ -324,7 +364,13 @@ pub fn explorer_probe_window(hwnd: isize, preferred_tab: Option<isize>) -> crate
     let Some((browser, wb)) = explorer_entry_for_window(&windows, HWND(hwnd as *mut _), preferred_tab.map(|t| HWND(t as *mut _))) else {
         return crate::explorer_catch::ExplorerProbe::Pending;
     };
-    probe_entry(&browser, wb.as_ref())
+    match browser {
+        Some(browser) => probe_entry(&browser, wb.as_ref()),
+        None => match location_url_path(wb.as_ref()) {
+            Some(folder) => crate::explorer_catch::ExplorerProbe::FileSystem(crate::explorer_catch::Caught { folder, selected: None }),
+            None => crate::explorer_catch::ExplorerProbe::Pending,
+        },
+    }
 }
 
 /// Probes one exact Windows 11 `ShellTabWindowClass` tab inside an existing Explorer window.
