@@ -1023,8 +1023,7 @@ pub fn toggle(cx: &mut App) {
     // automated UI tests: shown without taking the foreground from the user
     let test = std::env::var_os("RUSTYFILES_QUICK_SEARCH_NOACTIVATE").is_some();
     // with HyperGlass as the app's backdrop the search is on the same glass; else Windows' acrylic as before
-    // (not on a Windows without materials: there only the main window takes HyperGlass, issue 78)
-    let glassy = crate::settings::materials_available()
+    let glassy = crate::settings::glass_available()
         && cx.try_global::<Settings>().is_some_and(|s| s.backdrop_in_use() == crate::settings::BackdropPref::Glass);
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size(px(WIDTH), px(64.))))),
@@ -1043,8 +1042,12 @@ pub fn toggle(cx: &mut App) {
     match cx.open_window(opts, move |window, cx| {
         let hwnd = crate::look::window::hwnd_of(window);
         rf_win::window::set_dark_mode(hwnd, Palette::for_window(window).dark);
-        if !glassy && crate::theme::cleartype_solid() {
+        if !glassy && (crate::theme::cleartype_solid() || crate::theme::black_popups()) {
             rf_win::window::set_rounded_no_border(hwnd);
+            if crate::theme::black_popups() {
+                // black on black needs an edge: the palette's border (white at 14%) over black
+                rf_win::window::set_border_color(hwnd, 0x0024_2424);
+            }
         }
         crate::glass::keep_out_of_capture(hwnd);
         // summoned from another app: take the keyboard (the hotkey press allows it)
@@ -1092,6 +1095,11 @@ impl QuickSearch {
         })];
         subs.push(cx.observe_window_activation(window, |_, window, cx| {
             if !window.is_window_active() {
+                let wid = window.window_handle().window_id();
+                if crate::fluent_menu::is_open_for(wid, cx) {
+                    crate::fluent_menu::on_dismiss_for(wid, close, cx);
+                    return;
+                }
                 log::info!("quick search: the window lost the foreground and closes");
                 cx.defer(close);
             }

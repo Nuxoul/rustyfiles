@@ -40,6 +40,7 @@
 pub mod actions;
 mod app_menu;
 mod backdrop;
+mod bin_feed;
 mod cal_view;
 mod cc_model;
 pub mod control;
@@ -54,6 +55,7 @@ mod grow_host;
 mod grow_head;
 mod grow_view;
 mod host;
+pub(crate) use host::dock_edge;
 mod hover_preview;
 mod island_menu;
 mod icon_levels;

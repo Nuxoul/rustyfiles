@@ -154,7 +154,7 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: 
     let search = choices.len() > SEARCH_FROM;
     let material = cx.global::<crate::settings::Settings>().menu_material;
     let auto_liquid = crate::glass::liquid(crate::look::window::hwnd_of(window));
-    let (liquid, background) = material.resolve(auto_liquid, false, crate::settings::materials_available());
+    let (liquid, background) = material.resolve(auto_liquid, false, crate::settings::materials_available(), crate::settings::glass_available());
     let m = liquid::metrics(liquid);
     // wide enough for the longest label (estimated: the popup is sized before it is drawn); the leading tick column adds its width
     let longest = choices.iter().map(|c| c.label.chars().count()).max().unwrap_or(0) as f32;
@@ -255,6 +255,18 @@ impl SelectView {
         let focus = cx.focus_handle();
         let mut subs = vec![cx.observe_window_activation(window, |this: &mut Self, window, cx| {
             if !window.is_window_active() {
+                let wid = window.window_handle().window_id();
+                if crate::fluent_menu::is_open_for(wid, cx) {
+                    let weak = cx.entity().downgrade();
+                    crate::fluent_menu::on_dismiss_for(
+                        wid,
+                        move |cx| {
+                            let _ = weak.update(cx, |this, cx| this.dismiss(cx));
+                        },
+                        cx,
+                    );
+                    return;
+                }
                 this.dismiss(cx);
             }
         })];
@@ -435,6 +447,8 @@ impl Render for SelectView {
             .px(px(m.pad_x))
             .py(px(m.pad_y))
             .when_some(fill, |d, f| d.bg(f))
+            // (a window of its own, opened without the main window's root: the font chosen in Settings is set here, issue 913)
+            .font_family(gpui_kit::component::theme::Theme::global(cx).font_family.clone())
             .text_color(p.text)
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))

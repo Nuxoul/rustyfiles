@@ -62,6 +62,23 @@ pub enum Place {
     Downloads,
 }
 
+/// The Recycle Bin's picture for a state the caller knows (issue 887): the icon Windows keeps for "full" or "empty" under the bin's
+/// class (`DefaultIcon`, the user's own choice first), as a resource of its file. The shell's `shell:RecycleBinFolder` picture comes
+/// from its icon cache, which can still hold the old state for a while after the bin changed (the dock asked a second after a file
+/// was restored from the bin and got the full bin, and kept it). `None` when the registry names no picture: the shell's then.
+pub fn recycle_bin_icon(full: bool) -> Option<IconSource> {
+    use windows::Win32::System::Registry::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER};
+    const CLSID: &str = "{645FF040-5081-101B-9F08-00AA002F954E}";
+    let value = if full { "full" } else { "empty" };
+    let user = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\CLSID\{CLSID}\DefaultIcon");
+    let machine = format!(r"CLSID\{CLSID}\DefaultIcon");
+    let text = crate::bench::reg_string(HKEY_CURRENT_USER, &user, value).or_else(|| crate::bench::reg_string(HKEY_CLASSES_ROOT, &machine, value))?;
+    // (`reg_string` can hand back what follows the value's end too: an expanded value is shorter than the size Windows reports)
+    let text = text.split(char::from(0)).next().unwrap_or_default();
+    let (file, index) = crate::tasklist::icon_resource(&crate::localized::expand_env(text))?;
+    Some(IconSource::Resource { file, index })
+}
+
 impl Place {
     /// The shell parsing name the icon is asked with.
     pub fn icon_source(self) -> IconSource {
@@ -123,7 +140,9 @@ impl DockApp {
         for &w in self.windows.iter().take(3) {
             add(IconSource::Window(w));
         }
-        if looks_packaged(&self.key) {
+        // (not when the app was given a picture of its own: the package logo is ranked first and would replace it, issue 785)
+        let chosen_picture = matches!(&self.icon, IconSource::File(p) if super::iconload::is_picture_file(p));
+        if looks_packaged(&self.key) && !chosen_picture {
             add(IconSource::Packaged(self.key.clone()));
         }
         chain
@@ -485,6 +504,21 @@ mod shape_tests {
 mod tests {
     use super::*;
 
+    /// Issue 887: Windows keeps a picture for each state of the bin, and they are not the same one.
+    #[test]
+    fn the_recycle_bin_has_its_own_picture_for_full_and_for_empty() {
+        let (full, empty) = (recycle_bin_icon(true), recycle_bin_icon(false));
+        let (Some(IconSource::Resource { file: ff, index: fi }), Some(IconSource::Resource { file: ef, index: ei })) = (full, empty) else {
+            panic!("no DefaultIcon for the bin's states");
+        };
+        assert!(ff.exists() && ef.exists(), "{ff:?} {ef:?}");
+        assert!(!ff.to_string_lossy().contains('%'), "environment variables expanded");
+        assert_ne!((&ff, fi), (&ef, ei));
+        // and the picture itself comes from the file, not from the shell's icon cache
+        let got = crate::dock::iconload::load_levels(&[IconSource::Resource { file: ff, index: fi }], &[64]).expect("the full bin's picture");
+        assert_eq!(got.levels[0].width, 64);
+    }
+
     fn task(hwnd: isize, exe: &str, id: Option<&str>) -> Task {
         Task { hwnd, title: format!("w{hwnd}"), pid: hwnd as u32, exe: Some(PathBuf::from(exe)), app_id: id.map(String::from), minimized: false, relaunch: None }
     }
@@ -795,6 +829,24 @@ mod tests {
         let mut packaged_pin_running = app(merge(&[pin("P", Some(r"C:\i\i.exe"), Some("Pkg.Name_abcdefghijklm!App"))], vec![group(vec![t(5)])], 0));
         packaged_pin_running.windows = vec![5];
         assert_eq!(packaged_pin_running.icon_chain().last(), Some(&IconSource::Packaged("pkg.name_abcdefghijklm!app".into())));
+        // ... but a picture the user gave the pin is never replaced by the package logo (issue 785)
+        packaged_pin_running.icon = IconSource::File(PathBuf::from(r"C:\icons\mine.ico"));
+        assert!(!packaged_pin_running.icon_chain().iter().any(|s| matches!(s, IconSource::Packaged(_))));
+    }
+
+    #[test]
+    fn a_pin_with_a_picture_of_its_own_keeps_it_while_the_app_runs() {
+        // issue 785: the .ico has no icon resources; the merge must not take it for a file without an icon
+        let mut p = pin("Firefox", Some(r"C:\f\firefox.exe"), None);
+        p.icon = IconSource::File(PathBuf::from(r"C:\icons\fox.ico"));
+        let picture_is_an_icon = |f: &Path| super::super::iconload::is_picture_file(f);
+        let items = merge_with(&[p], vec![group(vec![task(7, r"C:\f\firefox.exe", None)])], 0, picture_is_an_icon);
+        match items.into_iter().next() {
+            Some(DockItem::App(a)) => assert_eq!(a.icon, IconSource::File(PathBuf::from(r"C:\icons\fox.ico"))),
+            _ => panic!("an app"),
+        }
+        assert!(super::super::iconload::is_picture_file(Path::new(r"C:\a\B.ICO")));
+        assert!(!super::super::iconload::is_picture_file(Path::new(r"C:\a\b.exe")));
     }
 
     #[test]

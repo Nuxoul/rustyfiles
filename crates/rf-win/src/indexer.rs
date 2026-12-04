@@ -40,12 +40,25 @@ struct Slot {
     journaled: bool,
     /// A disk with a seek penalty (a hard drive): every walk of it waits until the PC is idle.
     spinning: bool,
+    /// A network share (SMB): walked like any root, but its watcher is not to be trusted — a
+    /// re-walk keeps it honest (see [`follow`]).
+    network: bool,
+    /// A cloud drive (Google Drive for desktop and the like): a fixed, internal volume with no
+    /// change journal. Its watcher misses what changed on the other side (a file added on the
+    /// web or another PC), so it is walked again now and then, like a share.
+    cloud: bool,
+    /// A re-walk of a network root is running on a thread of its own.
+    rescanning: AtomicBool,
 }
 
 /// How long nobody has touched the keyboard or mouse before a walk that can wait starts: a walk reads the whole drive (minutes and
 /// audible on a hard drive, a burst on every core on an SSD). WHY (Discord, 2026-11-23: fans at full speed for days on an older PC
 /// with hard drives, gone once rustyfiles was uninstalled).
 const IDLE_BEFORE_WALK: Duration = Duration::from_secs(60);
+
+/// How often a network root (SMB) is walked again whole: its change reports cannot be counted on
+/// (a watcher on a share may report nothing at all), so this is what keeps its index honest.
+const RESCAN_NETWORK: Duration = Duration::from_secs(30 * 60);
 
 /// Time since the last keyboard or mouse input in this session.
 fn idle_for() -> Duration {
@@ -191,6 +204,8 @@ fn start_internal(roots: Vec<PathBuf>, dir: PathBuf, auto_unload: bool) {
     for root in roots {
         let journaled = crate::usn::query(&root).is_some();
         let spinning = crate::drives::seek_penalty(&root) == Some(true);
+        let network = crate::drives::is_network_path(&root);
+        let cloud = !journaled && !network && is_cloud_drive(&root);
         let slot = Arc::new(Slot {
             file: file_for(&dir, &root),
             root,
@@ -200,6 +215,9 @@ fn start_internal(roots: Vec<PathBuf>, dir: PathBuf, auto_unload: bool) {
             changed_since_save: AtomicBool::new(false),
             journaled,
             spinning,
+            network,
+            cloud,
+            rescanning: AtomicBool::new(false),
         });
         // NTFS: the change journal says which folders changed, once a second (cheaper than a
         // watcher on a whole drive, which a build floods with events, and it can't overflow)
@@ -345,7 +363,7 @@ fn run(slot: Arc<Slot>, cancel: Arc<AtomicBool>) {
             log::info!("indexer: {} caught up from the change journal in {:.2} s, {n} folders listed again", slot.root.display(), t.elapsed().as_secs_f32());
             slot.changed_since_save.store(true, Ordering::Relaxed);
             save(&slot);
-            follow(&slot, &cancel);
+            follow(slot, &cancel);
             return;
         }
         Some(Err(e)) => {
@@ -372,15 +390,21 @@ fn run(slot: Arc<Slot>, cancel: Arc<AtomicBool>) {
         slot.changed_since_save.store(true, Ordering::Relaxed);
         save(&slot);
     }
-    follow(&slot, &cancel);
+    follow(slot, &cancel);
 }
 
 /// 3. keeps up with changes until cancelled.
-fn follow(slot: &Slot, cancel: &AtomicBool) {
+fn follow(slot: Arc<Slot>, cancel: &Arc<AtomicBool>) {
     if slot.journaled {
-        return follow_journal(slot, cancel);
+        return follow_journal(&slot, cancel);
     }
     let mut last_save = Instant::now();
+    // A share's change reports are not to be trusted (many servers send few or none): once in
+    // a while the root is walked again on a thread of its own, so a forgotten rename or a
+    // dropped watch does not grow into a stale index. The index on hand keeps answering
+    // searches meanwhile, and an empty walk (the share away) changes nothing.
+    let rescan_period = (slot.network || slot.cloud).then_some(RESCAN_NETWORK);
+    let mut last_rescan = Instant::now();
     // The journal position one round ago: by now the watcher has reported every change
     // before it and the folders were listed again, so the saved index is current up to there
     // (a start reads from it; reading a little twice costs nothing).
@@ -399,10 +423,27 @@ fn follow(slot: &Slot, cancel: &AtomicBool) {
             }
         }
         seen = now;
+        if let Some(period) = rescan_period
+            && !slot.rescanning.swap(true, Ordering::Relaxed)
+            && last_rescan.elapsed() >= period
+        {
+            last_rescan = Instant::now();
+            let (s2, c2) = (slot.clone(), cancel.clone());
+            let _ = std::thread::Builder::new().name("rf-indexer".into()).spawn(move || {
+                let fresh = Index::build(&s2.root, &c2);
+                if !c2.load(Ordering::Relaxed) && !fresh.is_empty() {
+                    log::info!("indexer: {} re-walked, {} entries", s2.root.display(), fresh.live());
+                    *s2.index.write() = Some(fresh);
+                    s2.changed_since_save.store(true, Ordering::Relaxed);
+                    save(&s2);
+                }
+                s2.rescanning.store(false, Ordering::Relaxed);
+            });
+        }
         // the position alone every minute (a crash or a shutdown then costs little re-reading),
         // the whole index at most every ten minutes when it changed
         if !slot.changed_since_save.load(Ordering::Relaxed) && last_save.elapsed() > Duration::from_secs(60) {
-            save(slot);
+            save(slot.as_ref());
             last_save = Instant::now();
         } else if last_save.elapsed() > Duration::from_secs(600) {
             save(&slot);
@@ -489,6 +530,47 @@ pub fn local_roots(hard_drives: bool) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The mapped network drives worth indexing: reachable SMB shares (a drive whose server did not
+/// answer lists with an empty file system and is skipped — indexing it would only fail). There
+/// is no change journal over SMB, so these are walked and watched (see [`follow`]).
+pub fn network_roots() -> Vec<PathBuf> {
+    crate::drives::list_drives()
+        .into_iter()
+        .filter(|d| d.kind == crate::drives::DriveKind::Network && !d.fs.is_empty())
+        .map(|d| d.root)
+        .collect()
+}
+
+/// The roots of the drive letters the user picked (Settings): every listed letter that is
+/// mounted, whatever its kind — a letter asked for by name is indexed even when it is a USB
+/// disk or a share. A letter that is not mounted now is left out (and comes back when it is).
+pub fn roots_for_letters(letters: &[String]) -> Vec<PathBuf> {
+    let want: HashSet<String> = letters
+        .iter()
+        .filter_map(|s| s.trim().trim_end_matches(':').trim_end_matches('\\').chars().next())
+        .map(|c| c.to_ascii_uppercase().to_string())
+        .collect();
+    if want.is_empty() {
+        return Vec::new();
+    }
+    crate::drives::list_drives()
+        .into_iter()
+        .filter(|d| want.contains(&d.letter.to_ascii_uppercase().to_string()))
+        .map(|d| d.root)
+        .collect()
+}
+
+/// A fixed, internal drive that is neither NTFS nor ReFS: on a PC that is a virtual cloud drive
+/// (Google Drive for desktop mounts as FAT32), not a disk. Listing its folders reads names only,
+/// so a walk downloads no file.
+fn is_cloud_drive(root: &Path) -> bool {
+    crate::drives::list_drives().iter().any(|d| d.root == root && looks_like_cloud(d))
+}
+
+fn looks_like_cloud(d: &crate::drives::Drive) -> bool {
+    d.kind == crate::drives::DriveKind::Fixed && !d.external && !d.fs.is_empty() && !matches!(d.fs.to_ascii_uppercase().as_str(), "NTFS" | "REFS")
+}
+
 pub fn running() -> bool {
     service().lock().is_some()
 }
@@ -538,6 +620,24 @@ fn follow_journal(slot: &Slot, cancel: &AtomicBool) {
 mod tests {
     use super::*;
 
+    fn drive(kind: crate::drives::DriveKind, fs: &str, external: bool) -> crate::drives::Drive {
+        crate::drives::Drive { root: PathBuf::from("G:\\"), letter: 'G', label: String::new(), kind, total: 0, free: 0, fs: fs.into(), external }
+    }
+
+    /// Google Drive for desktop mounts as a fixed FAT32 volume: it is re-walked now and then. A disk (NTFS, ReFS), a USB stick or
+    /// disk, and a share are not: a disk has its journal, and re-walking a USB disk would wake it for nothing.
+    #[test]
+    fn only_an_internal_fixed_volume_without_ntfs_counts_as_a_cloud_drive() {
+        use crate::drives::DriveKind::*;
+        assert!(looks_like_cloud(&drive(Fixed, "FAT32", false)));
+        assert!(!looks_like_cloud(&drive(Fixed, "NTFS", false)));
+        assert!(!looks_like_cloud(&drive(Fixed, "ReFS", false)));
+        assert!(!looks_like_cloud(&drive(Fixed, "exFAT", true)));
+        assert!(!looks_like_cloud(&drive(Removable, "FAT32", false)));
+        assert!(!looks_like_cloud(&drive(Network, "NTFS", false)));
+        assert!(!looks_like_cloud(&drive(Fixed, "", false)));
+    }
+
     /// A start whose saved index can be caught up from the change journal must get through: it caught up, saved the index and went on
     /// following the drive. (It used to wait for itself for ever.)
     #[test]
@@ -565,6 +665,9 @@ mod tests {
             changed_since_save: AtomicBool::new(false),
             journaled: true,
             spinning: false,
+            network: false,
+            cloud: false,
+            rescanning: AtomicBool::new(false),
         });
         let cancel = Arc::new(AtomicBool::new(false));
         {

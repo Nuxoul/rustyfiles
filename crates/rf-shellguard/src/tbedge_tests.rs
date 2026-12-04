@@ -241,28 +241,6 @@ fn settled() -> (Controller, FakeWorld) {
 }
 
 #[test]
-fn a_parked_taskbar_losing_the_entire_band_recovers_even_after_the_normal_throttle() {
-    let (mut c, mut w) = settled();
-    for _ in 0..8 {
-        w.monitors[0].work = [0, 0, 2560, 1392];
-        w.now += 1_000;
-        c.work_area_changed(&mut w);
-    }
-    w.desktop.borrow_mut().iter_mut().find(|x| x.class == PRIMARY).unwrap().rect = [0, 1438, 2560, 1486];
-    w.monitors[0].work = A;
-    c.tick(&mut w);
-    assert_eq!(work_a(&w), [0, 0, 2560, 1362]);
-
-    w.monitors[0].work = A;
-    w.now += 1_000;
-    c.tick(&mut w);
-    assert_eq!(work_a(&w), A, "repeated recovery is rate limited");
-    w.now += 1_001;
-    c.tick(&mut w);
-    assert_eq!(work_a(&w), [0, 0, 2560, 1362]);
-}
-
-#[test]
 fn switching_off_puts_things_back_in_a_fixed_order_and_the_dock_registers_its_band_again() {
     let (mut c, mut w) = settled();
     c.set_wanted(&mut w, false);
@@ -377,7 +355,7 @@ fn explorer_taking_the_strip_back_is_answered_a_few_times_and_then_left_alone() 
         w.now += 1_000;
         c.work_area_changed(&mut w);
     }
-    // the first batch used one slot of four; three more were allowed
+    // answered after 1, 3 and 7 s (pauses of 2 and 4 s), not every second
     assert_eq!(w.work_sets.len(), first + 3, "{:?}", w.work_sets);
     assert!(w.lines.iter().any(|l| l.contains("too often")));
     // and a minute later it is answered again
@@ -408,7 +386,7 @@ fn a_display_change_after_explorer_was_throttled_sets_the_work_area_again_at_onc
         w.now += 1_000;
         c.work_area_changed(&mut w);
     }
-    assert_eq!(w.work_sets.len(), before + 3, "{:?}", w.work_sets);
+    assert_eq!(w.work_sets.len(), before + 2, "after 2 and 6 s, not every second: {:?}", w.work_sets);
 }
 
 #[test]
@@ -742,17 +720,26 @@ fn nothing_is_taken_until_the_dock_has_said_what_its_band_is() {
 }
 
 #[test]
-fn a_taskbar_on_the_left_is_hidden_but_the_edge_and_the_work_areas_are_left_alone() {
-    let mut c = Controller::new(HOST_PID, HOST_START).with_band(Some(BAND));
-    let mut w = FakeWorld::new(Rc::new(RefCell::new(vec![window(0x1001, PRIMARY, [0, 0, 48, 1440])])));
-    w.monitors = vec![MonitorGeom { id: "A".into(), rect: A, work: [48, 0, 2560, 1440 - BAND], primary: true }];
-    w.dock_band = Some(BAND);
-    w.dock_wants_band = Some(BAND);
-    on(&mut c, &mut w);
-    assert_eq!(c.status(), Status::Hidden(1));
-    assert_eq!((w.count("dock."), w.count("work:"), c.edge(), w.dock_edge), (0, 0, Edge::Free, None), "{:?}", w.calls);
-    assert_eq!(w.dock_band, Some(BAND), "the dock keeps its own registration");
-    assert!(w.state.original_work_areas().is_empty());
+fn a_side_taskbar_releases_its_strip_and_restores_it_after_quit() {
+    for (bar, strip) in [
+        ([0, 0, 48, 1440], [48, 0, 2560, 1440]),
+        ([2512, 0, 2560, 1440], [0, 0, 2512, 1440]),
+    ] {
+        let mut c = Controller::new(HOST_PID, HOST_START).with_band(Some(BAND));
+        let mut w = FakeWorld::new(Rc::new(RefCell::new(vec![window(0x1001, PRIMARY, bar)])));
+        let registered = crate::tbwork::monitor_less_band(strip, BAND);
+        w.monitors = vec![MonitorGeom { id: "A".into(), rect: A, work: registered, primary: true }];
+        w.dock_band = Some(BAND);
+        w.dock_wants_band = Some(BAND);
+        on(&mut c, &mut w);
+        assert_eq!(c.status(), Status::Hidden(1));
+        assert_eq!(c.edge(), Edge::Ours);
+        assert_eq!(work_a(&w), [0, 0, 2560, 1440 - BAND]);
+        assert_eq!(w.state.original_work_areas()[0].rect, strip);
+        c.set_wanted(&mut w, false);
+        assert_eq!(work_a(&w), registered);
+        assert!(w.state.original_work_areas().is_empty());
+    }
 }
 
 #[test]
@@ -834,4 +821,68 @@ fn bands_for_other_monitors_wait_for_the_edge_and_cost_nothing_when_nothing_is_h
     on(&mut c, &mut w);
     assert_eq!(work_b(&w), [-1440, -200, 0, 2279]);
     assert_eq!(work_a(&w), [0, 0, 2560, 1362]);
+}
+
+#[test]
+fn fullscreen_on_any_monitor_leaves_parked_secondary_and_work_areas_alone_777() {
+    let (mut c, mut w) = settled();
+    c.set_other_bands(&mut w, vec![("B".into(), BAND)]);
+    w.fullscreen_active = true;
+    {
+        let mut desktop = w.desktop.borrow_mut();
+        let secondary = desktop.iter_mut().find(|bar| bar.class == SECONDARY).unwrap();
+        secondary.rect = [-1440, 2357, 0, 2405];
+        secondary.visible = true;
+    }
+    w.monitors[0].work = A;
+    w.monitors[1].work = B;
+    let before = w.work_sets.len();
+    let hides = w.count("hide:");
+    let dock = w.count("dock.");
+    for _ in 0..70 {
+        w.now += 1_000;
+        c.tick(&mut w);
+        c.work_area_changed(&mut w);
+    }
+    c.set_band(&mut w, Some(68));
+    assert_eq!(w.work_sets.len(), before);
+    assert_eq!(w.count("hide:"), hides);
+    assert_eq!(w.count("dock."), dock);
+    assert_eq!((work_a(&w), work_b(&w)), (A, B));
+    // Once full screen ends, Explorer returns its taskbar to its normal position.
+    w.fullscreen_active = false;
+    w.desktop.borrow_mut().iter_mut().find(|bar| bar.class == SECONDARY).unwrap().rect = [-1440, 2311, 0, 2359];
+    c.tick(&mut w);
+    assert_eq!(work_a(&w), [0, 0, 2560, 1372]);
+    assert_eq!(work_b(&w), [-1440, -200, 0, 2281]);
+}
+
+#[test]
+fn single_monitor_parked_taskbar_recovers_lost_band_soon_and_then_at_most_once_per_minute() {
+    let (mut c, mut w) = world(true);
+    w.monitors.truncate(1);
+    w.desktop.borrow_mut().retain(|bar| bar.class == PRIMARY);
+    on(&mut c, &mut w);
+    w.desktop.borrow_mut()[0].rect = [0, 1438, 2560, 1486];
+    w.monitors[0].work = A;
+    w.now += 1_000;
+    c.tick(&mut w);
+    assert_eq!(work_a(&w), [0, 0, 2560, 1362]);
+    let before = w.work_sets.len();
+    // Explorer takes the band back once: it is ours again two seconds later, not a minute later (issues 883, 888)
+    w.now += 1_000;
+    w.monitors[0].work = A;
+    c.tick(&mut w);
+    w.now += 1_000;
+    c.tick(&mut w);
+    assert_eq!(work_a(&w), [0, 0, 2560, 1362]);
+    assert_eq!(w.work_sets.len(), before + 1);
+    // it keeps taking it every second for ten minutes: the answers come further apart and then once a minute at most
+    for _ in 0..600 {
+        w.now += 1_000;
+        w.monitors[0].work = A;
+        c.tick(&mut w);
+    }
+    let answers = w.work_sets.len() - before;
+    assert!((10..=16).contains(&answers), "{answers} answers in ten minutes");
 }

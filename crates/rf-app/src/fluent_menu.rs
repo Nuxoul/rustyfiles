@@ -292,6 +292,7 @@ struct HostState {
     restore: Option<FocusHandle>,
     popup: bool,
     wins: Wins,
+    on_dismiss: Rc<RefCell<Option<Box<dyn FnOnce(&mut App)>>>>,
 }
 
 struct Host(Option<HostState>);
@@ -327,7 +328,7 @@ pub fn show_context_original_icons(menu: Menu, pos: Point<Pixels>, window: &mut 
 
 /// Desktop menus match the Dock's glass in Automatic mode, even when their own window has no glass.
 pub fn show_on_glass(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
-    show_ex(menu, pos, Some(crate::settings::materials_available()), false, false, None, window, cx)
+    show_ex(menu, pos, Some(crate::settings::glass_available()), false, false, None, window, cx)
 }
 
 fn show_ex(
@@ -341,11 +342,11 @@ fn show_ex(
     cx: &mut App,
 ) -> Entity<MenuView> {
     if host(cx).is_some() {
-        close_ex(window, cx, false);
+        close_inner(false, window, cx);
     }
     let material = cx.global::<crate::settings::Settings>().menu_material;
     let auto_liquid = auto_liquid.unwrap_or_else(|| crate::glass::liquid(crate::look::window::hwnd_of(window)));
-    let (liquid, background) = material.resolve(auto_liquid, explorer_context, crate::settings::materials_available());
+    let (liquid, background) = material.resolve(auto_liquid, explorer_context, crate::settings::materials_available(), crate::settings::glass_available());
     let restore = window.focused(cx);
     let main = window.window_handle();
     let view = cx.new(|cx| MenuView {
@@ -383,7 +384,7 @@ fn show_ex(
         let display = crate::theme::popup_display(window, cx);
         let wins: Wins = Default::default();
         view.update(cx, |m, _| m.popup = Some(PopupState { anchor, area, display, wins: wins.clone() }));
-        cx.set_global(Host(Some(HostState { main, view: view.clone(), restore: restore.clone(), popup: true, wins })));
+        cx.set_global(Host(Some(HostState { main, view: view.clone(), restore: restore.clone(), popup: true, wins, on_dismiss: Default::default() })));
         gpui_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
         if sync_popups(&view, cx) {
             // follow level changes (submenus opening, shell items arriving)
@@ -400,8 +401,8 @@ fn show_ex(
         gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
         view.update(cx, |m, _| m.popup = None);
     }
+    cx.set_global(Host(Some(HostState { main, view: view.clone(), restore, popup: false, wins: Default::default(), on_dismiss: Default::default() })));
     window.focus(&view.read(cx).focus.clone(), cx);
-    cx.set_global(Host(Some(HostState { main, view: view.clone(), restore, popup: false, wins: Default::default() })));
     window.refresh();
     view
 }
@@ -409,6 +410,19 @@ fn show_ex(
 /// Whether any menu is open (toolbar buttons hide their tooltips meanwhile).
 pub fn is_open(cx: &App) -> bool {
     host(cx).is_some()
+}
+
+/// Whether an open menu belongs to `window`.
+pub fn is_open_for(window: WindowId, cx: &App) -> bool {
+    host(cx).is_some_and(|h| h.main.window_id() == window)
+}
+
+/// Runs `f` if the open menu for `window` closes without giving focus back to `window`
+/// (e.g. the user clicked outside into another window).
+pub fn on_dismiss_for(window: WindowId, f: impl FnOnce(&mut App) + 'static, cx: &mut App) {
+    if let Some(h) = host(cx).filter(|h| h.main.window_id() == window) {
+        *h.on_dismiss.borrow_mut() = Some(Box::new(f));
+    }
 }
 
 /// The open in-window menu, if it belongs to `window` (the workspace paints it as its top layer).
@@ -466,7 +480,7 @@ fn watch_orphan(view: Entity<MenuView>, cx: &mut App) {
                     });
                 if geo::menu_orphaned(outside, front_is_ours(), opened.elapsed().as_millis() as u64) {
                     log::info!("menu: put away by its watch (it was not the window in front)");
-                    let _ = h.main.update(cx, |_, window, cx| close_ex(window, cx, false));
+                    let _ = h.main.update(cx, |_, window, cx| close_inner(false, window, cx));
                     return false;
                 }
                 true
@@ -490,13 +504,30 @@ fn should_reactivate_on_close(reactivate: bool, menu_reopened: bool, foreground_
     reactivate && !menu_reopened && foreground_is_ours
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterClose {
+    Restore,
+    RefreshMain,
+    DismissOwner,
+}
+
+fn after_close(restore_window: bool, main_is_active: bool) -> AfterClose {
+    if restore_window {
+        AfterClose::Restore
+    } else if main_is_active {
+        AfterClose::RefreshMain
+    } else {
+        AfterClose::DismissOwner
+    }
+}
+
 /// Closes the open menu (if any) and returns focus to its owner window when our process is still in front.
 /// `window` is the window whose handler asks (the app window, or one of the menu's own popups).
 pub fn close(window: &mut Window, cx: &mut App) {
-    close_ex(window, cx, true);
+    close_inner(true, window, cx);
 }
 
-fn close_ex(window: &mut Window, cx: &mut App, reactivate: bool) {
+fn close_inner(restore_window: bool, window: &mut Window, cx: &mut App) {
     let Some(h) = host(cx) else { return };
     cx.set_global(Host(None));
     if !h.popup {
@@ -517,7 +548,7 @@ fn close_ex(window: &mut Window, cx: &mut App, reactivate: bool) {
         // Activate `main` via plain `SetForegroundWindow` (not GPUI's `activate_window()`, which
         // re-applies window placement and injects fake Alt key events) BEFORE destroying the popup
         // so Windows never bounces focus to an unrelated window underneath.
-        let want_reactivate = should_reactivate_on_close(reactivate, host(cx).is_some(), fg_ours);
+        let want_reactivate = should_reactivate_on_close(restore_window, host(cx).is_some(), fg_ours);
         if want_reactivate {
             let _ = h.main.update(cx, |_, window, _| {
                 let hwnd = crate::look::window::hwnd_of(window);
@@ -541,16 +572,37 @@ fn close_ex(window: &mut Window, cx: &mut App, reactivate: bool) {
         if host(cx).is_some() {
             return;
         }
-        let main_is_active = want_reactivate || cx.active_window() == Some(h.main);
-        let _ = h.main.update(cx, |_, window, cx| {
-            if main_is_active
-                && (want_reactivate || window.focused(cx).is_none())
-                && let Some(f) = &h.restore
-            {
-                window.focus(f, cx);
+        match after_close(want_reactivate, cx.active_window() == Some(h.main)) {
+            AfterClose::Restore => {
+                let hwnd = h.main
+                    .update(cx, |_, window, cx| {
+                        if let Some(f) = &h.restore {
+                            window.focus(f, cx);
+                        }
+                        window.refresh();
+                        crate::look::window::hwnd_of(window)
+                    })
+                    .unwrap_or(0);
+                if hwnd != 0 {
+                    cx.spawn(async move |_| rf_win::window::bring_to_front_quietly(hwnd)).detach();
+                }
             }
-            window.refresh();
-        });
+            AfterClose::RefreshMain => {
+                let _ = h.main.update(cx, |_, window, cx| {
+                    if window.focused(cx).is_none()
+                        && let Some(f) = &h.restore
+                    {
+                        window.focus(f, cx);
+                    }
+                    window.refresh();
+                });
+            }
+            AfterClose::DismissOwner => {
+                if let Some(cb) = h.on_dismiss.borrow_mut().take() {
+                    cb(cx);
+                }
+            }
+        }
     });
 }
 
@@ -596,7 +648,10 @@ fn run_in_main(run: Run, window: &mut Window, cx: &mut App) {
             cx.defer(move |cx| {
                 let now: Vec<WindowId> = cx.windows().into_iter().map(|w| w.window_id()).collect();
                 if should_reactivate_menu_owner(host(cx).is_some(), &before, &now) {
-                    let _ = main.update(cx, |_, window, _| window.activate_window());
+                    let hwnd = main.update(cx, |_, window, _| crate::look::window::hwnd_of(window)).unwrap_or(0);
+                    if hwnd != 0 {
+                        cx.spawn(async move |_| rf_win::window::bring_to_front_quietly(hwnd)).detach();
+                    }
                 }
             });
         });
@@ -750,7 +805,7 @@ impl LevelView {
                     let ours: Vec<AnyWindowHandle> = h.wins.borrow().iter().map(|w| w.0).collect();
                     let active = cx.active_window();
                     if active.is_none_or(|a| !ours.contains(&a)) {
-                        let _ = h.main.update(cx, |_, window, cx| close_ex(window, cx, false));
+                        let _ = h.main.update(cx, |_, window, cx| close_inner(false, window, cx));
                     }
                 });
             }),
@@ -787,6 +842,8 @@ impl Render for LevelView {
         };
         surface
             .track_focus(&self.focus)
+            // (a window of its own, opened without the main window's root: the font chosen in Settings is set here, issue 913)
+            .font_family(gpui_kit::component::theme::Theme::global(cx).font_family.clone())
             .text_color(p.text)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.menu.update(cx, |m, cx| m.on_key(ev, window, cx));
@@ -1813,7 +1870,15 @@ fn mnemonic_match(items: &[Item], current_hl: Option<usize>, ch: char) -> Mnemon
 
 #[cfg(test)]
 mod tests {
-    use super::{Capsule, Item, MenuIcon, MnemonicMatch, capsule_target, level_height, mnemonic_candidates, mnemonic_match, should_reactivate_menu_owner, without_stray_separators};
+    use super::{AfterClose, Capsule, Item, MenuIcon, MnemonicMatch, after_close, capsule_target, level_height, mnemonic_candidates, mnemonic_match, should_reactivate_menu_owner, without_stray_separators};
+
+    #[test]
+    fn after_close_restores_refreshes_or_dismisses() {
+        assert_eq!(after_close(true, true), AfterClose::Restore);
+        assert_eq!(after_close(true, false), AfterClose::Restore);
+        assert_eq!(after_close(false, true), AfterClose::RefreshMain);
+        assert_eq!(after_close(false, false), AfterClose::DismissOwner);
+    }
 
     /// Issue 368: when an empty "Show more options" row goes, the separators around it do not pile up.
     #[test]

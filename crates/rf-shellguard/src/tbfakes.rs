@@ -47,6 +47,7 @@ pub struct FakeWorld {
     pub desktop: Desktop,
     pub now: u64,
     pub explorer_shell: bool,
+    pub fullscreen_active: bool,
     pub list_fails: bool,
     pub hide_fails: Vec<isize>,
     pub show_fails: Vec<isize>,
@@ -60,6 +61,10 @@ pub struct FakeWorld {
     /// Windows whose `hide` is accepted and takes effect only at the next `wait_hidden` (a moment later).
     pub hide_late: Vec<isize>,
     queued_hides: Vec<Target>,
+    /// Windows whose `hide` takes effect only after the wait for it gave up: they are hidden at the next look (Explorer was busy
+    /// showing them for another dock's restore).
+    pub hide_after_wait: Vec<isize>,
+    queued_after_wait: Vec<Target>,
     /// What the dock was last told its band is (`None`: it was not told, or it was given back).
     pub dock_edge: Option<[i32; 4]>,
     /// How many `dock_edge_ready` looks answer "not yet" after the dock was told, before it has let go.
@@ -99,6 +104,7 @@ impl FakeWorld {
             desktop,
             now: 1_000_000,
             explorer_shell: true,
+            fullscreen_active: false,
             list_fails: false,
             hide_fails: vec![],
             show_fails: vec![],
@@ -107,6 +113,8 @@ impl FakeWorld {
             queued_shows: vec![],
             hide_lost: vec![],
             hide_late: vec![],
+            hide_after_wait: vec![],
+            queued_after_wait: vec![],
             queued_hides: vec![],
             dock_edge: None,
             dock_release_after: 0,
@@ -141,9 +149,10 @@ impl FakeWorld {
     /// Explorer computes the primary monitor's work area from its toolbars: the taskbar's strip if it is shown OR hidden (a hidden
     /// taskbar keeps its strip), less the dock's band when one is registered.
     pub fn explorer_recomputes(&mut self, band: Option<i32>) {
-        let bar_top = self.desktop.borrow().iter().find(|w| w.class == PRIMARY).map(|w| w.rect[1]);
-        if let (Some(top), Some(m)) = (bar_top, self.monitors.iter_mut().find(|m| m.primary)) {
-            m.work = [m.rect[0], m.rect[1], m.rect[2], top - band.unwrap_or(0)];
+        let bar = self.desktop.borrow().iter().find(|w| w.class == PRIMARY).map(|w| w.rect);
+        if let (Some(bar), Some(m)) = (bar, self.monitors.iter_mut().find(|m| m.primary)) {
+            let strip = crate::tbwork::without_strip(m.rect, bar);
+            m.work = band.map_or(strip, |t| crate::tbwork::monitor_less_band(strip, t));
         }
     }
 
@@ -153,6 +162,8 @@ impl FakeWorld {
 }
 
 impl HideWorld for FakeWorld {
+    fn any_fullscreen(&mut self) -> bool { self.fullscreen_active }
+
     fn now_ms(&mut self) -> u64 {
         self.now
     }
@@ -164,6 +175,9 @@ impl HideWorld for FakeWorld {
     }
     fn list_taskbars(&mut self) -> Result<Vec<LiveWindow>, String> {
         self.calls.push("list".into());
+        for t in std::mem::take(&mut self.queued_after_wait) {
+            let _ = set_visible(&self.desktop, &t, false);
+        }
         if self.list_fails { Err("cannot list".into()) } else { Ok(self.desktop.borrow().clone()) }
     }
     fn hide(&mut self, t: &Target) -> Result<(), String> {
@@ -173,6 +187,10 @@ impl HideWorld for FakeWorld {
         }
         // Like the real, queued call: `Ok` says "asked", the window changes later or never.
         if self.hide_lost.contains(&t.handle) {
+            return Ok(());
+        }
+        if self.hide_after_wait.contains(&t.handle) {
+            self.queued_after_wait.push(t.clone());
             return Ok(());
         }
         if self.hide_late.contains(&t.handle) {

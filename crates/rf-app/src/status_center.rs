@@ -939,23 +939,34 @@ fn paste_virtual_as(cx: &mut App, dest: std::path::PathBuf, clash: rf_win::vfile
 }
 
 /// `record = false` for undo/redo replays (they must not land on the undo stack again).
-/// The folders copies and moves are writing into right now, with when each began (see [`still_arriving`]).
-static ARRIVING: std::sync::Mutex<Vec<(u64, std::path::PathBuf, std::time::SystemTime)>> = std::sync::Mutex::new(Vec::new());
+/// The folders copies and moves are writing into right now, with when each began (see [`still_arriving`]) and the names of the
+/// items they bring (see [`arriving_names_in`]).
+#[allow(clippy::type_complexity)]
+static ARRIVING: std::sync::Mutex<Vec<(u64, std::path::PathBuf, std::time::SystemTime, Vec<String>)>> = std::sync::Mutex::new(Vec::new());
 static ARRIVING_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Holds a destination in [`ARRIVING`] for as long as its transfer runs.
 struct Arriving(u64);
 impl Arriving {
-    fn begin(dest: &std::path::Path) -> Self {
+    /// Holds `dest` for a transfer of `sources`: the items named as they are arrive in `dest`.
+    fn bringing(dest: &std::path::Path, sources: &[std::path::PathBuf]) -> Self {
         let id = ARRIVING_NEXT.fetch_add(1, Ordering::Relaxed);
-        ARRIVING.lock().unwrap().push((id, dest.to_path_buf(), std::time::SystemTime::now()));
+        let names = sources.iter().filter_map(|s| s.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+        ARRIVING.lock().unwrap().push((id, dest.to_path_buf(), std::time::SystemTime::now(), names));
         Arriving(id)
     }
 }
 impl Drop for Arriving {
     fn drop(&mut self) {
-        ARRIVING.lock().unwrap().retain(|(id, _, _)| *id != self.0);
+        ARRIVING.lock().unwrap().retain(|(id, _, _, _)| *id != self.0);
     }
+}
+
+/// The names of the items copies and moves are writing into `dir` right now (a folder copied in is listed while its files still
+/// arrive): the list marks them (Discord, 2026-12-01: "mark a folder that's still being copied into"). Empty, without a lock held
+/// long, when nothing is being written there.
+pub fn arriving_names_in(dir: &std::path::Path) -> Vec<String> {
+    ARRIVING.lock().unwrap().iter().filter(|(_, d, _, _)| d.as_path() == dir).flat_map(|(_, _, _, n)| n.iter().cloned()).collect()
 }
 
 /// Whether `item` is still being written by a copy or move that runs now: it sits directly in that transfer's destination and was
@@ -963,7 +974,7 @@ impl Drop for Arriving {
 /// (issue 297: "x - Copy" came back with the files going on into it).
 pub fn still_arriving(item: &std::path::Path) -> bool {
     let Some(parent) = item.parent() else { return false };
-    let jobs: Vec<std::time::SystemTime> = ARRIVING.lock().unwrap().iter().filter(|(_, d, _)| d.as_path() == parent).map(|(_, _, t)| *t).collect();
+    let jobs: Vec<std::time::SystemTime> = ARRIVING.lock().unwrap().iter().filter(|(_, d, _, _)| d.as_path() == parent).map(|(_, _, t, _)| *t).collect();
     if jobs.is_empty() {
         return false;
     }
@@ -1037,6 +1048,8 @@ fn transfer_inner(
             f(std::mem::take(&mut *arrived.lock().unwrap()), cx);
         }
         reread(cx);
+        // (the lists drop their "still arriving" marks: see `arriving_names_in`)
+        cx.refresh_windows();
     });
     // the strip's sentence, what the finished card opens, and the mark that tells its "Geri al" which undo record is its own
     let words = match kind {
@@ -1050,7 +1063,7 @@ fn transfer_inner(
     let marker = mark.clone();
     let listed = sources.clone();
     let id = start_with_id(cx, title, move |t| {
-        let _arriving = Arriving::begin(&dest);
+        let _arriving = Arriving::bringing(&dest, &sources);
         noted.note(kind, &sources, &dest);
         t.set_verify(verify);
         t.limit.store(limit, Ordering::Relaxed);
@@ -1325,7 +1338,11 @@ pub fn extract_pick(cx: &mut App, archives: Vec<std::path::PathBuf>) {
 /// Asks for the password of the last archive of `rest`, starts it, and goes on with the others.
 fn ask_then_extract(cx: &mut App, mut rest: Vec<std::path::PathBuf>, to: ExtractTo) {
     let Some(archive) = rest.pop() else { return };
-    if let Some(w) = cx.active_window() {
+    // The question goes to a main window. The window in front can be the right-click menu's own, which is closing: the prompt was
+    // drawn there and went with it, so no password was asked and nothing was extracted.
+    let main = crate::workspace::main_windows(cx);
+    let front = cx.active_window().filter(|a| main.iter().any(|m| m.window_id() == a.window_id())).or_else(|| main.first().copied());
+    if let Some(w) = front {
         let (a, t, r) = (archive.clone(), to.clone(), rest.clone());
         let asked = w
             .update(cx, |_, window, cx| {
@@ -2017,7 +2034,7 @@ mod tests {
         let old = dir.join("old.txt");
         std::fs::write(&old, b"x").unwrap();
         std::thread::sleep(Duration::from_millis(1500));
-        let job = super::Arriving::begin(&dir);
+        let job = super::Arriving::bringing(&dir, &[]);
         let new = dir.join("x - Copy");
         std::fs::create_dir(&new).unwrap();
         assert!(super::still_arriving(&new), "made by the running copy");
@@ -2329,7 +2346,7 @@ fn open_popup(ops: &Entity<Ops>, owner: AnyWindowHandle, cx: &mut App) -> Option
     // the popup menus' material when it is not Automatic, as the menus have it (issue 380); an opaque one draws the card
     let material = cx.global::<crate::settings::Settings>().menu_material;
     // on HyperGlass the panel is on the same glass as the menus (it was Acrylic there)
-    let (liquid, bg) = material.resolve(crate::glass::liquid(owner_hwnd), explorer_style, crate::settings::materials_available());
+    let (liquid, bg) = material.resolve(crate::glass::liquid(owner_hwnd), explorer_style, crate::settings::materials_available(), crate::settings::glass_available());
     let explorer_style = bg == WindowBackgroundAppearance::Opaque;
     let backdrop = if bg == WindowBackgroundAppearance::Blurred { crate::theme::window_material(bg) } else { bg };
     let top = ops.read(cx).anchor_top.unwrap_or_else(|| theme::titlebar_h() + px(theme::address_row_h(false) - 4.));
@@ -2507,7 +2524,7 @@ fn panel(ops: &Entity<Ops>, p: &Palette, cx: &App) -> Div {
 fn update_row(p: &Palette) -> Option<AnyElement> {
     use crate::installer::State;
     let (title, detail, pct, ready) = match crate::installer::state() {
-        State::Downloading(v, pct) => (t!("rustyfiles {v} indiriliyor").replace("{v}", &v), format!("%{pct}"), Some(pct), false),
+        State::Downloading(v, pct) => (t!("rustyfiles {v} indiriliyor").replace("{v}", &v), crate::i18n::pct(pct as f32), Some(pct), false),
         State::Ready(v) => (t!("rustyfiles {v} hazır").replace("{v}", &v), t!("Yeniden başlatınca kurulur").to_string(), None, true),
         _ => return None,
     };
@@ -2603,6 +2620,8 @@ pub fn update_toast(p: &Palette, picker: bool) -> Option<AnyElement> {
                     .border_color(edge)
                     .when(important, |d| d.border_2())
                     .shadow_lg()
+                    // the pointer on the card is not on the row under it: no hover, no hover details from the list behind (user, 2026-12-04)
+                    .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(Icon::new(sign).size(px(16.)).text_color(edge))
                     .child(

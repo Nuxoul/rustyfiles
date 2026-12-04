@@ -35,13 +35,17 @@ fn offers(editable: bool, masked: bool, selected: bool) -> (bool, bool, bool) {
 }
 
 fn show_input(state: &Entity<InputState>, window: &mut Window, cx: &mut App) {
+    show_at(state, window.mouse_position(), window, cx);
+}
+
+pub(crate) fn show_at(state: &Entity<InputState>, at: Point<Pixels>, window: &mut Window, cx: &mut App) {
     let (editable, masked, selected) = {
         let s = state.read(cx);
         let p = s.presentation();
         (p.is_editable(), p.is_masked(), !s.selected_range().is_empty())
     };
     let st = state.clone();
-    show_menu(editable, masked, selected, move |window, cx| st.update(cx, |s, cx| s.focus(window, cx)), window, cx);
+    show_menu(editable, masked, selected, move |window, cx| st.update(cx, |s, cx| s.focus(window, cx)), at, window, cx);
 }
 
 fn show_textarea(state: &Entity<TextareaState>, window: &mut Window, cx: &mut App) {
@@ -51,7 +55,15 @@ fn show_textarea(state: &Entity<TextareaState>, window: &mut Window, cx: &mut Ap
         (p.is_editable(), p.is_masked(), !s.selected_range().is_empty())
     };
     let st = state.clone();
-    show_menu(editable, masked, selected, move |window, cx| st.update(cx, |s, cx| s.focus(window, cx)), window, cx);
+    show_menu(
+        editable,
+        masked,
+        selected,
+        move |window, cx| st.update(cx, |s, cx| s.focus(window, cx)),
+        window.mouse_position(),
+        window,
+        cx,
+    );
 }
 
 fn show_menu(
@@ -59,6 +71,7 @@ fn show_menu(
     masked: bool,
     selected: bool,
     focus_box: impl Fn(&mut Window, &mut App) + Clone + 'static,
+    at: Point<Pixels>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -78,7 +91,6 @@ fn show_menu(
         Item::Separator,
         Item::action(t!("Tümünü seç"), MenuIcon::None, act(|| Box::new(SelectAll))).hint("Ctrl+A"),
     ];
-    let at = window.mouse_position();
     crate::fluent_menu::show(Menu { quick: Vec::new(), items }, at, window, cx);
 }
 

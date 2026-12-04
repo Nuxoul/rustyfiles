@@ -566,6 +566,7 @@ mod tests {
     // (explicit names: `super::*` would bring in the toolkit's own `test` attribute, which replaces the standard one)
     use super::{Actions, Settings, combos_wanted, handle, is_windows_start, log_only_from, ready_line, wanted};
     use rf_win::switcher::chord::{Effect, Scope};
+    use rf_win::winkey::fakes::FakeCanary;
     use rf_win::winkey::{Deliver, KeyService, Posted, Shared};
     use std::sync::Arc;
     use std::time::Duration;
@@ -769,7 +770,7 @@ mod tests {
         let clock = Arc::new(Clock::manual());
         clock.set(50);
         let mask = Arc::new(FakeMask::default());
-        let mut svc = KeyService::new(FakeFeed::default(), mask.clone(), Box::new(SharedProbe(Arc::new(FakeProbe::default()))), deliver, clock, false);
+        let mut svc = KeyService::new(FakeFeed::default(), mask.clone(), Box::new(SharedProbe(Arc::new(FakeProbe::default()))), Box::new(FakeCanary::default()), deliver, clock, false);
         svc.set_wanted(false, true).unwrap();
         let shared = svc.shared().unwrap();
         let f = svc.feed_mut();
@@ -800,7 +801,7 @@ mod tests {
         let deliver: Deliver = Arc::new(move |p| g.lock().push(p));
         let clock = Arc::new(Clock::manual());
         clock.set(50);
-        let mut svc = KeyService::new(FakeFeed::default(), Arc::new(FakeMask::default()), Box::new(SharedProbe(Arc::new(FakeProbe::default()))), deliver, clock, false);
+        let mut svc = KeyService::new(FakeFeed::default(), Arc::new(FakeMask::default()), Box::new(SharedProbe(Arc::new(FakeProbe::default()))), Box::new(FakeCanary::default()), deliver, clock, false);
         svc.set_wanted(true, true).unwrap();
         let shared = svc.shared().unwrap();
         svc.feed_mut().push_raw(VK_LMENU, 0x38, LLKHF_ALTDOWN, true);

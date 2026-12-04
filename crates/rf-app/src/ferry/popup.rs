@@ -73,13 +73,23 @@ fn open_window(cx: &mut App) {
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
-        window_background: match cx.global::<Settings>().menu_material.for_panel(glassy(cx), false, crate::settings::materials_available()) {
+        window_background: match cx.global::<Settings>().menu_material.for_panel(
+            glassy(cx),
+            false,
+            crate::settings::materials_available(),
+            crate::settings::glass_available(),
+        ) {
             Some((_, bg, _)) => bg,
             None => crate::theme::popup_material(glassy(cx)),
         },
         ..Default::default()
     };
-    let glass = match cx.global::<Settings>().menu_material.for_panel(glassy(cx), false, crate::settings::materials_available()) {
+    let glass = match cx.global::<Settings>().menu_material.for_panel(
+        glassy(cx),
+        false,
+        crate::settings::materials_available(),
+        crate::settings::glass_available(),
+    ) {
         Some((liquid, _, _)) => liquid,
         None => glassy(cx),
     };
@@ -94,7 +104,7 @@ fn open_window(cx: &mut App) {
 }
 
 fn glassy(cx: &App) -> bool {
-    crate::settings::materials_available() && cx.try_global::<Settings>().is_some_and(|s| s.backdrop_in_use() == BackdropPref::Glass)
+    crate::settings::glass_available() && cx.try_global::<Settings>().is_some_and(|s| s.backdrop_in_use() == BackdropPref::Glass)
 }
 
 /// Brings the popup window to foreground for keyboard copy/typing without altering its bottom-right rect.
@@ -286,7 +296,7 @@ impl Render for FerryHudView {
         let opaque = cx
             .global::<Settings>()
             .menu_material
-            .for_panel(false, false, crate::settings::materials_available())
+            .for_panel(false, false, crate::settings::materials_available(), crate::settings::glass_available())
             .is_some_and(|(_, _, o)| o);
         let fill = if opaque {
             Some(p.card_bg)

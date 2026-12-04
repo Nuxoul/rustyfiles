@@ -123,8 +123,8 @@ const FIRST_FRAME_ROWS: usize = 40;
 pub enum TreeEvent {
     /// A click, Enter: show this folder in the active pane. The focus stays in the tree.
     Navigate(PathBuf),
-    /// Ctrl+click, middle click: open it in a new tab.
-    OpenTab(PathBuf),
+    /// Ctrl+click, middle click: open it in a new tab (Shift held: the other way round from the setting, this once).
+    OpenTab(PathBuf, bool),
     /// Right click: the same menu a sidebar folder gets (Shift held: Windows' own menu, as on the sidebar's rows).
     Menu(PathBuf),
     /// The menu key, Shift+F10: the sidebar's folder menu next to the row (the point), never Windows' classic menu.
@@ -288,6 +288,7 @@ fn root_icon_names(kind: RootKind) -> &'static [&'static str] {
         RootKind::Profile => &["user-home", "folder-home"],
         RootKind::Fixed => &["drive-harddisk", "drive-harddisk-system"],
         RootKind::Removable => &["drive-removable-media", "drive-harddisk-usb", "drive-harddisk"],
+        RootKind::External => &["drive-harddisk-usb", "drive-harddisk"],
         RootKind::Network => &["network-server", "folder-remote"],
         RootKind::Optical => &["drive-optical", "drive-cdrom"],
     }
@@ -354,7 +355,9 @@ impl SidebarTree {
             specs.push(RootSpec { label: rf_core::history::display_name(&home), path: home, kind: RootKind::Profile });
         }
         for d in &places.drives {
-            specs.push(RootSpec { path: d.root.clone(), label: crate::places::drive_name(d), kind: root_kind(d.kind) });
+            // (an external hard disk is a fixed disk to Windows; it gets the eject button all the same, discussion 762)
+            let kind = if d.external { RootKind::External } else { root_kind(d.kind) };
+            specs.push(RootSpec { path: d.root.clone(), label: crate::places::drive_name(d), kind });
         }
         let key: Vec<(PathBuf, String, RootKind)> = specs.iter().map(|s| (s.path.clone(), s.label.clone(), s.kind)).collect();
         if key == self.last_roots {
@@ -503,7 +506,7 @@ impl SidebarTree {
         let Some(path) = self.model.path_of(id).map(Path::to_path_buf) else { return };
         if ctrl {
             self.model.set_cursor(id);
-            cx.emit(TreeEvent::OpenTab(path));
+            cx.emit(TreeEvent::OpenTab(path, false));
         } else {
             self.select(id, path, cx);
         }
@@ -523,6 +526,18 @@ impl SidebarTree {
         self.model.set_cursor(id);
         self.start_loads(reqs, cx);
         self.after_change(cx);
+    }
+
+    /// Closes every open folder of the tree (issue 790).
+    pub fn collapse_all(&mut self, cx: &mut Context<Self>) {
+        if self.model.collapse_all(self.now()) {
+            self.after_change(cx);
+        }
+    }
+
+    /// Whether any folder of the tree is open.
+    pub fn any_open(&self) -> bool {
+        self.model.any_open()
     }
 
     fn retry(&mut self, id: NodeId, cx: &mut Context<Self>) {
@@ -725,7 +740,7 @@ impl SidebarTree {
             Some(RootKind::Removable) => L::Usb,
             Some(RootKind::Network) => L::Network,
             Some(RootKind::Optical) => L::Disc3,
-            Some(RootKind::Fixed) => L::HardDrive,
+            Some(RootKind::Fixed | RootKind::External) => L::HardDrive,
             None if expanded => L::FolderOpen,
             None => L::Folder,
         }
@@ -825,7 +840,7 @@ impl SidebarTree {
         let (drop_bg, drop_border) = (p.selection, p.accent);
         let full_name = deep.then(|| SharedString::from(crate::rtl::display_text(&info.label)));
         // a USB stick's or a disc's root: "Güvenle çıkar" at the row's end, as in Explorer's navigation pane
-        let eject_letter = matches!(root, Some(RootKind::Removable | RootKind::Optical))
+        let eject_letter = matches!(root, Some(RootKind::Removable | RootKind::Optical | RootKind::External))
             .then(|| info.path.to_str().and_then(|s| s.chars().next()).filter(|c| c.is_ascii_alphabetic()))
             .flatten();
         let eject_hover = p.pressed;
@@ -917,6 +932,11 @@ impl SidebarTree {
             })
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 window.focus(&this.focus, cx);
+                // a double click opens or closes the folder, as in File Explorer's tree (issue 788); the first click went there
+                if ev.click_count() == 2 && can_expand {
+                    this.toggle(id, cx);
+                    return;
+                }
                 this.click_row(id, ev.modifiers().control, cx);
             }))
             .on_mouse_down(
@@ -933,9 +953,9 @@ impl SidebarTree {
             )
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                     if let Some(path) = this.model.path_of(id).map(Path::to_path_buf) {
-                        cx.emit(TreeEvent::OpenTab(path));
+                        cx.emit(TreeEvent::OpenTab(path, ev.modifiers.shift));
                     }
                 }),
             )
@@ -1096,13 +1116,7 @@ impl Workspace {
                     self.search.update(cx, |s, cx| s.set_value("", window, cx));
                 }
             }
-            TreeEvent::OpenTab(path) => {
-                let keep = self.active;
-                let reused = self.open_tab(Location::Path(path.clone()), window, cx);
-                if !reused {
-                    self.activate(keep, window, cx);
-                }
-            }
+            TreeEvent::OpenTab(path, shift) => self.open_tab_as_set(Location::Path(path.clone()), *shift, window, cx),
             TreeEvent::Menu(path) => self.sidebar_menu(path.clone(), window, cx),
             // from the keyboard: not the physical Shift key's classic menu, and next to the row, not at the mouse
             TreeEvent::KeyMenu(path, at) => self.sidebar_menu_at(path.clone(), false, *at, window, cx),
