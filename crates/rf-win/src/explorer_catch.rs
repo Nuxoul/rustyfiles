@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, TRUE, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
@@ -35,8 +36,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE,
     EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetMessageW,
     GetWindowLongPtrW, IsWindow, IsWindowVisible, KillTimer, LWA_ALPHA, MSG, OBJID_WINDOW, PostMessageW, SC_CLOSE,
-    SW_HIDE, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_SYSCOMMAND, WM_TIMER, WS_EX_LAYERED,
+    SW_HIDE, SW_SHOW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_SYSCOMMAND, WM_TIMER, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW,
 };
 use windows::core::BOOL;
 
@@ -119,6 +121,18 @@ enum PendingTarget {
     Tab { cabinet: isize, tab: isize },
 }
 
+/// Original window state captured before suppressing an Explorer frame during probing, so genuine
+/// non-filesystem windows (Control Panel, Recycle Bin, This PC) restore cleanly with zero artifacts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SuppressState {
+    saved_ex_style: isize,
+    /// True only if Explorer actually showed this frame and WE hid it with `SW_HIDE`,
+    /// so `restore_window` calls `SW_SHOW` (preloaded hidden frames stay hidden).
+    hid_window: bool,
+    /// True if we disabled DWM open/close transitions and should re-enable them on restore.
+    disabled_transitions: bool,
+}
+
 #[derive(Clone, Debug)]
 struct PendingWindow {
     target: PendingTarget,
@@ -132,7 +146,7 @@ struct PendingWindow {
     last_caught: Option<Caught>,
     /// True if the last non-FS/pending probe was a transient startup page (Win11 Home / This PC / Pending).
     last_probe_transient: bool,
-    saved_ex_style: Option<isize>,
+    suppress: Option<SuppressState>,
 }
 
 impl PendingWindow {
@@ -353,37 +367,82 @@ fn seed_existing_windows() {
     let _ = unsafe { EnumWindows(Some(each), LPARAM(0)) };
 }
 
-/// Makes a newly created Explorer window transparent (alpha = 0) without moving or hiding it,
-/// so Explorer still initializes its view & `/select` selection while showing zero flash on screen.
-fn suppress_window(hwnd: HWND) -> Option<isize> {
+fn set_transitions_disabled(hwnd: HWND, disabled: bool) -> bool {
+    let val: u32 = if disabled { 1 } else { 0 };
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const val).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .is_ok()
+}
+
+fn suppressed_ex_style(ex: isize) -> isize {
+    (ex | WS_EX_LAYERED.0 as isize | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize)
+}
+
+/// Suppresses a newly created/shown Explorer frame before Win11's WinUI3 / DirectComposition visual
+/// tree can paint on screen: disables DWM open animation, removes the taskbar button (`WS_EX_TOOLWINDOW`),
+/// zeroes legacy alpha, and immediately hides with `SW_HIDE` once shown.
+/// `IShellWindows` still reads hidden Explorer windows (issue #781).
+fn suppress_window(hwnd: HWND, hide_now: bool) -> Option<SuppressState> {
+    let disabled_transitions = set_transitions_disabled(hwnd, true);
+    let mut hid_window = false;
+    if hide_now || unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        // Hide FIRST (after disabling DWM transitions) so a newly shown Win11 frame disappears immediately.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        hid_window = true;
+    }
     let old_ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-    let layered = WS_EX_LAYERED.0 as isize;
-    if (old_ex & layered) == 0 {
-        unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, old_ex | layered) };
+    let next_ex = suppressed_ex_style(old_ex);
+    if next_ex != old_ex {
+        unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex) };
     }
     let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA) };
-    Some(old_ex)
+    Some(SuppressState { saved_ex_style: old_ex, hid_window, disabled_transitions })
 }
 
 fn reassert_suppressed(hwnd: HWND) {
     let cur_ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-    let layered = WS_EX_LAYERED.0 as isize;
-    if (cur_ex & layered) == 0 {
-        unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cur_ex | layered) };
+    let next_ex = suppressed_ex_style(cur_ex);
+    if next_ex != cur_ex {
+        unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex) };
     }
     let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA) };
+    let _ = set_transitions_disabled(hwnd, true);
 }
 
-/// Restores a suppressed Explorer window (e.g., Control Panel or This PC) to its exact original style & opacity.
-fn restore_window(hwnd: HWND, saved_ex_style: Option<isize>) {
+fn hide_suppressed(hwnd: HWND) {
+    // Disable transitions and hide FIRST for minimum latency before Win11 XAML Islands commit a visible frame.
+    let _ = set_transitions_disabled(hwnd, true);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    reassert_suppressed(hwnd);
+}
+
+/// Restores a suppressed Explorer window (e.g., Control Panel or This PC) to its exact original style,
+/// DWM transition behavior, opacity, and visibility (only calling `SW_SHOW` if WE hid a shown window).
+fn restore_window(hwnd: HWND, suppress: Option<SuppressState>) {
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         return;
     }
-    let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) };
-    if let Some(old_ex) = saved_ex_style
-        && (old_ex & WS_EX_LAYERED.0 as isize) == 0
-    {
-        unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, old_ex) };
+    if let Some(st) = suppress {
+        let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) };
+        unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, st.saved_ex_style) };
+        if st.disabled_transitions {
+            let _ = set_transitions_disabled(hwnd, false);
+        }
+        if st.hid_window {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+        }
     }
     let _ = unsafe { RedrawWindow(Some(hwnd), None, None, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN) };
 }
@@ -395,10 +454,7 @@ fn hide_and_close_window(cab: isize, attempts: u32) {
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         return;
     }
-    reassert_suppressed(hwnd);
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_HIDE);
-    }
+    hide_suppressed(hwnd);
     let _ = crate::look::target::close_explorer_window(cab);
     let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
     if attempts >= 2 {
@@ -549,7 +605,10 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_
             let mut list = w.borrow_mut();
             if let Some(p) = list.iter_mut().find(|p| p.target == PendingTarget::Window(key)) {
                 if matches!(event, EVENT_OBJECT_SHOW | EVENT_SYSTEM_FOREGROUND) {
-                    reassert_suppressed(hwnd);
+                    hide_suppressed(hwnd);
+                    if let Some(st) = p.suppress.as_mut() {
+                        st.hid_window = true;
+                    }
                     // Hidden-created Win11 frames get a fresh grace window once they actually become visible.
                     if p.shown_at.is_none() {
                         let now = Instant::now();
@@ -580,20 +639,21 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_
             }
             return;
         }
-        let visible_now = unsafe { IsWindowVisible(hwnd) }.as_bool();
+        let showing_now = matches!(event, EVENT_OBJECT_SHOW | EVENT_SYSTEM_FOREGROUND)
+            || unsafe { IsWindowVisible(hwnd) }.as_bool();
         let now = Instant::now();
-        let saved_ex_style = suppress_window(hwnd);
+        let suppress = suppress_window(hwnd, showing_now);
         WAITING.with(|w| {
             w.borrow_mut().push(PendingWindow {
                 target: PendingTarget::Window(key),
                 tab_hint: None,
                 first_seen: now,
-                shown_at: visible_now.then_some(now),
+                shown_at: showing_now.then_some(now),
                 folder_seen_at: None,
                 non_fs_seen_at: None,
                 last_caught: None,
                 last_probe_transient: true,
-                saved_ex_style,
+                suppress,
             });
         });
         ensure_timer();
@@ -653,7 +713,7 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_
             SEEN.with(|s| {
                 s.borrow_mut().insert(cab_key);
             });
-            let saved_ex_style = suppress_window(cabinet);
+            let suppress = suppress_window(cabinet, true);
             WAITING.with(|w| {
                 w.borrow_mut().push(PendingWindow {
                     target: PendingTarget::Window(cab_key),
@@ -664,7 +724,7 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_
                     non_fs_seen_at: None,
                     last_caught: None,
                     last_probe_transient: true,
-                    saved_ex_style,
+                    suppress,
                 });
             });
         } else {
@@ -678,7 +738,7 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_
                     non_fs_seen_at: None,
                     last_caught: None,
                     last_probe_transient: true,
-                    saved_ex_style: None,
+                    suppress: None,
                 });
             });
         }
@@ -867,7 +927,7 @@ fn tick_all() {
         WAITING.with(|w| {
             for p in w.borrow_mut().drain(..) {
                 if let PendingTarget::Window(cab) = p.target {
-                    restore_window(HWND(cab as *mut _), p.saved_ex_style);
+                    restore_window(HWND(cab as *mut _), p.suppress);
                 }
             }
         });
@@ -918,9 +978,18 @@ fn tick_all() {
         );
         match decision {
             PendingDecision::KeepWaiting => {
-                // Keep transparent while waiting so Explorer can't flash if it re-styled itself.
+                // Keep hidden/suppressed while waiting so Win11 XAML Islands never flash on screen.
                 if let PendingTarget::Window(cab) = p.target {
-                    reassert_suppressed(HWND(cab as *mut _));
+                    let hwnd = HWND(cab as *mut _);
+                    let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+                    if visible || p.suppress.as_ref().is_some_and(|s| s.hid_window) {
+                        hide_suppressed(hwnd);
+                        if let Some(st) = p.suppress.as_mut() {
+                            st.hid_window = true;
+                        }
+                    } else {
+                        reassert_suppressed(hwnd);
+                    }
                 }
                 keep.push(p);
             }
@@ -931,7 +1000,7 @@ fn tick_all() {
             PendingDecision::Restore => match p.target {
                 PendingTarget::Window(cab) => {
                     let hwnd = HWND(cab as *mut _);
-                    restore_window(hwnd, p.saved_ex_style);
+                    restore_window(hwnd, p.suppress);
                     let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
                     if !visible {
                         // Hidden preloaded frames stay out of SEEN so they are still caught if Windows shows them later.
@@ -1157,5 +1226,14 @@ mod tests {
             decide_close_retry(Duration::from_millis(10), CLOSE_MAX_WAIT),
             CloseRetryAction::GiveUp
         );
+    }
+
+    #[test]
+    fn suppressed_ex_style_adds_layered_and_toolwindow_and_clears_appwindow() {
+        let orig = WS_EX_APPWINDOW.0 as isize;
+        let next = suppressed_ex_style(orig);
+        assert_ne!(next & WS_EX_LAYERED.0 as isize, 0);
+        assert_ne!(next & WS_EX_TOOLWINDOW.0 as isize, 0);
+        assert_eq!(next & WS_EX_APPWINDOW.0 as isize, 0);
     }
 }
