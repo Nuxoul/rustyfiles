@@ -40,17 +40,22 @@ pub use com::*;
 mod com {
     use std::cell::RefCell;
     use std::ffi::c_void;
+    use std::rc::{Rc, Weak};
 
-    use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_NOINTERFACE, E_POINTER, ERROR_CANCELLED, HWND, S_FALSE, S_OK};
-    use windows::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree, IClassFactory, IClassFactory_Impl};
+    use windows::Win32::Foundation::{
+        CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_NOINTERFACE, E_NOTIMPL, E_POINTER, ERROR_CANCELLED, HWND, LPARAM, LRESULT, POINT, PROPERTYKEY, RECT, S_FALSE, S_OK, WPARAM,
+    };
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree, IClassFactory, IClassFactory_Impl, IServiceProvider, IServiceProvider_Impl, IServiceProvider_Vtbl, IStream};
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::Ole::{IObjectWithSite, IObjectWithSite_Impl, IObjectWithSite_Vtbl, IOleWindow, IOleWindow_Impl, IOleWindow_Vtbl, OLEMENUGROUPWIDTHS};
+    use windows::Win32::UI::Controls::{LPFNSVADDPROPSHEETPAGE, TBBUTTON};
     use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
     use windows::Win32::UI::Shell::Common::{COMDLG_FILTERSPEC, ITEMIDLIST};
     use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyDescriptionList, IPropertyStore};
     use windows::Win32::UI::Shell::*;
-    use windows::Win32::System::Ole::IOleWindow;
-    use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
-    use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR, PWSTR, Ref, Result, implement, w};
+    use windows::Win32::UI::WindowsAndMessaging::{HMENU, MSG, SetForegroundWindow};
+    use windows::core::{GUID, HRESULT, IUnknown, Interface, PCSTR, PCWSTR, PWSTR, Ref, Result, implement, w};
     use windows_core::{BOOL as WBOOL, IUnknownImpl as _};
 
     use crate::proto::{Filter, Mode, Request};
@@ -143,10 +148,15 @@ mod com {
         let mut pidls: Vec<*mut ITEMIDLIST> = Vec::new();
         for p in paths {
             let wide: Vec<u16> = p.encode_utf16().chain(std::iter::once(0)).collect();
-            let pidl = unsafe { SHSimpleIDListFromPath(PCWSTR(wide.as_ptr())) };
+            let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+            let parsed = unsafe { SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None) }.is_ok() && !pidl.is_null();
+            let pidl = if parsed { pidl } else { unsafe { SHSimpleIDListFromPath(PCWSTR(wide.as_ptr())) } };
             if !pidl.is_null() {
                 pidls.push(pidl);
             }
+        }
+        if pidls.is_empty() {
+            return Err(E_FAIL.into());
         }
         let consts: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| *p as *const _).collect();
         let r = unsafe { SHCreateShellItemArrayFromIDLists(&consts) };
@@ -190,25 +200,32 @@ mod com {
         probe: Option<String>,
         /// While `Show` runs: the window that owns it, which is what the dialog's window is as far as the app can tell (`IOleWindow`).
         showing_owner: Option<isize>,
+        /// While Windows' own dialog (`self.real.Show`) is running: `IServiceProvider` queries pass through to it directly.
+        showing_real: bool,
+        /// Folder flags set via `IFolderView2::SetCurrentFolderFlags`.
+        folder_flags: u32,
+        /// View mode set via `IFolderView::SetCurrentViewMode`.
+        view_mode: u32,
     }
 
     // not agile: Windows' dialog answers no to IAgileObject and IMarshal, so apps in another apartment get COM's proxy as they do with it
-    #[implement(IFileOpenDialog, IFileSaveDialog, IFileDialog2, IFileDialogCustomize, IOleWindow, windows::Win32::System::Ole::IObjectWithSite, Agile = false)]
+    #[implement(IFileOpenDialog, IFileSaveDialog, IFileDialog2, IFileDialogCustomize, IOleWindow, IObjectWithSite, IServiceProvider, Agile = false)]
     pub struct Dialog {
         save: bool,
         real: IFileDialog,
-        st: RefCell<State>,
+        st: Rc<RefCell<State>>,
     }
 
     /// The interfaces a [`Dialog`] has a table for, with the number of entries in each.
-    const TABLES: [(GUID, usize); 7] = [
+    const TABLES: [(GUID, usize); 8] = [
         (IUnknown::IID, size_of::<windows_core::IInspectable_Vtbl>() / size_of::<usize>()),
         (IFileOpenDialog::IID, size_of::<IFileOpenDialog_Vtbl>() / size_of::<usize>()),
         (IFileSaveDialog::IID, size_of::<IFileSaveDialog_Vtbl>() / size_of::<usize>()),
         (IFileDialog2::IID, size_of::<IFileDialog2_Vtbl>() / size_of::<usize>()),
         (IFileDialogCustomize::IID, size_of::<IFileDialogCustomize_Vtbl>() / size_of::<usize>()),
-        (IOleWindow::IID, size_of::<windows::Win32::System::Ole::IOleWindow_Vtbl>() / size_of::<usize>()),
-        (windows::Win32::System::Ole::IObjectWithSite::IID, size_of::<windows::Win32::System::Ole::IObjectWithSite_Vtbl>() / size_of::<usize>()),
+        (IOleWindow::IID, size_of::<IOleWindow_Vtbl>() / size_of::<usize>()),
+        (IObjectWithSite::IID, size_of::<IObjectWithSite_Vtbl>() / size_of::<usize>()),
+        (IServiceProvider::IID, size_of::<IServiceProvider_Vtbl>() / size_of::<usize>()),
     ];
 
     /// Our copies of the tables, one per original: `[original table, QueryInterface without IInspectable, the rest of the original]`.
@@ -270,7 +287,7 @@ mod com {
             // Windows' defaults (a Save dialog asks before overwriting): an app that never calls
             // SetOptions relies on them
             let options = unsafe { real.GetOptions() }.unwrap_or_default();
-            Ok(Dialog { save, real, st: RefCell::new(State { type_index: 1, options, ..Default::default() }) })
+            Ok(Dialog { save, real, st: Rc::new(RefCell::new(State { type_index: 1, options, view_mode: FVM_DETAILS.0 as u32, ..Default::default() })) })
         }
 
         fn request(&self, owner: HWND) -> Request {
@@ -359,6 +376,24 @@ mod com {
             }
             crate::proto::folder_label_from(&for_folder, &for_file)
         }
+
+        /// Shows Windows' own dialog, clearing `showing_owner` and marking `showing_real` so `IOleWindow` and
+        /// `IServiceProvider` pass through to the live native dialog for the duration of the call.
+        fn show_real(&self, owner: HWND) -> Result<()> {
+            struct RealGuard<'a>(&'a RefCell<State>);
+            impl Drop for RealGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.borrow_mut().showing_real = false;
+                }
+            }
+            {
+                let mut st = self.st.borrow_mut();
+                st.showing_owner = None;
+                st.showing_real = true;
+            }
+            let _guard = RealGuard(&self.st);
+            unsafe { self.real.Show(Some(owner)) }
+        }
     }
 
     impl IModalWindow_Impl for Dialog_Impl {
@@ -375,7 +410,7 @@ mod com {
             let off = std::env::var_os("RUSTYFILES_DIALOG_OFF").is_some();
             if off || self.st.borrow().customized {
                 crate::log(&format!("show: Windows' dialog (customized={})", self.st.borrow().customized));
-                return unsafe { self.real.Show(Some(owner)) };
+                return self.show_real(owner);
             }
             let folder_label = self.folder_label();
             let mut req = self.request(owner);
@@ -398,7 +433,9 @@ mod com {
             }
             // Windows' dialog tells its event sinks that its first folder is in place (OnFolderChange) as it opens. Firefox's input
             // protection (FileDialogInputProtector) refuses any OnFileOk that comes before that, or within its delay after it, with
-            // S_FALSE: without this every pick in Firefox was refused (issue 116). Told now, before the user is asked.
+            // S_FALSE: without this every pick in Firefox was refused (issue 116). Told now, before the user is asked — and BEFORE
+            // `showing_owner` is set, so sinks that try to subclass `IOleWindow::GetWindow()` in OnFolderChange (such as QQNT's
+            // FileAndFolderSelectDialog) do not subclass the app's own owner window.
             {
                 let sinks: Vec<IFileDialogEvents> = self.st.borrow().sinks.iter().map(|(_, s)| s.clone()).collect();
                 if !sinks.is_empty()
@@ -424,12 +461,12 @@ mod com {
             let Some(resp) = answer else {
                 // rustyfiles couldn't help: Windows' dialog, set up as the app asked
                 crate::log(&format!("show: no answer from rustyfiles ({:?}), Windows' dialog", req.mode));
-                return unsafe { self.real.Show(Some(owner)) };
+                return self.show_real(owner);
             };
             if resp.windows {
                 // "Use Windows' dialog for this app": this time already (later ones are not wrapped at all, see the factory)
                 crate::log("show: the user chose Windows' dialog for this app");
-                return unsafe { self.real.Show(Some(owner)) };
+                return self.show_real(owner);
             }
             if !resp.ok || resp.paths.is_empty() {
                 crate::log("show: cancelled");
@@ -476,17 +513,17 @@ mod com {
     // "accepted" (Chrome answers E_NOTIMPL), and WPF, which had read nothing, gave the app the name the app had put in itself, with
     // no folder. Windows' dialog object has the interface. While rustyfiles is picking, the "dialog window" is the app's own window
     // that owns it; otherwise Windows' dialog answers.
-    impl windows::Win32::System::Ole::IOleWindow_Impl for Dialog_Impl {
+    impl IOleWindow_Impl for Dialog_Impl {
         fn GetWindow(&self) -> Result<HWND> {
             trace("GetWindow");
             if let Some(h) = self.st.borrow().showing_owner {
                 return Ok(HWND(h as *mut c_void));
             }
-            unsafe { self.real.cast::<windows::Win32::System::Ole::IOleWindow>()?.GetWindow() }
+            unsafe { self.real.cast::<IOleWindow>()?.GetWindow() }
         }
         fn ContextSensitiveHelp(&self, enter: WBOOL) -> Result<()> {
             trace("ContextSensitiveHelp");
-            unsafe { self.real.cast::<windows::Win32::System::Ole::IOleWindow>()?.ContextSensitiveHelp(enter.as_bool()) }
+            unsafe { self.real.cast::<IOleWindow>()?.ContextSensitiveHelp(enter.as_bool()) }
         }
     }
 
@@ -502,14 +539,390 @@ mod com {
         }
     }
 
-    impl windows::Win32::System::Ole::IObjectWithSite_Impl for Dialog_Impl {
+    impl IObjectWithSite_Impl for Dialog_Impl {
         fn SetSite(&self, site: Ref<IUnknown>) -> Result<()> {
             trace("SetSite");
-            unsafe { self.real.cast::<windows::Win32::System::Ole::IObjectWithSite>()?.SetSite(site.as_ref()) }
+            unsafe { self.real.cast::<IObjectWithSite>()?.SetSite(site.as_ref()) }
         }
         fn GetSite(&self, iid: *const GUID, out: *mut *mut c_void) -> Result<()> {
             trace("GetSite");
-            unsafe { (Interface::vtable(&self.real.cast::<windows::Win32::System::Ole::IObjectWithSite>()?).GetSite)(Interface::as_raw(&self.real.cast::<windows::Win32::System::Ole::IObjectWithSite>()?), iid, out).ok() }
+            let s = self.real.cast::<IObjectWithSite>()?;
+            unsafe { (Interface::vtable(&s).GetSite)(Interface::as_raw(&s), iid, out).ok() }
+        }
+    }
+
+    // Apps such as QQNT (`FileAndFolderSelectDialog`) query `IServiceProvider` -> `SID_STopLevelBrowser` ->
+    // `IShellBrowser::QueryActiveShellView` -> `IFolderView2` in `OnFolderChange`, then read the picked paths from
+    // `IFolderView2::GetSelection` in `OnFileOk` without ever calling `IFileOpenDialog::GetResults`. When Windows'
+    // own dialog is on screen (`showing_real`), queries go straight to `self.real`; otherwise we serve a lightweight
+    // `IShellBrowser` / `IFolderView2` backed by a `Weak<RefCell<State>>` so there is no COM reference cycle.
+    impl IServiceProvider_Impl for Dialog_Impl {
+        fn QueryService(&self, guidservice: *const GUID, riid: *const GUID, ppvobject: *mut *mut c_void) -> Result<()> {
+            trace("QueryService");
+            if guidservice.is_null() || riid.is_null() || ppvobject.is_null() {
+                return Err(E_POINTER.into());
+            }
+            unsafe { *ppvobject = std::ptr::null_mut() };
+            if !self.st.borrow().showing_real {
+                let svc = unsafe { *guidservice };
+                if svc == SID_STopLevelBrowser || svc == IShellBrowser::IID {
+                    let browser: IUnknown = DialogShellBrowser { st: Rc::downgrade(&self.st) }.into();
+                    let hr = unsafe { browser.query(riid, ppvobject) };
+                    if hr.is_ok() {
+                        return Ok(());
+                    }
+                }
+            }
+            let sp = self.real.cast::<IServiceProvider>()?;
+            unsafe { (Interface::vtable(&sp).QueryService)(Interface::as_raw(&sp), guidservice, riid, ppvobject).ok() }
+        }
+    }
+
+    #[implement(IShellBrowser, Agile = false)]
+    struct DialogShellBrowser {
+        st: Weak<RefCell<State>>,
+    }
+
+    impl IOleWindow_Impl for DialogShellBrowser_Impl {
+        fn GetWindow(&self) -> Result<HWND> {
+            let st = self.st.upgrade().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            if let Some(h) = st.borrow().showing_owner {
+                return Ok(HWND(h as *mut c_void));
+            }
+            Err(E_FAIL.into())
+        }
+        fn ContextSensitiveHelp(&self, _enter: WBOOL) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+    }
+
+    impl IShellBrowser_Impl for DialogShellBrowser_Impl {
+        fn InsertMenusSB(&self, _: HMENU, _: *mut OLEMENUGROUPWIDTHS) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn SetMenuSB(&self, _: HMENU, _: isize, _: HWND) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn RemoveMenusSB(&self, _: HMENU) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn SetStatusTextSB(&self, _: &PCWSTR) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn EnableModelessSB(&self, _: WBOOL) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn TranslateAcceleratorSB(&self, _: *const MSG, _: u16) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn BrowseObject(&self, _: *const ITEMIDLIST, _: u32) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetViewStateStream(&self, _: u32) -> Result<IStream> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetControlWindow(&self, _: u32) -> Result<HWND> {
+            Err(E_NOTIMPL.into())
+        }
+        fn SendControlMsg(&self, _: u32, _: u32, _: WPARAM, _: LPARAM, _: *mut LRESULT) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn QueryActiveShellView(&self) -> Result<IShellView> {
+            trace("IShellBrowser::QueryActiveShellView");
+            if self.st.upgrade().is_none() {
+                return Err(E_FAIL.into());
+            }
+            Ok(DialogFolderView { st: self.st.clone() }.into())
+        }
+        fn OnViewWindowActive(&self, _: Ref<IShellView>) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn SetToolbarItems(&self, _: *const TBBUTTON, _: u32, _: u32) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+    }
+
+    #[implement(IShellView, IFolderView2, Agile = false)]
+    struct DialogFolderView {
+        st: Weak<RefCell<State>>,
+    }
+
+    impl DialogFolderView {
+        fn selection_paths(&self, none_implies_folder: bool) -> Result<(Vec<String>, bool)> {
+            let st = self.st.upgrade().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            let st = st.borrow();
+            if let Some(p) = st.probe.as_ref() {
+                return Ok((vec![p.clone()], false));
+            }
+            if let Some(r) = st.result.as_ref().filter(|r| !r.is_empty()) {
+                return Ok((r.clone(), true));
+            }
+            if none_implies_folder && let Some(dir) = st.folder.clone().or_else(|| st.default_folder.clone()) {
+                return Ok((vec![dir], false));
+            }
+            Ok((Vec::new(), false))
+        }
+
+        fn current_folder(&self) -> Option<String> {
+            let st = self.st.upgrade()?;
+            let st = st.borrow();
+            st.result
+                .as_ref()
+                .and_then(|r| r.first())
+                .and_then(|first| std::path::Path::new(first).parent().map(|d| d.to_string_lossy().into_owned()))
+                .or_else(|| st.folder.clone())
+                .or_else(|| st.default_folder.clone())
+        }
+    }
+
+    impl IOleWindow_Impl for DialogFolderView_Impl {
+        fn GetWindow(&self) -> Result<HWND> {
+            let st = self.st.upgrade().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            if let Some(h) = st.borrow().showing_owner {
+                return Ok(HWND(h as *mut c_void));
+            }
+            Err(E_FAIL.into())
+        }
+        fn ContextSensitiveHelp(&self, _enter: WBOOL) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+    }
+
+    impl IShellView_Impl for DialogFolderView_Impl {
+        fn TranslateAccelerator(&self, _: *const MSG) -> HRESULT {
+            S_FALSE
+        }
+        fn EnableModeless(&self, _: WBOOL) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn UIActivate(&self, _: u32) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn Refresh(&self) -> Result<()> {
+            Ok(())
+        }
+        fn CreateViewWindow(&self, _: Ref<IShellView>, _: *const FOLDERSETTINGS, _: Ref<IShellBrowser>, _: *const RECT) -> Result<HWND> {
+            Err(E_NOTIMPL.into())
+        }
+        fn DestroyViewWindow(&self) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetCurrentInfo(&self) -> Result<FOLDERSETTINGS> {
+            let st = self.st.upgrade().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            let st = st.borrow();
+            Ok(FOLDERSETTINGS { ViewMode: st.view_mode, fFlags: st.folder_flags })
+        }
+        fn AddPropertySheetPages(&self, _: u32, _: LPFNSVADDPROPSHEETPAGE, _: LPARAM) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn SaveViewState(&self) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn SelectItem(&self, _: *const ITEMIDLIST, _: u32) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetItemObject(&self, uitem: &_SVGIO, riid: *const GUID, ppv: *mut *mut c_void) -> Result<()> {
+            if riid.is_null() || ppv.is_null() {
+                return Err(E_POINTER.into());
+            }
+            unsafe { *ppv = std::ptr::null_mut() };
+            let kind = uitem.0 & SVGIO_TYPE_MASK.0;
+            if kind == SVGIO_SELECTION.0 || kind == SVGIO_ALLVIEW.0 {
+                let (paths, _) = self.selection_paths(false)?;
+                if !paths.is_empty() && unsafe { *riid } == IShellItemArray::IID {
+                    let arr = items_for(&paths)?;
+                    return unsafe { arr.query(riid, ppv).ok() };
+                }
+            }
+            Err(E_NOTIMPL.into())
+        }
+    }
+
+    impl IFolderView_Impl for DialogFolderView_Impl {
+        fn GetCurrentViewMode(&self) -> Result<u32> {
+            let st = self.st.upgrade().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            Ok(st.borrow().view_mode)
+        }
+        fn SetCurrentViewMode(&self, viewmode: u32) -> Result<()> {
+            let st = self.st.upgrade().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            st.borrow_mut().view_mode = viewmode;
+            Ok(())
+        }
+        fn GetFolder(&self, riid: *const GUID, ppv: *mut *mut c_void) -> Result<()> {
+            if riid.is_null() || ppv.is_null() {
+                return Err(E_POINTER.into());
+            }
+            unsafe { *ppv = std::ptr::null_mut() };
+            let dir = self.current_folder().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            let item = item_for(&dir)?;
+            unsafe { item.query(riid, ppv).ok() }
+        }
+        fn Item(&self, _: i32) -> Result<*mut ITEMIDLIST> {
+            Err(E_NOTIMPL.into())
+        }
+        fn ItemCount(&self, uflags: &_SVGIO) -> Result<i32> {
+            let kind = uflags.0 & SVGIO_TYPE_MASK.0;
+            if kind == SVGIO_SELECTION.0 || kind == SVGIO_ALLVIEW.0 {
+                let (paths, _) = self.selection_paths(false)?;
+                return Ok(paths.len() as i32);
+            }
+            Ok(0)
+        }
+        fn Items(&self, uflags: &_SVGIO, riid: *const GUID, ppv: *mut *mut c_void) -> Result<()> {
+            if riid.is_null() || ppv.is_null() {
+                return Err(E_POINTER.into());
+            }
+            unsafe { *ppv = std::ptr::null_mut() };
+            let kind = uflags.0 & SVGIO_TYPE_MASK.0;
+            if kind == SVGIO_SELECTION.0 || kind == SVGIO_ALLVIEW.0 {
+                let (paths, _) = self.selection_paths(false)?;
+                if paths.is_empty() {
+                    return Err(E_FAIL.into());
+                }
+                let arr = items_for(&paths)?;
+                return unsafe { arr.query(riid, ppv).ok() };
+            }
+            Err(E_NOTIMPL.into())
+        }
+        fn GetSelectionMarkedItem(&self) -> Result<i32> {
+            let (paths, _) = self.selection_paths(false)?;
+            if paths.is_empty() { Err(E_FAIL.into()) } else { Ok(0) }
+        }
+        fn GetFocusedItem(&self) -> Result<i32> {
+            let (paths, _) = self.selection_paths(false)?;
+            if paths.is_empty() { Err(E_FAIL.into()) } else { Ok(0) }
+        }
+        fn GetItemPosition(&self, _: *const ITEMIDLIST) -> Result<POINT> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetSpacing(&self, _: *mut POINT) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetDefaultSpacing(&self) -> Result<POINT> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetAutoArrange(&self) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn SelectItem(&self, _: i32, _: u32) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn SelectAndPositionItems(&self, _: u32, _: *const *const ITEMIDLIST, _: *const POINT, _: u32) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+    }
+
+    impl IFolderView2_Impl for DialogFolderView_Impl {
+        fn SetGroupBy(&self, _: *const PROPERTYKEY, _: WBOOL) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetGroupBy(&self, _: *mut PROPERTYKEY, _: *mut WBOOL) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn SetViewProperty(&self, _: *const ITEMIDLIST, _: *const PROPERTYKEY, _: *const PROPVARIANT) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetViewProperty(&self, _: *const ITEMIDLIST, _: *const PROPERTYKEY) -> Result<PROPVARIANT> {
+            Err(E_NOTIMPL.into())
+        }
+        fn SetTileViewProperties(&self, _: *const ITEMIDLIST, _: &PCWSTR) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn SetExtendedTileViewProperties(&self, _: *const ITEMIDLIST, _: &PCWSTR) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn SetText(&self, _: FVTEXTTYPE, _: &PCWSTR) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn SetCurrentFolderFlags(&self, dwmask: u32, dwflags: u32) -> Result<()> {
+            trace("IFolderView2::SetCurrentFolderFlags");
+            let st = self.st.upgrade().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            let mut st = st.borrow_mut();
+            st.folder_flags = (st.folder_flags & !dwmask) | (dwflags & dwmask);
+            Ok(())
+        }
+        fn GetCurrentFolderFlags(&self) -> Result<u32> {
+            trace("IFolderView2::GetCurrentFolderFlags");
+            let st = self.st.upgrade().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            Ok(st.borrow().folder_flags)
+        }
+        fn GetSortColumnCount(&self) -> Result<i32> {
+            Err(E_NOTIMPL.into())
+        }
+        fn SetSortColumns(&self, _: *const SORTCOLUMN, _: i32) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetSortColumns(&self, _: *mut SORTCOLUMN, _: i32) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetItem(&self, iitem: i32, riid: *const GUID, ppv: *mut *mut c_void) -> Result<()> {
+            if riid.is_null() || ppv.is_null() {
+                return Err(E_POINTER.into());
+            }
+            unsafe { *ppv = std::ptr::null_mut() };
+            let (paths, _) = self.selection_paths(false)?;
+            let idx = usize::try_from(iitem).map_err(|_| windows::core::Error::from(E_FAIL))?;
+            let path = paths.get(idx).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            let item = item_for(path)?;
+            unsafe { item.query(riid, ppv).ok() }
+        }
+        fn GetVisibleItem(&self, _: i32, _: WBOOL) -> Result<i32> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetSelectedItem(&self, istart: i32) -> Result<i32> {
+            let (paths, _) = self.selection_paths(false)?;
+            let next = if istart < 0 { 0 } else { istart.saturating_add(1) };
+            if (next as usize) < paths.len() { Ok(next) } else { Err(E_FAIL.into()) }
+        }
+        fn GetSelection(&self, fnoneimpliesfolder: WBOOL) -> Result<IShellItemArray> {
+            trace("IFolderView2::GetSelection");
+            let (paths, is_result) = self.selection_paths(fnoneimpliesfolder.as_bool())?;
+            if paths.is_empty() {
+                return Err(E_FAIL.into());
+            }
+            let a = items_for(&paths);
+            if is_result {
+                crate::log(&format!("IFolderView2::GetSelection -> {}", if a.is_ok() { "ok" } else { "FAILED" }));
+            }
+            a
+        }
+        fn GetSelectionState(&self, _: *const ITEMIDLIST) -> Result<u32> {
+            Err(E_NOTIMPL.into())
+        }
+        fn InvokeVerbOnSelection(&self, _: &PCSTR) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn SetViewModeAndIconSize(&self, uviewmode: FOLDERVIEWMODE, _: i32) -> Result<()> {
+            let st = self.st.upgrade().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            st.borrow_mut().view_mode = uviewmode.0 as u32;
+            Ok(())
+        }
+        fn GetViewModeAndIconSize(&self, puviewmode: *mut FOLDERVIEWMODE, piimagesize: *mut i32) -> Result<()> {
+            let st = self.st.upgrade().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            unsafe {
+                if !puviewmode.is_null() {
+                    *puviewmode = FOLDERVIEWMODE(st.borrow().view_mode as i32);
+                }
+                if !piimagesize.is_null() {
+                    *piimagesize = 16;
+                }
+            }
+            Ok(())
+        }
+        fn SetGroupSubsetCount(&self, _: u32) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetGroupSubsetCount(&self) -> Result<u32> {
+            Err(E_NOTIMPL.into())
+        }
+        fn SetRedraw(&self, _: WBOOL) -> Result<()> {
+            Ok(())
+        }
+        fn IsMoveInSameFolder(&self) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn DoRename(&self) -> Result<()> {
+            Err(E_NOTIMPL.into())
         }
     }
 
@@ -676,8 +1089,13 @@ mod com {
         }
         fn GetSelectedItems(&self) -> Result<IShellItemArray> {
             trace("GetSelectedItems");
+            if let Some(p) = self.st.borrow().probe.clone() {
+                return items_for(&[p]);
+            }
             if let Some(r) = self.st.borrow().result.as_ref() {
-                return items_for(r);
+                let a = items_for(r);
+                crate::log(&format!("GetSelectedItems -> {}", if a.is_ok() { "ok" } else { "FAILED" }));
+                return a;
             }
             unsafe { self.real.cast::<IFileOpenDialog>()?.GetSelectedItems() }
         }
@@ -911,11 +1329,12 @@ mod com {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
                 for save in [false, true] {
                     let unk = make(save).unwrap();
-                    let froms: [IUnknown; 4] = [
+                    let froms: [IUnknown; 5] = [
                         unk.clone(),
                         unk.cast::<IFileDialog>().unwrap().cast().unwrap(),
                         unk.cast::<IFileDialogCustomize>().unwrap().into(),
                         unk.cast::<IOleWindow>().unwrap().into(),
+                        unk.cast::<IServiceProvider>().unwrap().into(),
                     ];
                     for from in &froms {
                         for iid in NO {
@@ -1102,6 +1521,116 @@ mod com {
             assert_eq!(path, picked, "the app gets the path picked in rustyfiles, not its own default name");
             // outside Show, Windows' dialog answers (it has no window: an error, not a stale owner)
             let _ = unsafe { dialog.cast::<IOleWindow>().unwrap().GetWindow() };
+        }
+
+        /// Mirrors QQNT's `FileAndFolderSelectDialog` (`FileDialogHandler`): in `OnFolderChange`, it queries
+        /// `IServiceProvider` -> `SID_STopLevelBrowser` -> `IShellBrowser::QueryActiveShellView` -> `IFolderView2`,
+        /// sets folder flags, checks `IOleWindow::GetWindow()`, and in `OnFileOk` reads picked paths exclusively from
+        /// `IFolderView2::GetSelection(FALSE)` without ever calling `IFileOpenDialog::GetResults`.
+        #[implement(IFileDialogEvents)]
+        struct QqLike {
+            view: RefCell<Option<IFolderView2>>,
+            folder_window_in_change: std::rc::Rc<RefCell<Option<isize>>>,
+            got: std::rc::Rc<RefCell<Vec<(String, bool)>>>,
+        }
+
+        #[allow(non_snake_case)]
+        impl IFileDialogEvents_Impl for QqLike_Impl {
+            fn OnFileOk(&self, _pfd: Ref<IFileDialog>) -> Result<()> {
+                let Some(fv2) = self.view.borrow().clone() else {
+                    return Ok(());
+                };
+                let arr = unsafe { fv2.GetSelection(false)? };
+                let count = unsafe { arr.GetCount()? };
+                let mut out = Vec::new();
+                for i in 0..count {
+                    let item = unsafe { arr.GetItemAt(i)? };
+                    let pw = unsafe { item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)? };
+                    let path = unsafe { pw.to_string()? };
+                    unsafe { CoTaskMemFree(Some(pw.0 as *const c_void)) };
+                    let attrs = unsafe { item.GetAttributes(windows::Win32::System::SystemServices::SFGAO_FILESYSTEM)? };
+                    let is_fs = attrs.0 & windows::Win32::System::SystemServices::SFGAO_FILESYSTEM.0 != 0;
+                    out.push((path, is_fs));
+                }
+                *self.got.borrow_mut() = out;
+                Ok(())
+            }
+            fn OnFolderChanging(&self, _: Ref<IFileDialog>, _: Ref<IShellItem>) -> Result<()> {
+                Ok(())
+            }
+            fn OnFolderChange(&self, pfd: Ref<IFileDialog>) -> Result<()> {
+                let d = pfd.ok()?;
+                let sp: IServiceProvider = d.cast()?;
+                let browser: IShellBrowser = unsafe { sp.QueryService(&SID_STopLevelBrowser)? };
+                let shell_view = unsafe { browser.QueryActiveShellView()? };
+                let fv2: IFolderView2 = shell_view.cast()?;
+                let flags = unsafe { fv2.GetCurrentFolderFlags()? };
+                unsafe { fv2.SetCurrentFolderFlags(flags | 0x1000_0000, flags | 0x1000_0000)? };
+                assert_eq!(unsafe { fv2.GetCurrentFolderFlags()? }, flags | 0x1000_0000);
+                *self.view.borrow_mut() = Some(fv2);
+                // `showing_owner` is NOT set yet during OnFolderChange, so `IOleWindow::GetWindow` delegates to
+                // the unshown native dialog (returns null / error) and never exposes the app's own owner HWND
+                let hwnd = unsafe { d.cast::<IOleWindow>()?.GetWindow() }.ok().map_or(0, |h| h.0 as isize);
+                *self.folder_window_in_change.borrow_mut() = Some(hwnd);
+                Ok(())
+            }
+            fn OnSelectionChange(&self, _: Ref<IFileDialog>) -> Result<()> {
+                Ok(())
+            }
+            fn OnShareViolation(&self, _: Ref<IFileDialog>, _: Ref<IShellItem>) -> Result<FDE_SHAREVIOLATION_RESPONSE> {
+                Ok(FDESVR_DEFAULT)
+            }
+            fn OnTypeChange(&self, _: Ref<IFileDialog>) -> Result<()> {
+                Ok(())
+            }
+            fn OnOverwrite(&self, _: Ref<IFileDialog>, _: Ref<IShellItem>) -> Result<FDE_OVERWRITE_RESPONSE> {
+                Ok(FDEOR_DEFAULT)
+            }
+        }
+
+        #[test]
+        fn qq_like_sink_reads_selection_from_folder_view2_in_on_file_ok() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let dir = std::env::temp_dir().join(format!("rf-dialog-qq-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let dir = dir.canonicalize().map(|p| std::path::PathBuf::from(p.to_string_lossy().trim_start_matches(r"\\?\"))).unwrap_or(dir);
+            let f1 = dir.join("photo.png");
+            let f2 = dir.join("测试上传.txt");
+            std::fs::write(&f1, b"png").unwrap();
+            std::fs::write(&f2, b"txt").unwrap();
+            let picked = vec![f1.to_string_lossy().into_owned(), f2.to_string_lossy().into_owned()];
+
+            let unk = make(false).unwrap();
+            let dialog: IFileOpenDialog = unk.cast().unwrap();
+            let got = std::rc::Rc::new(RefCell::new(Vec::new()));
+            let folder_window_in_change = std::rc::Rc::new(RefCell::new(None));
+            let sink: IFileDialogEvents = QqLike { view: RefCell::new(None), folder_window_in_change: folder_window_in_change.clone(), got: got.clone() }.into();
+            let cookie = unsafe { dialog.Advise(&sink).unwrap() };
+            CANNED.with(|c| *c.borrow_mut() = Some(crate::proto::Response { ok: true, paths: picked.clone(), filter_index: 1, windows: false }));
+            // Pass a non-null sentinel HWND so we verify OnFolderChange cannot see `showing_owner` yet
+            unsafe { dialog.Show(Some(HWND(0x1234 as *mut c_void))).unwrap() };
+            unsafe { dialog.Unadvise(cookie).unwrap() };
+
+            assert_eq!(*folder_window_in_change.borrow(), Some(0), "OnFolderChange must not expose owner HWND to subclassers");
+            let items = got.borrow().clone();
+            assert_eq!(items.len(), 2, "OnFileOk collected all picked items from IFolderView2::GetSelection");
+            assert_eq!(items[0].0, picked[0]);
+            assert_eq!(items[1].0, picked[1]);
+            assert!(items[0].1 && items[1].1, "items_for produced real SFGAO_FILESYSTEM shell items");
+
+            // A folder view retained past the dialog's lifetime fails cleanly instead of leaking or dangling
+            let sp: IServiceProvider = dialog.cast().unwrap();
+            let browser: IShellBrowser = unsafe { sp.QueryService(&SID_STopLevelBrowser).unwrap() };
+            let fv2: IFolderView2 = unsafe { browser.QueryActiveShellView().unwrap().cast().unwrap() };
+            drop(browser);
+            drop(sp);
+            drop(dialog);
+            drop(unk);
+            assert!(unsafe { fv2.GetSelection(false) }.is_err(), "stale folder view fails cleanly after dialog drop");
+
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]
