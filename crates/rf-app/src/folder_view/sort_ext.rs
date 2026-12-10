@@ -342,9 +342,8 @@ impl FolderView {
 
     /// A details header cell that sorts by `key` (the columns that did not sort before: tags, sync).
     pub(super) fn sortx_header(&self, id: &'static str, label: &'static str, width: f32, key: SortKey, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
-        let badge = self.sort_badge(key);
-        let active = badge.is_some();
-        let multi = !self.secondary_sort.is_empty();
+        let place = self.header_sort_place(key);
+        let active = place.is_some();
         h_flex()
             .id(id)
             .h_full()
@@ -359,19 +358,30 @@ impl FolderView {
             .hover(|s| s.bg(p.hover))
             .text_color(if active { p.text } else { p.text_secondary })
             .child(div().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis().child(label))
-            .when_some(badge, |d, (rank, dir)| {
-                let arrow = if dir == SortDir::Asc { L::ChevronUp } else { L::ChevronDown };
-                d.child(Icon::new(arrow).size(px(12.)).flex_shrink_0().text_color(if rank == 1 { p.text_secondary } else { p.accent }))
-                    .when(multi, |d| d.child(div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(p.accent).child(rank.to_string())))
-            })
+            .when_some(place, |d, place| d.child(self.sort_mark(place, p)))
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                if ev.modifiers().control {
-                    this.add_or_toggle_secondary_sort(key, ev.modifiers().shift, cx);
-                } else {
-                    this.set_sort(key, cx);
-                }
+                if ev.modifiers().shift || ev.modifiers().control { this.set_sort_added(key, cx) } else { this.set_sort(key, cx) }
             }))
             .relative()
+    }
+
+    /// Where a header's column stands in the sort (0 = first key), with its direction; None when the column does not sort. A sort by
+    /// a property column leaves the fixed headers unmarked.
+    pub(super) fn header_sort_place(&self, key: SortKey) -> Option<(usize, SortDir)> {
+        if self.props.sort_active() {
+            return None;
+        }
+        self.sort.place_of(&self.sort_then, key)
+    }
+
+    /// The arrow of a sorting header, and the key's number (1, 2, 3) beside it once more than one column sorts.
+    pub(super) fn sort_mark(&self, place: (usize, SortDir), p: &Palette) -> Div {
+        let arrow = if place.1 == SortDir::Asc { L::ChevronUp } else { L::ChevronDown };
+        h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .child(Icon::new(arrow).size(px(12.)).flex_shrink_0().text_color(p.text_secondary))
+            .when(!self.sort_then.is_empty(), |d| d.child(div().text_size(px(10.)).text_color(p.text_secondary).child(format!("{}", place.0 + 1))))
     }
 }
 

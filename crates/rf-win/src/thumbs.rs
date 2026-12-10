@@ -140,9 +140,45 @@ fn design_thumbnail(path: &Path, size: u32) -> Option<Bgra> {
     .flatten()
 }
 
+/// A maker of video thumbnails that the program registers (`set_video_thumbnail`): this crate does not depend on the video engine
+/// (rustdecoder, in rf-app), so the engine's maker is handed in. It answers `None` for anything it cannot or may not do, and the
+/// shell makes the thumbnail then, as before.
+static VIDEO_THUMBNAIL: std::sync::OnceLock<fn(&Path, u32) -> Option<Bgra>> = std::sync::OnceLock::new();
+
+/// Registers the maker of video thumbnails (once; a second call is ignored).
+pub fn set_video_thumbnail(f: fn(&Path, u32) -> Option<Bgra>) {
+    let _ = VIDEO_THUMBNAIL.set(f);
+}
+
 pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
     if matches!(kind, Kind::Thumbnail) {
         if let Some(b) = design_thumbnail(path, size) {
+            return Ok(b);
+        }
+        // a camera JPEG or RAW from the preview the camera put inside the file (see `embedded_thumb`): tens of times faster than
+        // the shell's decode of the whole picture; a file without such a preview goes on to the shell
+        if crate::embedded_thumb::handles(path)
+            && let Some(b) = crate::embedded_thumb::thumbnail(path, size)
+        {
+            return Ok(b);
+        }
+        // a big JPEG without such a preview from the average of its 8x8 blocks (see `dc_thumb`): 20-28 ms against the shell's
+        // 166-244 ms; a small, progressive or otherwise unusual file goes on to the shell
+        if let Some(b) = crate::dc_thumb::thumbnail(path, size) {
+            return Ok(b);
+        }
+        // a video's first picture decoded on the graphics card by our own engine (4K HEVC 24 ms against the shell's ~400 ms); a
+        // file or codec it cannot do, a black first picture, an error, a timeout and a panic all go on to the shell
+        if crate::embedded_thumb::enabled()
+            && let Some(f) = VIDEO_THUMBNAIL.get()
+            && let Some(b) = f(path, size)
+        {
+            return Ok(b);
+        }
+        // SVG drawings from the file itself (issue 1001): Windows has no thumbnail provider for them either
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+            && let Some(b) = crate::look::decode::svg_thumbnail(path, size)
+        {
             return Ok(b);
         }
         // Photoshop files from the file itself: Windows has no thumbnail provider for them
@@ -178,10 +214,19 @@ pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
     let icon_sz = SIZE { cx: icon_px as i32, cy: icon_px as i32 };
     let hbmp = match kind {
         Kind::Icon => unsafe { factory.GetImage(icon_sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)? },
-        Kind::Thumbnail => unsafe {
-            factory
-                .GetImage(sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0))
-                .or_else(|_| factory.GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK))?
+        Kind::Thumbnail => match unsafe { factory.GetImage(sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0)) } {
+            Ok(h) => h,
+            Err(_) => {
+                // A common picture the shell gives no thumbnail for is decoded here before it falls back to its icon (issue 1440:
+                // some JPGs and PNGs showed only their icon on one PC, where Windows' own thumbnail of them failed: thumbnails
+                // switched off in Explorer, or a broken codec installed over Windows' own). The same file gets a thumbnail here.
+                if is_common_picture(path)
+                    && let Some(b) = crate::look::decode::own_picture_thumbnail(path, size)
+                {
+                    return Ok(b);
+                }
+                unsafe { factory.GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)? }
+            }
         },
         Kind::ThumbnailOnly => unsafe { factory.GetImage(sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0))? },
     };
@@ -207,6 +252,13 @@ pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
         return r;
     }
     r
+}
+
+/// The picture types every PC can show, which our own decoders read without Windows' codecs. Pure.
+fn is_common_picture(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        ["jpg", "jpeg", "jfif", "png", "bmp", "gif", "webp", "tif", "tiff"].iter().any(|x| e.eq_ignore_ascii_case(x))
+    })
 }
 
 /// The sizes icons come in (Windows' image lists and the usual .ico sizes): an icon asked at another size is asked at the next one up.
@@ -411,6 +463,30 @@ fn urgent_image(path: &Path, size: u32, kind: Kind) -> Option<Bgra> {
     get_image(path, size, kind).ok()
 }
 
+/// The picture of a worker's request: from our own thumbnail files when they have it (`thumb_disk`), else made as always and,
+/// when that cost something, written there for next time. Only thumbnails (not plain icons) and only what the disk cache
+/// accepts (a file, not too big); anything wrong with the cache ends in making the picture the old way.
+fn make_or_read(req: &Request) -> Option<Bgra> {
+    let make = || get_image(&req.path, req.size, req.kind).ok().map(|b| fit_to(b, kept_px(req.size, req.fit)));
+    let kind = match req.kind {
+        Kind::Thumbnail => 1,
+        Kind::ThumbnailOnly => 2,
+        Kind::Icon => return make(),
+    };
+    let Some((store, key)) = crate::thumb_disk::key_for(&req.path, req.size, req.fit.unwrap_or(0), kind) else { return make() };
+    if let Some(b) = crate::thumb_disk::get_safe(&store, &key) {
+        return Some(b);
+    }
+    let started = std::time::Instant::now();
+    let made = make();
+    if let Some(b) = &made
+        && started.elapsed() >= crate::thumb_disk::MIN_COST
+    {
+        crate::thumb_disk::put_safe(&store, &key, b);
+    }
+    made
+}
+
 /// The lane for the picture the user is looking at (see `ThumbPool`): its own queue and a thread or two.
 struct Lane {
     queue: Arc<Mutex<Vec<Request>>>,
@@ -481,7 +557,7 @@ impl ThumbPool {
                             let req = stack.lock().pop();
                             let Some(req) = req else { break };
                             let started = std::time::Instant::now();
-                            let image = get_image(&req.path, req.size, req.kind).ok().map(|b| fit_to(b, kept_px(req.size, req.fit))).map(Arc::new);
+                            let image = make_or_read(&req).map(Arc::new);
                             on_done(Response { key: req.key, image, dropped: false, waited: started - req.queued, took: started.elapsed(), urgent: false });
                         }
                     }
@@ -532,6 +608,22 @@ impl ThumbPool {
 
 #[cfg(test)]
 mod tests {
+    /// Issue 1440: a JPG the shell gave no thumbnail for showed its icon. Our own decoders make one from the file alone, at the asked
+    /// size, upright, whatever Windows' codecs do; only picture types every PC reads are tried this way.
+    #[test]
+    fn a_picture_the_shell_cannot_thumbnail_is_decoded_here() {
+        use std::path::Path;
+        let dir = std::env::temp_dir().join(format!("rf-own-thumb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Armadura 59656325.jpg");
+        image::RgbImage::from_fn(192, 268, |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 90])).save(&file).unwrap();
+        let b = super::super::look::decode::own_picture_thumbnail(&file, 64).expect("a thumbnail");
+        assert!(b.width.max(b.height) <= 64 && b.height > b.width, "{}x{}", b.width, b.height);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(super::is_common_picture(Path::new("a.JPG")) && super::is_common_picture(Path::new("b.png")));
+        assert!(!super::is_common_picture(Path::new("c.mp4")) && !super::is_common_picture(Path::new("d")));
+    }
+
     #[test]
     fn an_icon_is_asked_at_the_next_size_it_comes_in() {
         use super::icon_step;

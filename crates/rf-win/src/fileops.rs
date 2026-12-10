@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
-    FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOFX_ADDUNDORECORD,
-    FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName,
+    FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOFX_ADDUNDORECORD,
+    FOFX_RECYCLEONDELETE, FOFX_SHOWELEVATIONPROMPT, FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName,
 };
 use windows::core::PCWSTR;
 
@@ -141,7 +141,7 @@ fn transfer_through_engine(kind: Transfer, sources: &[PathBuf], dest_dir: &Path,
     };
     // (a copy leaves its sources where they are, so what is left to do cannot be told from them: copies as before)
     match kind {
-        Transfer::Move if tracker.in_use.is_some() => quietly(sources.to_vec(), Held::Move, tracker, run),
+        Transfer::Move if tracker.in_use.is_some() => quietly(sources.to_vec(), Held::Move, 0, tracker, run),
         _ => run(sources, 0, tracker),
     }
 }
@@ -150,9 +150,11 @@ fn transfer_through_engine(kind: Transfer, sources: &[PathBuf], dest_dir: &Path,
 /// asked (`Tracker::in_use`, its own "in use" window, which may close those programs) and the items still there are tried again;
 /// when other items failed (one that needs administrator rights), the ones still there go once more through the engine with its own
 /// windows, as before. What is "left" is told by what still exists of the items asked for: a deleted or moved item is gone from there.
+/// `retry_extra`: flags for that last pass (a delete's question was already answered in the first one).
 fn quietly(
     mut items: Vec<PathBuf>,
     held: Held,
+    retry_extra: u32,
     tracker: Arc<Tracker>,
     run: impl Fn(&[PathBuf], u32, Arc<Tracker>) -> anyhow::Result<bool>,
 ) -> anyhow::Result<bool> {
@@ -174,10 +176,16 @@ fn quietly(
                     items = left;
                     continue;
                 }
-                return Ok(false);
+                // Skipped: the rest is done already (the engine did everything it could before the question), so this is no
+                // cancel. Said as it is (a Discord report: the card said "Cancelled" although the rest had been deleted). The card's own
+                // Stop meanwhile is a cancel still.
+                if tracker.cancel.load(Ordering::Relaxed) {
+                    return Ok(false);
+                }
+                return Err(HeldSkipped { held, left }.into());
             }
         }
-        return run(&left, 0, tracker);
+        return run(&left, retry_extra, tracker);
     }
 }
 
@@ -213,7 +221,11 @@ fn delete_through_engine(paths: &[PathBuf], permanent: bool, flags: u32, tracker
             perform_tracked(&op, tracker, life)
         })
     };
-    if tracker.in_use.is_some() { quietly(paths.to_vec(), Held::Delete, tracker, run) } else { run(paths, 0, tracker) }
+    // The pass with the engine's own windows, for what needs administrator rights, asks no second "Are you sure?": the first pass
+    // asked it already (issue 1498: a permanent delete in C:\ asked it twice before Windows' admin window and UAC). The elevation
+    // prompt stays (FOFX_SHOWELEVATIONPROMPT), only the confirmation is answered.
+    let retry = FOF_NOCONFIRMATION.0 as u32 | FOFX_SHOWELEVATIONPROMPT.0;
+    if tracker.in_use.is_some() { quietly(paths.to_vec(), Held::Delete, retry, tracker, run) } else { run(paths, 0, tracker) }
 }
 
 pub fn rename(path: &Path, new_name: &str) -> anyhow::Result<bool> {
@@ -323,6 +335,21 @@ fn new_item_by_shell(p: &Path, folder: bool) -> anyhow::Result<()> {
     })
 }
 
+/// A new folder named `name` in a shell folder that has no file-system path, such as a phone connected over MTP (issue 1615: "Cannot
+/// create a new folder on a connected phone"). The shell's engine makes it, talking to the device as Explorer does; `item` finds the
+/// phone's folder by walking down to it when the shell does not take its name back (issue 221).
+pub fn new_folder_in_shell(parsing: &str, name: &str) -> anyhow::Result<bool> {
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+    needs_shell(Op::Copy)?;
+    let dir = PathBuf::from(parsing);
+    let name = wide(std::ffi::OsStr::new(name));
+    engine(Op::Copy, move |life| {
+        let op = new_op(FOF_NOCONFIRMMKDIR.0 as u32)?;
+        unsafe { op.NewItem(&item(&dir)?, FILE_ATTRIBUTE_DIRECTORY.0, PCWSTR(name.as_ptr()), PCWSTR::null(), None)? };
+        perform_tracked(&op, quiet_tracker(), life)
+    })
+}
+
 pub fn unique_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
     let first = dir.join(format!("{stem}{ext}"));
     if !first.exists() {
@@ -399,7 +426,27 @@ pub struct Tracker {
     /// shows its own "in use" window (it may close the programs) and answers whether to try them again. Without it, the shell's own
     /// "File In Use" window comes up as before.
     pub in_use: Option<Box<dyn Fn(&[PathBuf], Held) -> bool + Send + Sync>>,
+    /// Gives the operation's card a new title (from any thread), when the work turns out to be other than it said: a recycle
+    /// that Windows does as a permanent delete (issue 1442).
+    pub retitle: Option<Box<dyn Fn(String) + Send + Sync>>,
 }
+
+/// A delete or a move whose items another program held were skipped in the app's "in use" window: everything else was done.
+#[derive(Debug, Clone)]
+pub struct HeldSkipped {
+    pub held: Held,
+    /// The items left where they were.
+    pub left: Vec<PathBuf>,
+}
+
+impl std::fmt::Display for HeldSkipped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let verb = if self.held == Held::Delete { "deleted" } else { "moved" };
+        write!(f, "{} item(s) skipped because another program has them open; the rest was {verb}", self.left.len())
+    }
+}
+
+impl std::error::Error for HeldSkipped {}
 
 /// What a delete or a move was doing when an item turned out to be held by another program (for the app's "in use" window).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -433,6 +480,7 @@ impl Tracker {
             ask: None,
             failures: Default::default(),
             in_use: None,
+            retitle: None,
         }
     }
 }
@@ -551,9 +599,11 @@ pub fn transfer_tracked(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tr
     transfer_through_engine(kind, sources, dest_dir, flags, tracker)
 }
 
-/// `delete` with in-app progress.
+/// `delete` with in-app progress. The app asks its own question before a permanent delete (Settings › "Confirm before deleting"),
+/// so Windows' "Are you sure?" is answered here: the user saw both, ours and then Windows' (issue 1498, after 1.1.6 had answered it
+/// only in the pass for items that need administrator rights).
 pub fn delete_tracked(paths: &[PathBuf], permanent: bool, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
-    let mut flags = if permanent { 0 } else { FOF_ALLOWUNDO.0 as u32 | FOFX_RECYCLEONDELETE.0 | FOFX_ADDUNDORECORD.0 };
+    let mut flags = if permanent { FOF_NOCONFIRMATION.0 as u32 } else { FOF_ALLOWUNDO.0 as u32 | FOFX_RECYCLEONDELETE.0 | FOFX_ADDUNDORECORD.0 };
     flags |= FOF_SILENT.0 as u32;
     delete_through_engine(paths, permanent, flags, tracker)
 }

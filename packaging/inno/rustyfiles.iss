@@ -30,7 +30,7 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=force
-CloseApplicationsFilter=rustyfiles.exe,directlook.exe,rustyfiles-shellguard.exe
+CloseApplicationsFilter=rustyfiles.exe,directlook.exe,rustyfiles-shellguard.exe,rustyfiles-elevated.exe
 
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
@@ -55,6 +55,7 @@ Name: "resetconfig"; Description: "{cm:ResetConfigTask}"; GroupDescription: "{cm
 Source: "..\..\target\release\rustyfiles.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\release\directlook.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\release\rustyfiles-shellguard.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\target\release\rustyfiles-elevated.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\release\rustyfiles_dialog.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -91,7 +92,7 @@ procedure StopRunningApp();
 var
   ResultCode: Integer;
 begin
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM rustyfiles.exe /IM directlook.exe /IM rustyfiles-shellguard.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM rustyfiles.exe /IM directlook.exe /IM rustyfiles-shellguard.exe /IM rustyfiles-elevated.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(300);
 end;
 

@@ -35,6 +35,21 @@ final class CommandBarView: FlippedView {
     /// Folds every group or opens them all; only while the folder is shown in groups.
     let groups = IconButton(icon: "chevrons-down-up", size: NSSize(width: 36, height: 32), tooltip: String(localized: "Collapse all groups"))
     var showsGroups = false { didSet { if showsGroups != oldValue { needsLayout = true } } }
+    /// Your own buttons (Settings › Your commands), after the others on the left.
+    private(set) var custom: [IconButton] = []
+    var onCustom: ((Int) -> Void)?
+
+    func reloadCustom() {
+        custom.forEach { $0.removeFromSuperview() }
+        custom = QuickCommands.all.enumerated().map { i, c in
+            let b = IconButton(icon: "zap", size: NSSize(width: 0, height: 32), tooltip: c.program)
+            b.label = c.name
+            b.action = { [weak self] _ in self?.onCustom?(i) }
+            addSubview(b)
+            return b
+        }
+        needsLayout = true
+    }
     private let sepLeft = Divider()
     private let sepRight = Divider()
 
@@ -117,6 +132,12 @@ final class CommandBarView: FlippedView {
             guard x + 36 <= r - 8 else { break }
             place(b, x, 36)
             x += 36 + 2
+        }
+        for b in custom {
+            let w = b.intrinsicContentSize.width
+            guard x + w <= r - 8 else { break }
+            place(b, x, w)
+            x += w + 2
         }
     }
 
@@ -370,7 +391,10 @@ final class FileRowView: NSTableRowView, NSViewToolTipOwner {
         let box = NSRect(x: 6, y: bounds.minY + inset, width: bounds.width - 6 - (6 + geometry.gutter), height: bounds.height - inset)
         if isSelected && onLens { return }
         if isSelected {
-            Draw.roundedRect(box, radius: Metrics.radiusSmall, fill: p.selection)
+            // among alternating row colours the plain selection fill is about as faint as a
+            // stripe: there it takes a tint of the accent, so the row stands out (issue 1526)
+            let fill = AppSettings.alternatingRows ? p.accent.withAlphaComponent(p.dark ? 0.26 : 0.16) : p.selection
+            Draw.roundedRect(box, radius: Metrics.radiusSmall, fill: fill)
             if isCursor {
                 p.selectionBorder.setStroke()
                 let path = NSBezierPath(roundedRect: box.insetBy(dx: 0.5, dy: 0.5), xRadius: Metrics.radiusSmall, yRadius: Metrics.radiusSmall)
@@ -580,6 +604,19 @@ final class FileTableView: NSTableView, NSServicesMenuRequestor {
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         let r = row(at: p)
+        list?.cancelClickRename()
+        // a click on the name of the item already selected, alone: a moment later, its rename
+        // (a slow double click, as in Finder and Explorer), unless a second click opens it first
+        // (not when that click opens the item: Files › Open items with a single click)
+        let renameClick = AppSettings.slowClickRename && r >= 0 && event.clickCount == 1 && list?.opensOnSingleClick(row: r) == false && selectedRowIndexes == IndexSet(integer: r)
+            && event.modifierFlags.intersection([.command, .shift, .control, .option]).isEmpty
+            && window?.isKeyWindow == true && window?.firstResponder === self && nameTextContains(event, row: r)
+        defer {
+            if renameClick, selectedRowIndexes == IndexSet(integer: r), let up = NSApp.currentEvent, up.type == .leftMouseUp,
+                hypot(up.locationInWindow.x - event.locationInWindow.x, up.locationInWindow.y - event.locationInWindow.y) < 4 {
+                list?.scheduleClickRename(row: r)
+            }
+        }
         // a click on a group's header folds or opens the group
         if r >= 0, let rv = rowView(atRow: r, makeIfNecessary: false) as? FileRowView, let title = rv.groupTitle,
             p.y - rect(ofRow: r).minY < GroupMetrics.header
@@ -633,11 +670,28 @@ final class FileTableView: NSTableView, NSServicesMenuRequestor {
         super.mouseDown(with: event)
     }
 
+    /// Whether the click landed on the item's name itself (not its icon or the empty part of the row).
+    private func nameTextContains(_ event: NSEvent, row r: Int) -> Bool {
+        guard let cell = view(atColumn: 0, row: r, makeIfNecessary: false) as? NameCellView, let f = cell.textField else { return false }
+        let p = f.convert(event.locationInWindow, from: nil)
+        let w = min(f.attributedStringValue.size().width + 6, f.bounds.width)
+        return p.x >= 0 && p.x <= w && p.y >= 0 && p.y <= f.bounds.height
+    }
+
     /// A table hands clicks to its cells' controls only; "Calculate size" is a link drawn by
     /// its cell, so the table is told to let it have the click.
     override func validateProposedFirstResponder(_ responder: NSResponder, for event: NSEvent?) -> Bool {
         if let cell = responder as? TextCellView, cell.isLink { return true }
         return super.validateProposedFirstResponder(responder, for: event)
+    }
+
+    /// Right button on an item: a drag with it asks Move / Copy / Alias on the drop (RightDrag).
+    override func rightMouseDown(with event: NSEvent) {
+        let r = row(at: convert(event.locationInWindow, from: nil))
+        guard r >= 0, let list, list.archiveIsNil else { return super.rightMouseDown(with: event) }
+        if !selectedRowIndexes.contains(r) { selectRowIndexes([r], byExtendingSelection: false) }
+        if RightDrag.track(event, in: self, urls: { list.selectedURLs }) { return }
+        super.rightMouseDown(with: event)
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -764,6 +818,15 @@ final class StatusBarView: FlippedView {
 @MainActor
 final class CardView: FlippedView {
     var onLayout: (() -> Void)?
+    var blocksFileInteraction = false
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        blocksFileInteraction ? nil : super.hitTest(point)
+    }
+
+    override func accessibilityChildren() -> [Any]? {
+        blocksFileInteraction ? [] : super.accessibilityChildren()
+    }
     /// Dual pane: this card's pane has the keyboard.
     var isActivePane = false { didSet { if isActivePane != oldValue { needsDisplay = true } } }
 

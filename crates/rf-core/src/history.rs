@@ -114,11 +114,11 @@ impl Location {
             Location::RecycleBin => "Geri Dönüşüm Kutusu".into(),
             Location::Settings => "Ayarlar".into(),
             Location::Tag(_) => "Etiket".into(),
-            Location::Search { query, .. } => format!("Arama: {query}"),
+            Location::Search { query, .. } => crate::tr::tr("Arama: {query}").replace("{query}", query),
             Location::Library { name, .. } => name.clone(),
             Location::Shell { parsing, name } if name.is_empty() => shell_last_segment(parsing).to_string(),
             Location::Shell { name, .. } => name.clone(),
-            Location::DiskUsage(p) => format!("Disk kullanımı — {}", display_name(p)),
+            Location::DiskUsage(p) => crate::tr::tr("Disk kullanımı — {name}").replace("{name}", &display_name(p)),
             Location::Downloads => "HyperDownload".into(),
             Location::Path(p) => display_name(p),
         }
@@ -180,6 +180,20 @@ fn unc_share_root(p: &Path) -> Option<PathBuf> {
     (!server.is_empty() && !share.is_empty() && !share.contains('\\')).then(|| PathBuf::from(format!(r"\\{server}")))
 }
 
+/// A pinned folder's label: [`display_name`], except that a share root (`\\server\docker`) is called by its share's name, the
+/// way Explorer's Quick access does. `Path::file_name` has nothing for a share root, so the label used to be the whole path (discussion 1581).
+pub fn pin_name(p: &Path) -> String {
+    let share = p.to_str().and_then(|s| {
+        let rest = s.trim_end_matches('\\').strip_prefix(r"\\")?;
+        if rest.starts_with(['?', '.']) {
+            return None;
+        }
+        let (server, share) = rest.split_once('\\')?;
+        (!server.is_empty() && !share.is_empty() && !share.contains('\\')).then(|| share.to_string())
+    });
+    share.unwrap_or_else(|| display_name(p))
+}
+
 /// "C:\" → "C:", "C:\Users\x" → "x"; on Unix "/" stays "/".
 pub fn display_name(p: &Path) -> String {
     match p.file_name() {
@@ -229,6 +243,16 @@ pub fn came_from(from: &Location, to: &Location) -> Option<String> {
         return None;
     }
     Some(child.file_name()?.to_string_lossy().into_owned())
+}
+
+/// The name of the folder of `from`'s path that is right inside `to`, when `to` is a folder above `from` (any number of levels): the
+/// one to select after going up to `to` in one step, as a click on a folder of the address bar does (issue 1003). `None` when `to`
+/// is not above `from`.
+pub fn child_toward(from: &Location, to: &Location) -> Option<String> {
+    let (from, to) = (from.path()?, to.path()?);
+    let spelled = |p: &std::path::Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    let target = spelled(to);
+    from.ancestors().find(|a| a.parent().is_some_and(|p| spelled(p) == target)).and_then(|a| Some(a.file_name()?.to_string_lossy().into_owned()))
 }
 
 /// Browser-style back/forward history.
@@ -398,6 +422,17 @@ mod tests {
         );
         assert_eq!(display_name(Path::new("C:\\")), "C:");
     }
+
+    #[test]
+    fn a_pinned_share_root_is_called_by_its_share() {
+        // (discussion 1581: the pin read "\\DXP6800PRO-314B\docker")
+        assert_eq!(pin_name(Path::new(r"\\DXP6800PRO-314B\docker")), "docker");
+        assert_eq!(pin_name(Path::new(r"\\nas\media\")), "media");
+        // deeper folders, drives and device paths keep display_name's answer
+        assert_eq!(pin_name(Path::new(r"\\nas\media\Films")), display_name(Path::new(r"\\nas\media\Films")));
+        assert_eq!(pin_name(Path::new(r"\\?\C:\x")), display_name(Path::new(r"\\?\C:\x")));
+        assert_eq!(pin_name(Path::new(r"\\nas")), display_name(Path::new(r"\\nas")));
+    }
 }
 
 /// Tidies a path typed, pasted or passed in, the way Explorer reads it: `/` becomes a
@@ -541,7 +576,7 @@ mod search_ms_tests {
 
 #[cfg(test)]
 mod came_from_tests {
-    use super::came_from;
+    use super::{came_from, child_toward};
     use crate::Location;
     use std::path::PathBuf;
 
@@ -563,6 +598,21 @@ mod came_from_tests {
         assert_eq!(came_from(&at(r"C:\A\B"), &Location::Home), None);
         assert_eq!(came_from(&Location::Home, &at(r"C:\A")), None);
         assert_eq!(came_from(&at(r"C:\"), &at(r"C:\")), None, "a drive's root has no name");
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this")]
+    fn a_folder_above_names_the_one_inside_it_on_the_way() {
+        assert_eq!(child_toward(&at(r"C:\A\B"), &at(r"C:\A")), Some("B".to_string()), "one level up");
+        assert_eq!(child_toward(&at(r"C:\A\B\C\D"), &at(r"C:\A")), Some("B".to_string()), "several levels up");
+        assert_eq!(child_toward(&at(r"C:\A\B\C"), &at(r"C:\")), Some("A".to_string()), "up to the drive's root");
+        assert_eq!(child_toward(&at(r"C:\A\B\"), &at(r"c:\a")), Some("B".to_string()), "however the two are spelled");
+        // not above: an ordinary visit
+        assert_eq!(child_toward(&at(r"C:\A\B"), &at(r"C:\A\B")), None, "the folder itself");
+        assert_eq!(child_toward(&at(r"C:\A"), &at(r"C:\A\B")), None, "down");
+        assert_eq!(child_toward(&at(r"C:\AB\C"), &at(r"C:\A")), None, "a name that only starts the same");
+        assert_eq!(child_toward(&at(r"D:\A\B"), &at(r"C:\A")), None, "another drive");
+        assert_eq!(child_toward(&at(r"C:\A\B"), &Location::Home), None);
     }
 }
 

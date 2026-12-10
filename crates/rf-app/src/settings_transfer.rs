@@ -21,6 +21,7 @@ pub const PRIVATE_KEYS: &[&str] = &[
     "search_history",
     "session_tabs",
     "session_panes",
+    "session_tab_marks",
     "session_active",
     "saved_sessions",
     "dialog_folders",
@@ -124,6 +125,7 @@ pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx
             s.window = old.window;
             s.session_tabs = old.session_tabs.clone();
             s.session_panes = old.session_panes.clone();
+            s.session_tab_marks = old.session_tab_marks.clone();
             s.session_active = old.session_active;
             s.saved_sessions = old.saved_sessions.clone();
             s.search_history = old.search_history.clone();
@@ -136,6 +138,8 @@ pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx
                 s.git_path = old.git_path.clone();
                 s.ide_path = old.ide_path.clone();
                 s.terminal_path = old.terminal_path.clone();
+                // (the profile goes with its terminal)
+                s.terminal_profile = old.terminal_profile.clone();
                 s.text_editor_path = old.text_editor_path.clone();
                 s.open_rules = old.open_rules.clone();
                 s.toolbar_commands = old.toolbar_commands.clone();

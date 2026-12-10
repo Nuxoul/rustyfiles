@@ -14,7 +14,8 @@ use crate::folder_view::{FolderView, GridStyle, ViewMode};
 use crate::t;
 use crate::theme::{self, Palette};
 
-const WIDTH: f32 = 436.;
+/// (six layout tiles of 68 px since Photos came: the five of 76 px did not leave room for a sixth)
+const WIDTH: f32 = 476.;
 
 pub fn open(view: WeakEntity<FolderView>, dual: bool, shelf: bool, pos: Point<Pixels>, window: &mut Window, cx: &mut App) {
     let owner = window.window_handle();
@@ -50,7 +51,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
         let w = weak.clone();
         v_flex()
             .id(id)
-            .w(px(76.))
+            .w(px(68.))
             .h(px(68.))
             .gap_1()
             .items_center()
@@ -74,7 +75,8 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
         .child(tile("lt-list", L::TextAlignJustify, t!("Liste"), ViewMode::Grid, GridStyle::List))
         .child(tile("lt-cards", L::LayoutList, t!("Kartlar"), ViewMode::Grid, GridStyle::Cards))
         .child(tile("lt-grid", L::LayoutGrid, t!("Izgara"), ViewMode::Grid, GridStyle::Tiles))
-        .child(tile("lt-cols", L::Columns3, t!("Sütunlar"), ViewMode::Columns, GridStyle::Tiles));
+        .child(tile("lt-cols", L::Columns3, t!("Sütunlar"), ViewMode::Columns, GridStyle::Tiles))
+        .child(tile("lt-photos", L::Images, t!("Fotoğraflar"), ViewMode::Grid, GridStyle::Photos));
 
     // ---- size slider (Details row height / grid tile size)
     let enabled = size.is_some();
@@ -138,6 +140,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
     };
     let w_hidden = weak.clone();
     let ext = s.show_extensions;
+    let thumbs = s.show_thumbnails;
     let adaptive = s.default_view == crate::settings::DefaultView::Adaptive;
     let (d, sh) = (dual.get(), shelf.get());
     let dual2 = dual.clone();
@@ -167,6 +170,14 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
             t!("Dosya uzantıları"),
             crate::settings_view::switch("lt-ext", p, ext, move |window, cx| {
                 crate::settings::update(cx, |s| s.show_extensions = !ext);
+                window.refresh();
+            }),
+        ))
+        // (here as well as in Settings: a switch one changes while looking at a folder, discussion 1418)
+        .child(row(
+            t!("Küçük resimler"),
+            crate::settings_view::switch("lt-thumbs", p, thumbs, move |window, cx| {
+                crate::settings::update(cx, |s| s.show_thumbnails = !thumbs);
                 window.refresh();
             }),
         ))

@@ -85,11 +85,20 @@ impl Conflict {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Resolve {
     Replace,
     Skip,
     KeepBoth,
+    /// Kept beside the one there under this name ("Copy as…", discussion 1194). A name that is taken as well, or that is not a
+    /// plain name, is numbered from there as KeepBoth numbers: never a replace.
+    As(String),
+}
+
+/// A name that stays in the folder it is given for: not empty, no separator, no drive or stream colon, not "." or "..".
+fn plain_name(name: &str) -> bool {
+    let n = name.trim();
+    !n.is_empty() && n != "." && n != ".." && !n.contains(['\\', '/', ':']) && n == name
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -304,7 +313,7 @@ impl Plan {
     /// Applies the user's answers to the conflicts.
     fn resolve(&mut self, answers: &[Resolve]) {
         let conflicts = std::mem::take(&mut self.conflicts);
-        for ((c, mut job), r) in conflicts.into_iter().zip(answers.iter().copied()) {
+        for ((c, mut job), r) in conflicts.into_iter().zip(answers.iter().cloned()) {
             let r = if r == Resolve::Replace && c.mismatched() { Resolve::KeepBoth } else { r };
             match r {
                 Resolve::Skip => {}
@@ -313,8 +322,16 @@ impl Plan {
                     self.undo.push((job.src.clone(), job.dst.clone()));
                     self.jobs.push(job);
                 }
-                Resolve::KeepBoth => {
-                    let dst = self.free_name(&c.dst, c.src_dir);
+                Resolve::KeepBoth | Resolve::As(_) => {
+                    let wanted = match &r {
+                        Resolve::As(name) if plain_name(name) => Some(c.dst.with_file_name(name)),
+                        _ => None,
+                    };
+                    let dst = match wanted {
+                        Some(w) if !self.taken.contains(&key(&w)) && std::fs::symlink_metadata(&w).is_err() => w,
+                        Some(w) => self.free_name(&w, c.src_dir),
+                        None => self.free_name(&c.dst, c.src_dir),
+                    };
                     if job.op == Op::Rename || !c.src_dir {
                         self.taken.insert(key(&dst));
                         self.undo.push((job.src.clone(), dst.clone()));
@@ -403,7 +420,7 @@ struct Run<'a> {
     /// In temporary names (".name.<tag>.rfpart"): the journal's id (the same when the job is
     /// resumed, so a restartable copy finds its partial file again), else the process id.
     tag: String,
-    /// Journaled: big files are copied restartably.
+    /// Journaled: big copies between local paths can be restarted mid-file.
     restartable: bool,
     total: u64,
     done: AtomicU64,
@@ -499,12 +516,10 @@ fn hold_source(src: &Path) -> Option<std::fs::File> {
 /// Sources at least this big are held while they are copied ([`hold_source`]).
 const HOLD_MIN: u64 = 1 << 20;
 
-/// Whether a file is copied restartably ([`RESTARTABLE_MIN`]): with a journal, big enough, and not onto the network. On an SMB share
-/// Windows writes a restartable copy in 64 KB pieces instead of 1 MB ones, and a 2.5 GB file went at 35 MB/s instead of 100 (issue
-/// 938). A network copy cut off by a crash starts that one file over, as every file under 2 GB does; the journal still skips the
-/// files that were done.
-fn copies_restartably(journal: bool, size: u64, dst: &Path) -> bool {
-    journal && size >= RESTARTABLE_MIN && !crate::drives::is_network_path(dst)
+/// Restartable copies use smaller chunks and are much slower with an SMB source or destination (issue 938).
+/// A network copy cut off by a crash starts that file over; the journal still skips completed files.
+fn copies_restartably(journal: bool, size: u64, src: &Path, dst: &Path) -> bool {
+    journal && size >= RESTARTABLE_MIN && !crate::drives::is_network_path(src) && !crate::drives::is_network_path(dst)
 }
 
 /// `restart`: carry on a restartable copy into an existing partial `dst`.
@@ -518,7 +533,7 @@ fn copy_file(src: &Path, dst: &Path, size: u64, run: &Run, restart: bool) -> win
     // Buffered, like Explorer: unbuffered writes of big files measured twice as slow
     // (1 GB: 755 ms against Windows' 348 ms; buffered 285 against 265).
     let mut flags = if restart { 0 } else { COPY_FILE_FAIL_IF_EXISTS.0 };
-    if copies_restartably(run.restartable, size, dst) {
+    if copies_restartably(run.restartable, size, src, dst) {
         flags |= COPY_FILE_RESTARTABLE.0;
     }
     let ctx = FileCtx { run, name: src, sent: Cell::new(0) };
@@ -807,6 +822,12 @@ pub fn copy(sources: &[PathBuf], dest_dir: &Path, tracker: &Tracker, threads: us
 /// is an `Err` (the copies stay).
 pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     let _watch_guard = (kind == Transfer::Move).then(|| crate::watch::suspend_under(sources));
+    // A destination that is gone is made again: Undo of a move that merged folders moves files back into the source folder the
+    // merge removed once it was empty (issue 1632: "Undo fails after a folder-merge Move"). Nothing else asks for a folder that
+    // does not exist; one the user cannot write to still fails below, as before.
+    if !dest_dir.exists() && local_fs(dest_dir) {
+        let _ = std::fs::create_dir_all(dest_dir);
+    }
     // pasting where the items already are ("x - Copy"), and anything not on a plain file
     // system path: the shell's way
     let same_dir = sources.iter().all(|s| s.parent() == Some(dest_dir));
@@ -866,8 +887,7 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
         }
     }
     for (d, fs) in by_dir {
-        // the shell reports its own results; those files' undo is covered by their folder
-        let t = Arc::new(Tracker::new(Box::new(|_, _, _| {}), tracker.cancel.clone()));
+        let t = leftover_tracker(tracker);
         ok &= absorb_no_shell(crate::fileops::transfer_tracked(kind, &fs, &d, t), fs.len(), &mut left)?;
     }
     // checks: asked for, or a move about to delete its sources
@@ -905,6 +925,17 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
         return Err(crate::engine_guard::PartlyDone { op, left: Some(left) }.into());
     }
     Ok(ok)
+}
+
+/// The tracker for the single files our engine could not write, handed to the shell's engine. Its results stay its own (the shell
+/// reports them; those files' undo is covered by their folder), but its progress goes to the operation's card and the card's Pause and
+/// Stop hold it. WHY (issue 1498): a file pasted into the root of C: is refused to our engine (administrators only) and copied by the
+/// shell's engine after Windows' prompt; with a tracker of its own the card stood at 0 % until the end and Pause did nothing.
+fn leftover_tracker(main: &Arc<Tracker>) -> Arc<Tracker> {
+    let to = main.clone();
+    let mut t = Tracker::new(Box::new(move |total, done, name| (to.on_progress)(total, done, name)), main.cancel.clone());
+    t.paused = main.paused.clone();
+    Arc::new(t)
 }
 
 /// The answer of a leftover hand-over to the shell's engine, with "no shell is running" turned into a count of items left (`false`: not
@@ -1133,12 +1164,12 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
                     already.push((j.src.clone(), j.dst.clone()));
                     continue;
                 }
-                if j.size >= RESTARTABLE_MIN && (if j.replace { std::fs::symlink_metadata(&tmp).is_ok() } else { dst_there }) {
-                    // a big copy cut off mid-way: it carries on where it stopped
+                if copies_restartably(true, j.size, &j.src, &j.dst) && (if j.replace { std::fs::symlink_metadata(&tmp).is_ok() } else { dst_there }) {
+                    // a restartable copy cut off mid-way: it carries on where it stopped
                     j.resume = true;
                 } else {
                     let _ = std::fs::remove_file(&tmp);
-                    // a small partial copy from the cut (or a file the plan replaces): again
+                    // Replace a partial copy or the file the plan already meant to replace.
                     j.replace = j.replace || dst_there;
                 }
             }
@@ -1373,20 +1404,42 @@ fn local_fs(p: &Path) -> bool {
 }
 
 #[cfg(test)]
+mod leftover_tests {
+    use super::*;
+
+    #[test]
+    fn the_shells_leftovers_report_on_the_operations_card_and_obey_its_pause() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s = seen.clone();
+        let main = Arc::new(Tracker::new(Box::new(move |t, d, n| s.lock().unwrap().push((t, d, n))), Arc::new(std::sync::atomic::AtomicBool::new(false))));
+        let t = leftover_tracker(&main);
+        (t.on_progress)(10, 4, Some("big.iso".into()));
+        assert_eq!(*seen.lock().unwrap(), vec![(10, 4, Some("big.iso".to_string()))]);
+        main.paused.store(true, Ordering::Relaxed);
+        assert!(t.paused.load(Ordering::Relaxed), "the card's Pause holds the shell's part");
+        main.cancel.store(true, Ordering::Relaxed);
+        assert!(t.cancel.load(Ordering::Relaxed));
+        t.results.lock().unwrap().push(("a".into(), "b".into()));
+        assert!(main.results.lock().unwrap().is_empty(), "its results stay its own");
+    }
+}
+
+#[cfg(test)]
 mod tests {
 
-    /// Issue 938: a big file goes restartably to a local disk only; onto a share (by its name, long form or a mapped letter's kind)
-    /// it is copied plainly, in Windows' 1 MB pieces.
+    /// Issue 938: Windows uses the faster plain copy when either end is on SMB.
     #[test]
-    fn only_big_files_to_a_local_disk_are_copied_restartably() {
+    fn only_big_journaled_copies_between_local_paths_are_restartable() {
         use std::path::Path;
         let big = super::RESTARTABLE_MIN;
         let local = std::env::temp_dir().join("big.bin");
-        assert!(super::copies_restartably(true, big, &local));
-        assert!(!super::copies_restartably(true, big - 1, &local), "under 2 GB: plain");
-        assert!(!super::copies_restartably(false, big, &local), "no journal: plain");
-        assert!(!super::copies_restartably(true, big, Path::new(r"\\server\share\big.bin")));
-        assert!(!super::copies_restartably(true, big, Path::new(r"\\?\UNC\server\share\big.bin")));
+        assert!(super::copies_restartably(true, big, &local, &local));
+        assert!(!super::copies_restartably(true, big - 1, &local, &local), "under 2 GB: plain");
+        assert!(!super::copies_restartably(false, big, &local, &local), "no journal: plain");
+        for network in [Path::new(r"\\server\share\big.bin"), Path::new(r"\\?\UNC\server\share\big.bin")] {
+            assert!(!super::copies_restartably(true, big, network, &local));
+            assert!(!super::copies_restartably(true, big, &local, network));
+        }
     }
 
     /// Issue 608: while a file is copied it can't be deleted or renamed away, and can still be read and copied.
@@ -1523,8 +1576,32 @@ mod tests {
 
     fn answering(r: Resolve) -> Tracker {
         let mut t = tracker();
-        t.ask = Some(Box::new(move |c| Some(vec![r; c.len()])));
+        t.ask = Some(Box::new(move |c| Some(vec![r.clone(); c.len()])));
         t
+    }
+
+    #[test]
+    fn copy_as_keeps_the_one_there_and_names_the_arriving_one() {
+        let b = base("copyas");
+        let (src, dst) = (b.join("src"), b.join("dst"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a.txt"), b"yeni").unwrap();
+        std::fs::write(dst.join("a.txt"), b"eski").unwrap();
+        std::fs::write(dst.join("taken.txt"), b"var").unwrap();
+        let one = || vec![src.join("a.txt")];
+        transfer(Transfer::Copy, &one(), &dst, Arc::new(answering(Resolve::As("b.txt".into())))).unwrap();
+        assert_eq!(std::fs::read(dst.join("b.txt")).unwrap(), b"yeni");
+        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"eski", "the one there is kept");
+        // a name taken meanwhile: numbered from it, never replaced
+        transfer(Transfer::Copy, &one(), &dst, Arc::new(answering(Resolve::As("taken.txt".into())))).unwrap();
+        assert_eq!(std::fs::read(dst.join("taken.txt")).unwrap(), b"var");
+        assert_eq!(std::fs::read(dst.join("taken (2).txt")).unwrap(), b"yeni");
+        // not a plain name: it cannot leave the folder; numbered as "keep both"
+        transfer(Transfer::Copy, &one(), &dst, Arc::new(answering(Resolve::As(r"..\out.txt".into())))).unwrap();
+        assert!(!b.join("out.txt").exists());
+        assert_eq!(std::fs::read(dst.join("a (2).txt")).unwrap(), b"yeni");
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     fn base(name: &str) -> PathBuf {
@@ -1722,6 +1799,19 @@ mod tests {
         std::fs::create_dir_all(lone.join("iç")).unwrap();
         assert!(transfer(Transfer::Move, &[lone.clone()], &dst, Arc::new(tracker())).unwrap());
         assert!(!lone.exists() && dst.join("tek/iç").is_dir());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn undo_moves_back_into_a_folder_the_merge_removed() {
+        // issue 1632: a merge move deletes the emptied source folder; Undo then moves the files back into a folder that is gone
+        let base = base("undo-merge");
+        let (gone, dst) = (base.join("kaynak").join("Fotoğraflar"), base.join("hedef"));
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(dst.join("resim.jpg"), b"jpg").unwrap();
+        assert!(transfer(Transfer::Move, &[dst.join("resim.jpg")], &gone, Arc::new(tracker())).unwrap());
+        assert_eq!(std::fs::read(gone.join("resim.jpg")).unwrap(), b"jpg");
+        assert!(!dst.join("resim.jpg").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 

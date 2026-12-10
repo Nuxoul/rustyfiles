@@ -75,6 +75,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let mut out: Vec<AnyElement> = Vec::new();
 
     // ---- 1. Startup --------------------------------------------------------------------------
+    crate::settings_view::part_at(out.len(), crate::settings_nav::Sub::GeneralStartup);
     out.push(section(p, t!("Başlatma")));
     out.push(card(
         p,
@@ -210,6 +211,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     }
 
     // ---- 3. From the Win + E hotkey ----------------------------------------------------------
+    crate::settings_view::part_at(out.len(), crate::settings_nav::Sub::Integration);
     out.push(section(p, t!("Win + E kısayolundan")));
     out.push(card(
         p,
@@ -383,6 +385,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         }),
     ));
     if dfm_on {
+        crate::settings_view::part_at(out.len(), crate::settings_nav::Sub::FilesArchives);
         out.push(card(
             p,
             L::FileArchive,
@@ -395,6 +398,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 }
             }),
         ));
+        crate::settings_view::part_at(out.len(), crate::settings_nav::Sub::Integration);
     }
     out.push(card(
         p,
@@ -436,6 +440,13 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Kapalıyken pencere mattır: arkasındaki program görünmez, yazılar okunaklı kalır. Açıkken ana pencerenin malzemesi kullanılır.")),
         sw("picker-glass", p, s.picker_see_through, |s, v| s.picker_see_through = v),
     ));
+    out.push(card(
+        p,
+        L::PanelLeft,
+        t!("Aç / Kaydet penceresinde kenar çubuğu açık"),
+        Some(t!("Kapalıyken kenar çubuğu bir simge şerididir, üstüne gelince açılır. Pencerede kenarını sürükleyerek de değişir.")),
+        sw("picker-sidebar", p, !s.picker_sidebar_rail, |s, v| s.picker_sidebar_rail = !v),
+    ));
     for (i, (app, dir)) in s.dialog_folders.iter().enumerate() {
         let key = app.clone();
         out.push(card(
@@ -451,16 +462,37 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             }),
         ));
     }
-    if !s.dialog_windows_apps.is_empty() {
+    {
         let apps = s.dialog_windows_apps.clone();
         let pp = *p;
+        let add = button("dlg-windows-add", p, t!("Program ekle…"), |_, cx| {
+            let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
+            let title = t!("Windows'un Aç / Kaydet penceresini alacak program").to_string();
+            let label = t!("Programlar").to_string();
+            rf_win::sta::run(move |owner| {
+                let _ = tx.send(rf_win::dialogs::pick(owner, &title, rf_win::dialogs::Pick::File { filters: &[(&label, "*.exe")] }));
+            });
+            cx.spawn(async move |cx| {
+                let Ok(Some(exe)) = rx.await else { return };
+                let Some(key) = exe.file_name().map(|n| n.to_string_lossy().trim().to_lowercase()).filter(|k| !k.is_empty()) else { return };
+                cx.update(|cx| {
+                    settings::update(cx, move |s| {
+                        if !s.dialog_windows_apps.contains(&key) {
+                            s.dialog_windows_apps.push(key);
+                            s.dialog_windows_apps.sort();
+                        }
+                    })
+                });
+            })
+            .detach();
+        });
         out.push(expander(
             "dlg-windows-apps",
             p,
             L::AppWindow,
             t!("Windows'un Aç / Kaydet penceresini alan programlar"),
             None,
-            None,
+            Some(add),
             move || {
                 apps.iter()
                     .enumerate()

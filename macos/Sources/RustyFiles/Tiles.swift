@@ -13,8 +13,15 @@ enum TileMetrics {
         let v = UserDefaults.standard.object(forKey: "tileSize") as? Int ?? 2
         return min(max(v, 0), sizes.count - 1)
     }
-    static var width: CGFloat { sizes[size].0 }
-    static var rowHeight: CGFloat { sizes[size].1 }
+    /// Settings › Appearance › Compact items: tiles closer together, names closer to their pictures.
+    static var compact: Bool { UserDefaults.standard.bool(forKey: "compactItems") }
+    static var width: CGFloat { sizes[size].0 - (compact ? 8 : 0) }
+    /// Lines of a name under a tile (2 to 4; Windows' tile_name_lines, issue 452): the row grows
+    /// by a line for each one past two.
+    static var nameLines: Int { min(max(UserDefaults.standard.object(forKey: "tileNameLines") as? Int ?? 2, 2), 4) }
+    static var rowHeight: CGFloat { sizes[size].1 + CGFloat(nameLines - 2) * lineHeight - (compact ? 4 : 0) }
+    /// One line of `text_xs` (12 pt).
+    static let lineHeight: CGFloat = 15
     static let gap: CGFloat = 4
     /// The picture drawn: three quarters of the one asked for.
     static var visual: CGFloat { sizes[size].2 * 0.75 }
@@ -35,6 +42,9 @@ final class ThumbnailCache {
         return c
     }()
     private var failed: Set<String> = []
+    /// The paths pictures were kept for (NSCache can't be walked): `forget(under:)` finds a
+    /// folder's among them without listing the folder again (issue 1693).
+    private var keys: Set<String> = []
     private var pending: [String: [(NSImage) -> Void]] = [:]
 
     func cached(_ path: String) -> NSImage? { images.object(forKey: path as NSString) }
@@ -61,6 +71,7 @@ final class ThumbnailCache {
                 }
                 let image = NSImage(cgImage: cg, size: NSSize(width: CGFloat(cg.width) / scale, height: CGFloat(cg.height) / scale))
                 ThumbnailCache.shared.images.setObject(image, forKey: path as NSString, cost: cg.bytesPerRow * cg.height)
+                ThumbnailCache.shared.keys.insert(path)
                 waiting.forEach { $0(image) }
             }
         }
@@ -70,13 +81,16 @@ final class ThumbnailCache {
     func clear() {
         images.removeAllObjects()
         failed = []
+        keys = []
     }
 
-    /// Forgets a folder's thumbnails (its files changed).
+    /// Forgets a folder's thumbnails (its files changed). Only the paths kept are looked at: the
+    /// folder is not listed again, which on a slow share held up the window (issue 1693).
     func forget(under dir: String) {
         let prefix = dir.hasSuffix("/") ? dir : dir + "/"
-        // (NSCache can't be walked: the folder's own pictures are dropped by name)
-        for name in (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [] { images.removeObject(forKey: (prefix + name) as NSString) }
+        let gone = keys.filter { $0.hasPrefix(prefix) }
+        for path in gone { images.removeObject(forKey: path as NSString) }
+        keys.subtract(gone)
         failed = failed.filter { !$0.hasPrefix(prefix) }
     }
 }
@@ -110,6 +124,9 @@ final class TileView: HoverView, NSViewToolTipOwner {
     /// (a tile moved by the layout may now be on the other kind of line)
     override var frame: NSRect { didSet { if style == .list && frame.origin != oldValue.origin { needsDisplay = true } } }
     var isThumbnail = false { didSet { picture.layer?.cornerRadius = isThumbnail ? 4 : 0 } }
+    /// A small play mark on a video's picture, so it is told from a photo (Windows' video_badge).
+    let badge = NSImageView()
+    var isVideo = false { didSet { if isVideo != oldValue { applyStyle(); needsLayout = true } } }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -118,8 +135,8 @@ final class TileView: HoverView, NSViewToolTipOwner {
         picture.layer?.masksToBounds = true
         label.font = Metrics.textXs
         label.alignment = .center
-        // two lines at most, the second ending in "…" (a name cut at both ends reads as broken)
-        label.maximumNumberOfLines = 2
+        // two lines at most (Settings › Name lines in the grid), the last ending in "…"
+        label.maximumNumberOfLines = TileMetrics.nameLines
         label.lineBreakMode = .byWordWrapping
         label.cell?.truncatesLastVisibleLine = true
         label.cell?.lineBreakMode = .byWordWrapping
@@ -129,6 +146,11 @@ final class TileView: HoverView, NSViewToolTipOwner {
         addSubview(picture)
         addSubview(label)
         addSubview(facts)
+        badge.image = NSImage(systemSymbolName: "play.circle.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(paletteColors: [.white, NSColor.black.withAlphaComponent(0.55)]))
+        badge.imageScaling = .scaleProportionallyUpOrDown
+        badge.isHidden = true
+        addSubview(badge)
     }
 
     private func applyStyle() {
@@ -148,10 +170,11 @@ final class TileView: HoverView, NSViewToolTipOwner {
         default:
             label.font = Metrics.textXs
             label.alignment = .center
-            label.maximumNumberOfLines = 2
+            label.maximumNumberOfLines = TileMetrics.nameLines
             label.cell?.lineBreakMode = .byWordWrapping
             facts.isHidden = true
         }
+        badge.isHidden = !(isVideo && style == .tiles && AppSettings.videoBadge)
     }
 
     @available(*, unavailable)
@@ -184,7 +207,10 @@ final class TileView: HoverView, NSViewToolTipOwner {
         let box = TileMetrics.visual + 4
         let boxX = (bounds.width - box) / 2
         picture.frame = NSRect(x: boxX + 2, y: 4 + 2, width: TileMetrics.visual, height: TileMetrics.visual)
-        label.frame = NSRect(x: 4, y: 4 + box + 4, width: bounds.width - 8, height: bounds.height - (4 + box + 4) - 4)
+        let b = max(16, min(28, TileMetrics.visual / 4))
+        badge.frame = NSRect(x: picture.frame.minX + 4, y: picture.frame.maxY - b - 4, width: b, height: b)
+        let under: CGFloat = TileMetrics.compact ? 1 : 4
+        label.frame = NSRect(x: 4, y: 4 + box + under, width: bounds.width - 8, height: bounds.height - (4 + box + under) - 4)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -281,8 +307,9 @@ final class TileCollectionView: NSCollectionView, NSServicesMenuRequestor {
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+        let downItem = indexPathForItem(at: point)
         if event.clickCount == 1, isSelectable, allowsMultipleSelection,
-           indexPathForItem(at: point) == nil,
+           downItem == nil,
            !event.modifierFlags.contains(.control) {
             let initial = selectionIndexPaths
             let toggle = event.modifierFlags.contains(.command)
@@ -304,18 +331,41 @@ final class TileCollectionView: NSCollectionView, NSServicesMenuRequestor {
             return
         }
         super.mouseDown(with: event)
-        guard event.clickCount == 2 else { return }
-        if indexPathForItem(at: convert(event.locationInWindow, from: nil)) != nil {
-            list?.openSelected()
-        } else {
-            // Files › Double-click empty space to go up (issue 439)
-            list?.emptySpaceDoubleClicked()
+        if event.clickCount == 2 {
+            if indexPathForItem(at: convert(event.locationInWindow, from: nil)) != nil {
+                list?.openSelected()
+            } else {
+                // Files › Double-click empty space to go up (issue 439)
+                list?.emptySpaceDoubleClicked()
+            }
+        } else if event.clickCount == 1, let at = downItem,
+                  !event.modifierFlags.contains(.control),
+                  let up = NSApp.currentEvent, up.type == .leftMouseUp,
+                  hypot(up.locationInWindow.x - event.locationInWindow.x, up.locationInWindow.y - event.locationInWindow.y) < 4,
+                  indexPathForItem(at: convert(up.locationInWindow, from: nil)) == at,
+                  selectionIndexPaths == [at],
+                  let list {
+            // Files › Open items with a single click, in grid layouts too (issue 1511)
+            list.singleClickRow(list.gridRow(at), modifiers: event.modifierFlags)
         }
     }
 
     private func updateMarqueeSelection(_ selection: Set<IndexPath>) {
         guard selectionIndexPaths != selection else { return }
         selectionIndexPaths = selection
+    }
+
+    /// Right button on a tile: a drag with it asks Move / Copy / Alias on the drop (RightDrag).
+    override func rightMouseDown(with event: NSEvent) {
+        guard let at = indexPathForItem(at: convert(event.locationInWindow, from: nil)), let list, list.archiveIsNil else {
+            return super.rightMouseDown(with: event)
+        }
+        if !selectionIndexPaths.contains(at) {
+            selectionIndexPaths = [at]
+            delegate?.collectionView?(self, didSelectItemsAt: [at])
+        }
+        if RightDrag.track(event, in: self, urls: { list.selectedURLs }) { return }
+        super.rightMouseDown(with: event)
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {

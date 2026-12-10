@@ -1,10 +1,13 @@
 //! rf-core: platform-independent model for rustyfiles (entries, sorting, filtering, navigation).
 
+pub mod ical;
 pub mod addrcmd;
 pub mod entry;
 pub mod format;
 pub mod history;
 pub mod hotkey;
+pub mod media_duration;
+pub mod tr;
 pub mod namefilter;
 pub mod navtree;
 pub mod openrules;
@@ -17,6 +20,7 @@ pub mod rename;
 pub mod shelf;
 pub mod sort;
 pub mod sortkeys;
+pub mod dcjpeg;
 pub mod thumbcache;
 pub mod tags;
 pub mod touched;
@@ -25,7 +29,7 @@ pub mod treemap;
 
 pub use entry::{Entry, EntryKind, attrs};
 pub use history::{History, Location};
-pub use sort::{SortDir, SortKey, SortSpec};
+pub use sort::{SortDir, SortKey, SortSpec, SortThen};
 
 /// Renames an unreadable settings/data file to `<name>.bozuk-<unix secs>` so a later save
 /// cannot silently destroy what the user had (they can fix and restore it). Best effort.

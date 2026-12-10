@@ -12,13 +12,14 @@
 //! dock's shutdown) and when the global is dropped, all of it is removed.
 //!
 //! FAIL OPEN. The beat is what proves this thread is alive: when it stops (this thread stuck for a second) the hook passes every key
-//! (`rf_win::winkey::shared`). A full-screen program in front stands the layer down too (`dock::is_fullscreen`, stamped with the beat).
+//! (`rf_win::winkey::shared`). A full-screen program in front stands the switcher down too (`dock::is_fullscreen`, stamped with the
+//! beat), but only while Explorer is there to answer Alt+Tab: as the shell there is no other switcher (`windows_switcher_takes_full_screen`).
 //!
 //! WIN+E, WIN+D AND WIN+SHIFT+S (same switch as the Windows key, `shell_win_key`): Explorer answers these chords, and without it they are
 //! dead. While the shell host runs with NO Explorer owning the shell window (`live::current()` is `Shell`), Win+E opens a rustyfiles
 //! window (This PC / Home), Win+D shows the desktop (our Show Desktop, `rf_win::desktop::showdesktop`) and Win+Shift+S starts our own
-//! screen snip (`crate::snip`). Beside Explorer they are left to it (`combos_wanted`). The other Explorer chords stay untouched; the
-//! list is in docs/design/shell-keys.md.
+//! screen snip (`crate::snip`). Win+. and Win+V ask the Windows input panel for its emoji and clipboard views (issue 1097).
+//! Beside Explorer these chords are left to it (`combos_wanted`). The list is in docs/design/shell-keys.md.
 //!
 //! LOGGING. Lines say what was DECIDED ("start: toggled", "switcher: opened"), never a key code. `RUSTYFILES_KEYS_LOG_ONLY=1` makes
 //! the layer decide and log but swallow nothing, send nothing and open nothing: the first thing to try (the log says "would ...").
@@ -33,6 +34,7 @@ use std::time::Duration;
 use futures::StreamExt as _;
 use gpui_kit::*;
 use rf_win::shellhost::ShellMode;
+use rf_win::shellhost::input_panel::{self, View};
 use rf_win::switcher::chord::{Effect, Scope};
 use rf_win::switcher::hook::LowLevelHook;
 use rf_win::winkey::{Beat, Combo, Deliver, HEARTBEAT_EVERY_MS, KeyService, Posted, Shared};
@@ -56,10 +58,14 @@ pub fn wanted(s: &Settings) -> (bool, bool) {
     (crate::dock::parts::runs(s, Part::WinKey) && s.dock_own_start, crate::dock::parts::runs(s, Part::Switcher))
 }
 
-/// Whether Win+E, Win+D and Win+Shift+S are ours: the Windows-key switch is on and Explorer is NOT the shell (`mode` is what the host last saw; `None`
-/// before it has looked: left to Windows). Beside Explorer it answers them itself, and taking them would only change what they do.
+/// Whether the replacement-shell chords are ours: the Windows-key switch is on and Explorer is absent
+/// (`mode` is what the host last saw; `None` leaves them to Windows).
 pub fn combos_wanted(win_key: bool, mode: Option<ShellMode>) -> bool {
     win_key && mode == Some(ShellMode::Shell)
+}
+
+fn windows_switcher_takes_full_screen(fullscreen: bool, mode: Option<ShellMode>) -> bool {
+    fullscreen && mode != Some(ShellMode::Shell)
 }
 
 /// The one line the host writes when the layer is ready (or its state changed): what each key now does. Never names a key code.
@@ -68,9 +74,9 @@ pub fn ready_line(win_key: bool, own_switcher: bool, combos: bool, log_only: boo
     if win_key {
         parts.push("a tap of the Windows key opens our Start panel");
         parts.push(if combos {
-            "Win+E opens a file window, Win+D shows the desktop and Win+Shift+S starts the screen snip"
+            "Win+E opens a file window, Win+D shows the desktop, Win+Shift+S starts the screen snip, and Win+. and Win+V ask for the Windows input panel"
         } else {
-            "Win+E, Win+D and Win+Shift+S are left to Explorer"
+            "Win+E, Win+D, Win+Shift+S, Win+. and Win+V are left to Explorer"
         });
     }
     if own_switcher {
@@ -97,6 +103,8 @@ pub trait Actions {
     fn show_desktop(&mut self);
     /// Win+Shift+S: our screen snip.
     fn start_snip(&mut self);
+    /// Win+. or Win+V: ask Windows to show the appropriate input panel view.
+    fn show_input_panel(&mut self, view: View);
     /// Win+1 .. Win+9: the dock's n-th app (0-based), as a click on its icon.
     fn dock_app(&mut self, n: u8);
     /// An effect of the chord, for the open switcher.
@@ -182,6 +190,13 @@ pub fn handle(p: Posted, log_only: bool, shared: &Shared, a: &mut dyn Actions) {
                 a.log("win+shift+s: screen snip started");
             }
         }
+        Posted::WinCombo(Combo::InputPanel(view)) => {
+            if log_only {
+                a.log(&format!("{}: would ask for the Windows input panel (log only)", view.shortcut()));
+            } else {
+                a.show_input_panel(view);
+            }
+        }
         Posted::Lost => {
             if !log_only && a.close_switcher() {
                 a.log("switcher: closed (the keyboard layer lost track of the chord)");
@@ -249,15 +264,25 @@ impl Actions for GpuiActions<'_> {
         // in the file manager's own process: obey Win+E launch preferences (focus/tab/new window + optional folder);
         // in the dock: start or message the file manager as the dock's places do.
         if ROLE.get() == Some(&Role::Main) {
-            let (action, folder) = self
+            let (action, folder, restore_session) = self
                 .cx
                 .try_global::<Settings>()
-                .map(|s| (s.win_e_action, s.win_e_folder.clone()))
-                .unwrap_or((crate::settings::LaunchAction::NewWindow, String::new()));
+                .map(|s| {
+                    (
+                        s.win_e_action,
+                        s.win_e_folder.clone(),
+                        crate::workspace::can_restore_win_e_session(s) && !crate::workspace::has_browser_window(self.cx),
+                    )
+                })
+                .unwrap_or((crate::settings::LaunchAction::NewWindow, String::new(), false));
+            if restore_session && folder.trim().is_empty() {
+                crate::workspace::route_ipc_shown(crate::workspace::WIN_E_ARG.to_string(), self.cx);
+                return;
+            }
             crate::workspace::trigger_launch(action, &folder, self.cx);
             return;
         }
-        crate::dock::actions::run_rustyfiles(vec!["shell:MyComputerFolder".to_string()]);
+        crate::dock::actions::run_rustyfiles(vec![crate::workspace::WIN_E_ARG.to_string()]);
     }
 
     fn show_desktop(&mut self) {
@@ -266,6 +291,14 @@ impl Actions for GpuiActions<'_> {
 
     fn start_snip(&mut self) {
         crate::snip::start(self.cx);
+    }
+
+    fn show_input_panel(&mut self, view: View) {
+        self.cx.background_executor().spawn(async move {
+            if let Err(e) = input_panel::show(view) {
+                log::warn!("{}: the Windows input panel request failed: {e}", view.shortcut());
+            }
+        }).detach();
     }
 
     fn dock_app(&mut self, n: u8) {
@@ -521,7 +554,7 @@ fn beat_once(cx: &mut App) -> bool {
     if !cx.has_global::<KeysHost>() {
         return false;
     }
-    let fullscreen = crate::dock::is_fullscreen(cx);
+    let fullscreen = windows_switcher_takes_full_screen(crate::dock::is_fullscreen(cx), super::live::current());
     if matches!(cx.global_mut::<KeysHost>().service.heartbeat(fullscreen), Beat::GaveUp) {
         log::debug!("keys: the layer has given up");
     }
@@ -564,10 +597,11 @@ mod win_e_tests {
 #[cfg(test)]
 mod tests {
     // (explicit names: `super::*` would bring in the toolkit's own `test` attribute, which replaces the standard one)
-    use super::{Actions, Settings, combos_wanted, handle, is_windows_start, log_only_from, ready_line, wanted};
+    use super::{Actions, Settings, combos_wanted, handle, is_windows_start, log_only_from, ready_line, wanted, windows_switcher_takes_full_screen};
+    use rf_win::shellhost::input_panel::View;
     use rf_win::switcher::chord::{Effect, Scope};
     use rf_win::winkey::fakes::FakeCanary;
-    use rf_win::winkey::{Deliver, KeyService, Posted, Shared};
+    use rf_win::winkey::{Combo, Deliver, KeyService, Posted, Shared};
     use std::sync::Arc;
     use std::time::Duration;
     use rf_win::switcher::chord::Dir;
@@ -590,6 +624,7 @@ mod tests {
         files: u32,
         desktops: u32,
         snips: u32,
+        input_panels: Vec<View>,
         apps: Vec<u8>,
     }
 
@@ -618,6 +653,9 @@ mod tests {
         fn start_snip(&mut self) {
             self.snips += 1;
         }
+        fn show_input_panel(&mut self, view: View) {
+            self.input_panels.push(view);
+        }
         fn apply(&mut self, effect: Effect) {
             self.applied.push(effect);
         }
@@ -632,6 +670,23 @@ mod tests {
 
     fn shared() -> Shared {
         Shared::new(Arc::new(Clock::manual()), false)
+    }
+
+    #[test]
+    fn input_panel_posts_keep_the_requested_view_and_respect_log_only() {
+        let mut actions = Fake::default();
+        let shared = shared();
+        for view in [View::Emoji, View::Clipboard] {
+            let post = Posted::WinCombo(Combo::InputPanel(view));
+            handle(post, true, &shared, &mut actions);
+            assert!(actions.lines.last().unwrap().starts_with(view.shortcut()));
+        }
+        assert!(actions.input_panels.is_empty());
+
+        for view in [View::Emoji, View::Clipboard] {
+            handle(Posted::WinCombo(Combo::InputPanel(view)), false, &shared, &mut actions);
+        }
+        assert_eq!(actions.input_panels, [View::Emoji, View::Clipboard]);
     }
 
     #[test]
@@ -866,9 +921,18 @@ mod tests {
     }
 
     #[test]
+    fn a_full_screen_program_keeps_alt_tab_for_windows_only_while_explorer_is_there() {
+        use rf_win::shellhost::ShellMode::{Beside, Shell};
+        assert!(windows_switcher_takes_full_screen(true, Some(Beside)), "Explorer's switcher takes a game out of full screen");
+        assert!(windows_switcher_takes_full_screen(true, None), "the host has not looked yet: left to Windows, as before");
+        assert!(!windows_switcher_takes_full_screen(true, Some(Shell)), "as the shell nothing else answers Alt+Tab: ours opens");
+        assert!(!windows_switcher_takes_full_screen(false, Some(Beside)) && !windows_switcher_takes_full_screen(false, Some(Shell)));
+    }
+
+    #[test]
     fn the_ready_line_says_what_each_key_does_and_names_no_key_code() {
-        assert_eq!(ready_line(true, false, true, false), "keys: ready - a tap of the Windows key opens our Start panel; Win+E opens a file window, Win+D shows the desktop and Win+Shift+S starts the screen snip");
-        assert_eq!(ready_line(true, true, false, false), "keys: ready - a tap of the Windows key opens our Start panel; Win+E, Win+D and Win+Shift+S are left to Explorer; Alt+Tab opens our switcher");
+        assert_eq!(ready_line(true, false, true, false), "keys: ready - a tap of the Windows key opens our Start panel; Win+E opens a file window, Win+D shows the desktop, Win+Shift+S starts the screen snip, and Win+. and Win+V ask for the Windows input panel");
+        assert_eq!(ready_line(true, true, false, false), "keys: ready - a tap of the Windows key opens our Start panel; Win+E, Win+D, Win+Shift+S, Win+. and Win+V are left to Explorer; Alt+Tab opens our switcher");
         assert_eq!(ready_line(false, true, false, true), "keys: ready - Alt+Tab opens our switcher (log only: nothing is swallowed, sent or opened)");
     }
 }
