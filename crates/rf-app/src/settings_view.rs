@@ -3048,6 +3048,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Önizleme seçilen klasörün boyutunu kendiliğinden hesaplamaz; altındaki Boyutu hesapla düğmesine basılınca hesaplar")),
         sw("preview-folder-size", p, s.preview_folder_size_on_request, |s, v| s.preview_folder_size_on_request = v),
     )));
+    v.push((ag(AppearanceGroup::Sidebar), card(
+        p,
+        L::LayoutGrid,
+        t!("Sabitlenenleri ızgara olarak göster"),
+        Some(t!("Kenar çubuğundaki Sabitlenenler bölümünü liste yerine çok sütunlu simge ızgarası olarak gösterir")),
+        sw("sidebar-pinned-grid", p, s.sidebar_pinned_grid, |s, v| s.sidebar_pinned_grid = v),
+    )));
     // the sidebar's rows with Windows' own pictures, as the Explorer look has them (issue 1211); that look has them anyway
     if !s.windows_file_explorer_theme {
         v.push((ag(AppearanceGroup::Sidebar), card(
@@ -3138,13 +3145,66 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let bar_looks = s.toolbar_look.clone();
     let icon_size = s.toolbar_icon_size;
     let windows_icons = s.toolbar_windows_icons;
-    v.push((AppearanceGroup::Toolbar, card(p, L::Star, t!("Sık kullanılanlar çubuğunu göster"), Some("Ctrl+Alt+B"), sw("favorites-bar", p, s.show_favorites_bar, |s, v| s.show_favorites_bar = v))));
     v.push((AppearanceGroup::Toolbar, card(
         p,
         L::House,
         t!("Gezinme çubuğunda Ana sayfa düğmesi"),
         Some(t!("Yenile'nin yanında Ana sayfa düğmesini gösterir (sağ tıklayarak geçerli klasörü ana sayfa yapabilirsiniz)")),
         sw("nav-extra-buttons", p, s.nav_extra_buttons, |s, v| s.nav_extra_buttons = v),
+    )));
+    let (show_tb_apps, tb_apps_scope, tb_apps_drop) = (s.show_titlebar_apps, s.titlebar_apps_scope, s.titlebar_apps_drop);
+    let pp_tb_apps = *p;
+    v.push((ag(AppearanceGroup::Toolbar), expander(
+        "titlebar-apps-card",
+        p,
+        L::AppWindow,
+        t!("Başlık çubuğunda çalışan uygulamalar"),
+        Some(t!("Pencere düğmelerinin solunda çalışan uygulamaların simgelerini gösterir; tıklayarak geçebilir veya dosya sürükleyip bırakabilirsiniz")),
+        Some(switch("titlebar-apps", p, show_tb_apps, move |_, cx| {
+            let next = !show_tb_apps;
+            settings::update(cx, |s| s.show_titlebar_apps = next);
+            if next {
+                crate::titlebar_apps::sync_enabled(cx);
+            }
+        })),
+        move || {
+            use crate::settings::{TitlebarAppsDrop, TitlebarAppsScope};
+            let scope_label = |v: TitlebarAppsScope| match v {
+                TitlebarAppsScope::Both => t!("Her iki düzende"),
+                TitlebarAppsScope::ContentTabsOnly => t!("Yalnızca içerik sekmeleri düzeninde"),
+                TitlebarAppsScope::TitlebarTabsOnly => t!("Yalnızca başlık çubuğu sekmeleri düzeninde"),
+            };
+            let drop_label = |v: TitlebarAppsDrop| match v {
+                TitlebarAppsDrop::RaiseAndOpen => t!("Bekleyince öne getir, bırakınca aç"),
+                TitlebarAppsDrop::HoverRaiseOnly => t!("Yalnızca öne getir (Shift+bırak: aç)"),
+                TitlebarAppsDrop::DropOpenOnly => t!("Yalnızca bırakınca uygulamayla aç"),
+            };
+            vec![
+                sub(
+                    &pp_tb_apps,
+                    t!("Gösterilecek düzenler"),
+                    Some(t!("Çalışan uygulamalar çubuğunun hangi başlık çubuğu düzenlerinde görüneceği")),
+                    crate::select_box::select_box_h("tb-apps-scope", &pp_tb_apps, scope_label(tb_apps_scope), 32., move |_| {
+                        [TitlebarAppsScope::Both, TitlebarAppsScope::ContentTabsOnly, TitlebarAppsScope::TitlebarTabsOnly]
+                            .into_iter()
+                            .map(|v| Choice::new(scope_label(v), v == tb_apps_scope, move |_, cx| settings::update(cx, |s| s.titlebar_apps_scope = v)))
+                            .collect()
+                    }),
+                ),
+                sub(
+                    &pp_tb_apps,
+                    t!("Dosya sürükleme davranışı"),
+                    Some(t!("Bir uygulama simgesinin üzerine dosya sürüklendiğinde veya bırakıldığında ne yapılacağı")),
+                    crate::select_box::select_box_h("tb-apps-drop", &pp_tb_apps, drop_label(tb_apps_drop), 32., move |_| {
+                        [TitlebarAppsDrop::RaiseAndOpen, TitlebarAppsDrop::HoverRaiseOnly, TitlebarAppsDrop::DropOpenOnly]
+                            .into_iter()
+                            .map(|v| Choice::new(drop_label(v), v == tb_apps_drop, move |_, cx| settings::update(cx, |s| s.titlebar_apps_drop = v)))
+                            .collect()
+                    }),
+                ),
+            ]
+        },
+        cx,
     )));
     // the switch and the buttons it shows stand together (issue 111)
     v.push((ag(AppearanceGroup::Toolbar), card(p, L::PanelTop, t!("Araç çubuğunu göster"), Some("Ctrl+Shift+B"), sw("toolbar", p, s.show_toolbar, |s, v| s.show_toolbar = v))));

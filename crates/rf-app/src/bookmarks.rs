@@ -30,12 +30,115 @@ impl Bookmark {
     }
 }
 
-/// Where a link leads: a path of this PC, or (`None`) a web address for the browser.
+/// Where a link leads: a path of this PC, or (`None`) a web address or shell location.
 pub fn local_path(target: &str) -> Option<PathBuf> {
     let t = target.trim();
     let b = t.as_bytes();
     let is_path = (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic()) || t.starts_with("\\\\");
     is_path.then(|| PathBuf::from(t))
+}
+
+/// Resolves special Windows shell targets such as `shell:RecycleBinFolder` or `shell:MyComputerFolder`
+/// (preserved when migrating legacy favorites-bar entries).
+pub fn shell_location(target: &str) -> Option<rf_core::Location> {
+    let t = target.trim();
+    if t.len() > 6 && t[..6].eq_ignore_ascii_case("shell:") {
+        return rf_core::Location::from_shell_name(t);
+    }
+    None
+}
+
+/// Case-insensitive target comparison that ignores trailing path separators (except drive roots like `C:\`).
+pub fn same_target(a: &str, b: &str) -> bool {
+    let tidy = |s: &str| {
+        let s = s.trim();
+        let t = s.trim_end_matches(['\\', '/']);
+        if t.len() == 2 && t.ends_with(':') { format!("{t}\\") } else { t.to_string() }
+    };
+    tidy(a).eq_ignore_ascii_case(&tidy(b))
+}
+
+/// Appends unique legacy favorites-bar items into `existing`. Returns true if at least one item was added.
+pub fn merge_legacy_favorites(existing: &mut Vec<Bookmark>, legacy: &[crate::workspace::favorites_bar::Favorite]) -> bool {
+    let before = existing.len();
+    for fav in legacy {
+        let target = fav.target.trim();
+        if target.is_empty() {
+            continue;
+        }
+        let already = existing
+            .iter()
+            .any(|b| matches!(b, Bookmark::Link { target: t, .. } if same_target(t, target)));
+        if already {
+            continue;
+        }
+        let name = if !fav.name.trim().is_empty() {
+            fav.name.trim().to_string()
+        } else {
+            crate::workspace::favorites_bar::label(fav)
+        };
+        existing.push(Bookmark::Link { name, target: target.to_string() });
+    }
+    existing.len() > before
+}
+
+/// One-time migration from the removed fork favorites bar (`Settings::favorites`) into `bookmarks.json`.
+/// Runs once at startup after `Settings` and `i18n` are loaded so localized names match the active language.
+pub fn migrate_legacy_favorites(cx: &mut App) {
+    let (already_migrated, legacy_opt, had_fav_bar, bar_on) = {
+        let Some(s) = cx.try_global::<crate::settings::Settings>() else { return };
+        (s.favorites_migrated, s.favorites.clone(), s.show_favorites_bar, s.bookmarks_bar)
+    };
+    if already_migrated {
+        return;
+    }
+    let mut list = items(cx);
+    let legacy = match legacy_opt {
+        Some(v) => v,
+        None if list.is_empty() => crate::workspace::favorites_bar::defaults(),
+        None => Vec::new(),
+    };
+    let merged = merge_legacy_favorites(&mut list, &legacy);
+    if merged {
+        cx.set_global(Bookmarks(list.clone()));
+        if let Some(path) = file() {
+            std::thread::spawn(move || {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Ok(text) = serde_json::to_string_pretty(&list) {
+                    let _ = std::fs::write(path, text);
+                }
+            });
+        }
+    }
+    cx.update_global::<crate::settings::Settings, _>(|s, _| {
+        s.favorites_migrated = true;
+        if had_fav_bar && !bar_on {
+            s.bookmarks_bar = true;
+        }
+        s.save();
+    });
+}
+
+/// Adds folders/files to the bookmarks bar, skipping targets already present at the top level.
+pub fn add_paths(paths: impl IntoIterator<Item = PathBuf>, cx: &mut App) -> bool {
+    let paths: Vec<PathBuf> = paths.into_iter().collect();
+    if paths.is_empty() {
+        return false;
+    }
+    let mut added = false;
+    update(cx, |list| {
+        for p in paths {
+            let target = p.to_string_lossy().into_owned();
+            if list.iter().any(|b| matches!(b, Bookmark::Link { target: t, .. } if same_target(t, &target))) {
+                continue;
+            }
+            list.push(Bookmark::for_path(&p));
+            added = true;
+        }
+    });
+    added
 }
 
 /// The bar's bookmarks, read from the file once and kept here while the app runs.
@@ -301,5 +404,30 @@ mod tests {
         let items = parse_html(SAMPLE);
         assert_eq!(parse_html(&to_html(&items)), items);
         assert!(to_html(&items).contains("file:///D:/Projects/My%20Folder"));
+    }
+
+    #[test]
+    fn migrates_legacy_favorites_including_shell_locations_and_deduplicates() {
+        use super::{merge_legacy_favorites, same_target, shell_location};
+        use crate::workspace::favorites_bar::{Favorite, RECYCLE_BIN};
+
+        assert_eq!(shell_location(RECYCLE_BIN), Some(rf_core::Location::RecycleBin));
+        assert_eq!(shell_location("https://example.com"), None);
+        assert!(same_target(r"D:\Code", r"d:\code\"));
+        assert!(same_target(r"C:\", r"c:\"));
+
+        let legacy = vec![
+            Favorite { target: r"D:\Code".into(), name: String::new() },
+            Favorite { target: RECYCLE_BIN.into(), name: "Trash".into() },
+            Favorite { target: r"D:\Game\".into(), name: "Games".into() },
+        ];
+        let mut existing = vec![Bookmark::Link { name: "Code".into(), target: r"d:\code\".into() }];
+        assert!(merge_legacy_favorites(&mut existing, &legacy));
+        assert_eq!(existing.len(), 3);
+        assert_eq!(existing[1], Bookmark::Link { name: "Trash".into(), target: RECYCLE_BIN.into() });
+        assert_eq!(existing[2], Bookmark::Link { name: "Games".into(), target: r"D:\Game\".into() });
+        // Running a second time is a no-op.
+        assert!(!merge_legacy_favorites(&mut existing, &legacy));
+        assert_eq!(existing.len(), 3);
     }
 }

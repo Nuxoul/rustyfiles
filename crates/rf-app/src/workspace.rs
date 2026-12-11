@@ -300,6 +300,9 @@ pub struct Workspace {
     hd_seen: u64,
     /// Cached volume free/total space for the idle bottom status bar (`status_drive.rs`).
     pub(crate) status_drive: crate::status_drive::StatusDriveState,
+    /// Pending hover-raise state while dragging files onto a running-app icon in the titlebar.
+    pub(crate) titlebar_apps_drag: crate::titlebar_apps::TitlebarAppsDragState,
+    _titlebar_apps_sub: Option<Subscription>,
     last_session: Vec<String>,
     _bulk_sub: Option<Subscription>,
     _sync_sub: Option<Subscription>,
@@ -1809,6 +1812,7 @@ impl Workspace {
         }
         let shelf = cx.new(crate::shelf_view::ShelfView::new);
         let shelf_sub = cx.subscribe_in(&shelf, window, |this, _, ev, window, cx| this.on_shelf_event(ev, window, cx));
+        let titlebar_apps_sub = crate::titlebar_apps::observe_in_workspace(cx);
 
         let mut this = Self {
             tabs: Vec::new(),
@@ -1901,6 +1905,8 @@ impl Workspace {
             single_pane_once: false,
             hd_seen: crate::addons::CHANGES.load(std::sync::atomic::Ordering::Relaxed),
             status_drive: Default::default(),
+            titlebar_apps_drag: Default::default(),
+            _titlebar_apps_sub: Some(titlebar_apps_sub),
             last_session: Vec::new(),
             _bulk_sub: None,
             _sync_sub: None,
@@ -1981,6 +1987,9 @@ impl Workspace {
     }
 
     pub(crate) fn set_picker(&mut self, session: std::rc::Rc<crate::picker::PickSession>, window: &mut Window, cx: &mut Context<Self>) {
+        // Open/Save dialogs never show the titlebar running-apps strip, so stop observing it.
+        self._titlebar_apps_sub = None;
+        self.titlebar_apps_drag = Default::default();
         let (patterns, folders_only) = (session.patterns(), session.folders_only());
         for t in &mut self.tabs {
             t.right = None;
@@ -4688,6 +4697,8 @@ impl Workspace {
 
     fn render_titlebar(&mut self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let popups_open = self.popups_open(cx);
+        let bar_w = (self.viewport_w - 150.).max(200.);
+        let is_picker = self.picker.is_some();
         if self.opus_layout(cx) {
             let (title, icon, loc) = {
                 let view = self.active_tab().read(cx);
@@ -4702,14 +4713,16 @@ impl Workspace {
                 _ => Icon::new(icon).size(px(14.)).text_color(p.accent).flex_shrink_0().into_any_element(),
             };
             let session_label = self.render_session_badge(p, popups_open, true, cx);
+            let bar_h = px(favorites_bar::OPUS_TITLEBAR_H);
+            let apps_strip = crate::titlebar_apps::render_strip(bar_w, bar_h, true, is_picker, popups_open, p, cx);
             return TitleBar::new()
-                .h(px(favorites_bar::OPUS_TITLEBAR_H))
+                .h(bar_h)
                 .bg(p.titlebar_bg)
                 .border_color(gpui_kit::transparent_black())
                 .child(
                     h_flex()
                         .h_full()
-                        .w(px((self.viewport_w - 150.).max(200.)))
+                        .w(px(bar_w))
                         .min_w_0()
                         .overflow_hidden()
                         .items_center()
@@ -4733,13 +4746,19 @@ impl Workspace {
                         )
                         .child(title_icon)
                         .child(div().min_w_0().truncate().text_sm().font_weight(FontWeight::MEDIUM).text_color(p.text).child(title))
-                        .children(session_label),
+                        .children(session_label)
+                        .when_some(apps_strip, |d, (_, el)| {
+                            d.child(div().flex_1().min_w(px(24.))).child(el)
+                        }),
                 );
         }
         let session_label = self.render_session_badge(p, popups_open, false, cx);
-        let (tabs, new_tab) = self.render_tab_strip((self.viewport_w - 150. - TITLEBAR_LEAD - 40.).max(120.), false, p, window, cx);
+        let bar_h = theme::titlebar_h();
+        let apps_strip = crate::titlebar_apps::render_strip(bar_w, bar_h, false, is_picker, popups_open, p, cx);
+        let apps_reserve = apps_strip.as_ref().map_or(0., |(w, _)| *w + 16.);
+        let (tabs, new_tab) = self.render_tab_strip((bar_w - TITLEBAR_LEAD - 40. - apps_reserve).max(120.), false, p, window, cx);
         TitleBar::new()
-            .h(theme::titlebar_h())
+            .h(bar_h)
             .bg(p.titlebar_bg)
             .border_color(gpui_kit::transparent_black())
             .child(
@@ -4747,7 +4766,7 @@ impl Workspace {
                     .h_full()
                     // explicit width: the component's title bar never shrinks its content, so
                     // many tabs would push the window buttons off-screen (min/max/close ~140 px)
-                    .w(px((self.viewport_w - 150.).max(200.)))
+                    .w(px(bar_w))
                     .min_w_0()
                     .overflow_hidden()
                     .items_end()
@@ -4776,7 +4795,10 @@ impl Workspace {
                     )
                     .children(session_label)
                     .child(tabs)
-                    .child(new_tab),
+                    .child(new_tab)
+                    .when_some(apps_strip, |d, (_, el)| {
+                        d.child(div().flex_1().min_w(px(12.))).child(el)
+                    }),
             )
     }
 
@@ -5057,8 +5079,8 @@ impl Workspace {
             } else {
                 Item::action(t!("Kenar çubuğuna sabitle"), MenuIcon::Lucide(L::Pin), with(|ws, p, _, cx| ws.set_pinned(p, true, cx)))
             },
-            Item::action(t!("Sık kullanılanlar çubuğuna ekle"), MenuIcon::Lucide(L::StarPlus), with(|_, p, _, cx| {
-                favorites_bar::add_folders([p], cx);
+            Item::action(t!("Bu klasörü çubuğa ekle"), MenuIcon::Lucide(L::Bookmark), with(|_, p, _, cx| {
+                crate::bookmarks::add_paths([p], cx);
             })),
         ];
         // a folder of the user's own in the Drives section (issue 408); a drive is there already
@@ -6854,6 +6876,163 @@ impl Workspace {
             })
     }
 
+    /// Compact icon-above-label tile used by the sidebar's Pinned grid mode (`Settings::sidebar_pinned_grid`).
+    fn sidebar_pinned_tile(
+        &mut self,
+        id: ElementId,
+        icon: L,
+        label: String,
+        target: Location,
+        active: bool,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let target2 = target.clone();
+        let target3 = target.clone();
+        let spring_to = target.clone();
+        let drop_dir = target.path().map(Path::to_path_buf);
+        let drop_bg = p.selection;
+        let drop_border = p.accent;
+        let icon_px = 22.;
+        let req_px = crate::image_cache::ICON_PX;
+        let themed = if !matches!(crate::settings::icon_theme(), crate::settings::IconThemePref::Freedesktop) {
+            None
+        } else if let Some(path) = target.path() {
+            let dir = path.parent().unwrap_or_else(|| Path::new(""));
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let e = rf_core::Entry::new(&name, rf_core::EntryKind::Dir, 0, 0, 0, 0x10 | 0x1);
+            let mut names: Vec<&'static str> = crate::icon_theme::special_folder_names(path).to_vec();
+            names.extend_from_slice(crate::icon_theme::FOLDER_NAMES);
+            match self.images.update(cx, |c, cx| c.themed_or_native_picture(dir, &e, &names, req_px, false, cx)) {
+                crate::image_cache::PackPicture::Ready(im) => Some(im),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let (windows_theme, sidebar_win_icons, compact, text_percent) = {
+            let s = cx.global::<crate::settings::Settings>();
+            (s.windows_file_explorer_theme, s.sidebar_windows_icons, s.sidebar_compact, s.sidebar_text_percent)
+        };
+        let windows_icons = windows_theme || sidebar_win_icons;
+        let shell_icon = if windows_icons {
+            target.path().and_then(|path| {
+                let s = path.to_string_lossy().into_owned();
+                self.images.update(cx, |images, cx| images.shell_icon_ui(&s, 24, cx))
+            })
+        } else {
+            None
+        };
+        let lens_key = (active && self.sidebar_lens && !self.sidebar_lens_claimed.replace(true)).then(|| crate::glass::key_of(&target));
+        let fluent = active && lens_key.is_none();
+        let text_scale = if text_percent == 0 { 1. } else { f32::from(text_percent.clamp(75, 125)) / 100. };
+        let icon_color = pinned_grid_icon_color(icon, p.dark, p.accent);
+        let tag_dot = target3.path().filter(|p| p.parent().is_some()).and_then(|p| crate::tags::first_color(p, cx));
+        let tip: SharedString = match &target3 {
+            Location::Path(path) => format!("{label}  ({})", path.display()).into(),
+            _ => label.clone().into(),
+        };
+        v_flex()
+            .id(id)
+            .role(Role::ListItem)
+            .aria_label(label.clone())
+            .aria_selected(active)
+            .relative()
+            .w_full()
+            .min_w_0()
+            .px_1()
+            .py(if compact { px(5.) } else { px(7.) })
+            .gap(px(5.))
+            .items_center()
+            .justify_center()
+            .rounded(if self.sidebar_lens { crate::glass::row_radius(56.) } else { px(6.) })
+            .text_size(px(12. * text_scale))
+            .line_height(px((16. * text_scale).round()))
+            .text_color(p.text)
+            .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+            .when(fluent, |d| {
+                d.bg(p.selection).child(
+                    div()
+                        .absolute()
+                        .bottom(px(2.))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(div().w(px(14.)).h(px(2.)).rounded_full().bg(p.accent)),
+                )
+            })
+            .when(lens_key.is_some() && crate::glass::lens_phase(self.glass_hwnd, crate::glass::SLOT_SIDEBAR) != crate::glass::LensPhase::Rest, |d| {
+                d.child(crate::glass::lens_stand_in(p.dark, 56.))
+            })
+            .when_some(lens_key, |d, key| d.child(crate::glass::lens_probe(crate::glass::SLOT_SIDEBAR, key)))
+            .when(!active, |d| d.hover(|s| s.bg(p.hover)))
+            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+            .child(
+                div()
+                    .relative()
+                    .size(px(icon_px))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(match themed {
+                        Some(picture) => img(picture).size(px(icon_px)).object_fit(ObjectFit::Contain).flex_shrink_0().into_any_element(),
+                        None => match shell_icon {
+                            Some(image) => img(image).size(px(icon_px)).into_any_element(),
+                            None => Icon::new(icon).size(px(icon_px)).text_color(icon_color).into_any_element(),
+                        },
+                    })
+                    .when_some(tag_dot, |d, c| d.child(crate::tags::corner_dot(c, p.card_bg))),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_center()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(label),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| this.navigate(target.clone(), window, cx)))
+            .when_some(target3.path().map(Path::to_path_buf), |d, path| {
+                d.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.sidebar_menu(path.clone(), window, cx);
+                    }),
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.open_tab_as_set(target2.clone(), ev.modifiers.shift, window, cx);
+                }),
+            )
+            .when_some(drop_dir, |d, dir| {
+                let cue_dir = dir.clone();
+                let spring_dir = dir.clone();
+                d.drag_over::<ExternalPaths>(move |s, _, _, cx| s.bg(crate::spring_load::cue(&cue_dir, drop_bg, drop_border, cx)).border_1().border_color(drop_border))
+                    .on_drag_move::<ExternalPaths>(crate::folder_view::drop_effect_over(dir.clone()))
+                    .on_drag_move::<ExternalPaths>({
+                        let ws = cx.entity().downgrade();
+                        move |ev, window, cx| {
+                            let open = {
+                                let (ws, to) = (ws.clone(), spring_to.clone());
+                                move |window: &mut Window, cx: &mut App| {
+                                    let _ = ws.update(cx, |ws, cx| ws.navigate(to.clone(), window, cx));
+                                }
+                            };
+                            let inside = ev.bounds.contains(&ev.event.position);
+                            crate::spring_load::hover(&spring_dir, ev, inside, window, cx, &open);
+                        }
+                    })
+                    .on_drop(move |paths: &ExternalPaths, _, cx| drop_files(paths, dir.clone(), cx))
+            })
+    }
+
     fn render_sidebar(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let changes = crate::addons::CHANGES.load(std::sync::atomic::Ordering::Relaxed);
         if changes != self.hd_seen {
@@ -6993,20 +7172,41 @@ impl Workspace {
         // files are dragged. (That row first stood under the pins and pushed everything below it down, issue 301; then the header said
         // it itself.)
         let pins_folded = folded("pinned");
-        let pin_header = self.sidebar_fold(header(t!("Sabitlenenler")), t!("Sabitlenenler"), "pinned", pins_folded, rail, p, cx);
+        let pinned_grid = !rail && cx.global::<crate::settings::Settings>().sidebar_pinned_grid;
+        let pin_heading = if pinned_grid {
+            let d = div()
+                .px_2()
+                .pt(if compact { px(8.) } else { px(12.) })
+                .pb_1()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_tertiary)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(Icon::new(L::Pin).size(px(12.)).flex_shrink_0().text_color(p.text_tertiary))
+                        .child(t!("Sabitlenenler")),
+                );
+            if explorer_look { d.flex_shrink_0() } else { d }
+        } else {
+            header(t!("Sabitlenenler"))
+        };
+        let pin_header = self.sidebar_fold(pin_heading, t!("Sabitlenenler"), "pinned", pins_folded, rail, p, cx);
         // (folded, there are no pins on screen: a folder dropped on the heading lights it up and is pinned at the end, as with none
         // pinned, and an open pinned folder is the tree's to show)
         let pinned = if pins_folded { Vec::new() } else { pinned };
         let first_pin = pinned.first().map(|f| f.path.clone());
         let none_pinned = first_pin.is_none();
+        let highlight_pin_header = none_pinned || pinned_grid;
         head = head.child(
             div()
                 .id("sb-pin-header")
                 .flex_shrink_0()
                 .rounded(theme::RADIUS_SM)
                 .child(pin_header)
-                // with pins, a line over the first one says where the folders go; with none, the heading itself lights up
-                .drag_over::<ExternalPaths>(move |s, _, _, _| if none_pinned { s.bg(drop_bg) } else { s })
+                // with pins in list mode, a line over the first one says where the folders go; with none or in grid mode, the heading lights up
+                .drag_over::<ExternalPaths>(move |s, _, _, _| if highlight_pin_header { s.bg(drop_bg) } else { s })
                 .on_drag_move::<ExternalPaths>(cx.listener(move |this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
                     let over = ev.bounds.contains(&ev.event.position) && this.drag_has_dir(ev.drag(cx).paths());
                     if over {
@@ -7021,6 +7221,22 @@ impl Workspace {
                 .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| match this.pin_header_drop.take() {
                     Some(first) => this.pin_dropped_at(paths, &first, false, cx),
                     None => this.pin_dropped(paths, cx),
+                }))
+                .on_mouse_down(MouseButton::Right, cx.listener(move |_, ev: &MouseDownEvent, window, cx| {
+                    if rail {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let cur_grid = cx.global::<crate::settings::Settings>().sidebar_pinned_grid;
+                    let items = vec![
+                        crate::fluent_menu::Item::action(
+                            t!("Sabitlenenleri ızgara olarak göster"),
+                            crate::fluent_menu::MenuIcon::Lucide(L::LayoutGrid),
+                            move |_, cx| crate::settings::update(cx, |s| s.sidebar_pinned_grid = !cur_grid),
+                        )
+                        .checked(cur_grid),
+                    ];
+                    crate::fluent_menu::show(crate::fluent_menu::Menu { quick: Vec::new(), items }, ev.position, window, cx);
                 })),
         );
         let accent = p.accent;
@@ -7031,29 +7247,71 @@ impl Workspace {
             let named: Vec<(String, &std::path::Path)> = pinned.iter().map(|f| (crate::i18n::td(&f.title), f.path.as_path())).collect();
             crate::places::pin_labels(&named)
         };
-        for (i, f) in pinned.into_iter().enumerate() {
-            let loc = Location::Path(f.path.clone());
-            let active = cur == loc;
-            let title = labels[i].clone();
-            let drag = PinDrag { ix: i, path: f.path.clone(), title: title.clone().into() };
-            let target_path = f.path.clone();
-            let item = self.sidebar_item(("sb-pin", i).into(), f.icon, p.accent, title, loc, active, true, None, p, cx, crate::icon_theme::FOLDER_NAMES);
-            // drag a pin onto another to reorder
-            head = head.child(
-                div()
-                    .id(("sb-pin-wrap", i))
-                    .when(explorer_look, |d| d.flex_shrink_0())
-                    .on_drag(drag, |d: &PinDrag, _, _, cx| cx.new(|_| d.clone()))
-                    .drag_over::<PinDrag>(move |s, d: &PinDrag, _, _| {
-                        // moving down inserts after the target, moving up before it
-                        if d.ix < i { s.border_b_2().border_color(accent) } else { s.border_t_2().border_color(accent) }
-                    })
-                    .on_drop(cx.listener(move |this, d: &PinDrag, _, cx| this.move_pin(&d.path, &target_path, cx)))
-                    // a bookmark dropped on a pin is pinned too
-                    .drag_over::<bookmarks_bar::BookmarkDrag>(move |s, _, _, _| s.border_t_2().border_color(accent))
-                    .on_drop(cx.listener(|this, d: &bookmarks_bar::BookmarkDrag, _, cx| this.pin_bookmark(d, cx)))
-                    .child(item),
-            );
+        if pinned_grid {
+            let cols = pinned_grid_cols(self.sidebar_w);
+            let indexed: Vec<(usize, places::Pinned, String)> = pinned
+                .into_iter()
+                .enumerate()
+                .map(|(i, f)| (i, f, labels[i].clone()))
+                .collect();
+            if !indexed.is_empty() {
+                let mut grid = v_flex().w_full().gap(px(4.)).py(px(2.));
+                for chunk in indexed.chunks(cols) {
+                    let mut row = h_flex().w_full().gap(px(4.)).items_stretch();
+                    for (i, f, title) in chunk {
+                        let i = *i;
+                        let loc = Location::Path(f.path.clone());
+                        let active = cur == loc;
+                        let drag = PinDrag { ix: i, path: f.path.clone(), title: title.clone().into() };
+                        let target_path = f.path.clone();
+                        let tile = self.sidebar_pinned_tile(("sb-pin", i).into(), f.icon, title.clone(), loc, active, p, cx);
+                        row = row.child(
+                            div()
+                                .id(("sb-pin-wrap", i))
+                                .flex_1()
+                                .min_w_0()
+                                .on_drag(drag, |d: &PinDrag, _, _, cx| cx.new(|_| d.clone()))
+                                .drag_over::<PinDrag>(move |s, d: &PinDrag, _, _| {
+                                    if d.ix < i { s.border_r_2().border_color(accent) } else { s.border_l_2().border_color(accent) }
+                                })
+                                .on_drop(cx.listener(move |this, d: &PinDrag, _, cx| this.move_pin(&d.path, &target_path, cx)))
+                                .drag_over::<bookmarks_bar::BookmarkDrag>(move |s, _, _, _| s.border_l_2().border_color(accent))
+                                .on_drop(cx.listener(|this, d: &bookmarks_bar::BookmarkDrag, _, cx| this.pin_bookmark(d, cx)))
+                                .child(tile),
+                        );
+                    }
+                    for _ in chunk.len()..cols {
+                        row = row.child(div().flex_1().min_w_0());
+                    }
+                    grid = grid.child(row);
+                }
+                head = head.child(grid);
+            }
+        } else {
+            for (i, f) in pinned.into_iter().enumerate() {
+                let loc = Location::Path(f.path.clone());
+                let active = cur == loc;
+                let title = labels[i].clone();
+                let drag = PinDrag { ix: i, path: f.path.clone(), title: title.clone().into() };
+                let target_path = f.path.clone();
+                let item = self.sidebar_item(("sb-pin", i).into(), f.icon, p.accent, title, loc, active, true, None, p, cx, crate::icon_theme::FOLDER_NAMES);
+                // drag a pin onto another to reorder
+                head = head.child(
+                    div()
+                        .id(("sb-pin-wrap", i))
+                        .when(explorer_look, |d| d.flex_shrink_0())
+                        .on_drag(drag, |d: &PinDrag, _, _, cx| cx.new(|_| d.clone()))
+                        .drag_over::<PinDrag>(move |s, d: &PinDrag, _, _| {
+                            // moving down inserts after the target, moving up before it
+                            if d.ix < i { s.border_b_2().border_color(accent) } else { s.border_t_2().border_color(accent) }
+                        })
+                        .on_drop(cx.listener(move |this, d: &PinDrag, _, cx| this.move_pin(&d.path, &target_path, cx)))
+                        // a bookmark dropped on a pin is pinned too
+                        .drag_over::<bookmarks_bar::BookmarkDrag>(move |s, _, _, _| s.border_t_2().border_color(accent))
+                        .on_drop(cx.listener(|this, d: &bookmarks_bar::BookmarkDrag, _, cx| this.pin_bookmark(d, cx)))
+                        .child(item),
+                );
+            }
         }
         // HyperDownload, when the user pinned it: right under the pinned folders
         if hd_top {
@@ -8808,7 +9066,6 @@ impl Render for Workspace {
         };
         let toolbar = self.render_toolbar(&p, cx).into_any_element();
         let (top_toolbar, content_toolbar) = if opus { (None, Some(toolbar)) } else { (Some(toolbar), None) };
-        let favorites_bar = self.render_favorites_bar(&p, cx);
         let bookmarks_bar = self.render_bookmarks_bar(&p, window, cx);
         // the command bar acts on folder contents: not on Home, Settings, the Recycle Bin…
         // (in the DOpus layout keep it mounted across all pages so the favorites bar and panes never jump;
@@ -9470,12 +9727,12 @@ impl Render for Workspace {
                 this.navigate(loc, window, cx)
             }))
             .on_action(cx.listener(|_, _: &ToggleFavoritesBar, _, cx| {
-                let v = !cx.global::<crate::settings::Settings>().show_favorites_bar;
-                crate::settings::update(cx, |s| s.show_favorites_bar = v);
+                let v = !cx.global::<crate::settings::Settings>().bookmarks_bar;
+                crate::settings::update(cx, |s| s.bookmarks_bar = v);
             }))
             .on_action(cx.listener(|this, _: &AddToFavoritesBar, _, cx| {
                 if let Some(dir) = this.active_tab().read(cx).location().path().map(Path::to_path_buf) {
-                    favorites_bar::add_folders([dir], cx);
+                    crate::bookmarks::add_paths([dir], cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx))))
@@ -9648,7 +9905,6 @@ impl Render for Workspace {
             .child(titlebar)
             .children(top_toolbar)
             .children(opus_commandbar)
-            .children(favorites_bar)
             .children(bookmarks_bar)
             .children(lower_commandbar)
             .child(
@@ -10435,9 +10691,40 @@ fn dual_pane_allowed(is_picker: bool, is_settings: bool) -> bool {
     !is_picker && !is_settings
 }
 
+/// Column count for the sidebar's Pinned icon grid based on sidebar width (3 columns at default width).
+fn pinned_grid_cols(sidebar_w: f32) -> usize {
+    if sidebar_w < 165. {
+        2
+    } else if sidebar_w >= 295. {
+        4
+    } else {
+        3
+    }
+}
+
+/// Per-category accent tint for Lucide icons in the sidebar's Pinned grid.
+fn pinned_grid_icon_color(icon: L, dark: bool, fallback: Hsla) -> Hsla {
+    let pick = |d: u32, l: u32| Hsla::from(rgb(if dark { d } else { l }));
+    match icon {
+        L::Monitor => pick(0x2DD4BF, 0x0D9488),
+        L::Download => pick(0x4ADE80, 0x16A34A),
+        L::FileText => pick(0x60A5FA, 0x2563EB),
+        L::Image => pick(0xE879F9, 0xC026D3),
+        L::Music => pick(0xFB7185, 0xE11D48),
+        L::Video => pick(0xA78BFA, 0x7C3AED),
+        L::Folder => pick(0xFBBF24, 0xD97706),
+        L::Cloud => pick(0x38BDF8, 0x0284C7),
+        L::SquareTerminal => pick(0x94A3B8, 0x475569),
+        _ => fallback,
+    }
+}
+
 #[cfg(test)]
 mod picker_single_pane_tests {
-    use super::dual_pane_allowed;
+    use gpui_kit::assets::IconName as L;
+    use gpui_kit::{Hsla, rgb};
+
+    use super::{dual_pane_allowed, pinned_grid_cols, pinned_grid_icon_color};
 
     #[test]
     fn dual_pane_is_disallowed_in_picker_and_settings() {
@@ -10445,5 +10732,26 @@ mod picker_single_pane_tests {
         assert!(!dual_pane_allowed(true, false));
         assert!(!dual_pane_allowed(false, true));
         assert!(!dual_pane_allowed(true, true));
+    }
+
+    #[test]
+    fn pinned_grid_columns_and_category_colors() {
+        assert_eq!(pinned_grid_cols(140.), 2);
+        assert_eq!(pinned_grid_cols(220.), 3);
+        assert_eq!(pinned_grid_cols(280.), 3);
+        assert_eq!(pinned_grid_cols(300.), 4);
+
+        let fallback: Hsla = rgb(0x112233).into();
+        let desktop = pinned_grid_icon_color(L::Monitor, true, fallback);
+        let downloads = pinned_grid_icon_color(L::Download, true, fallback);
+        let docs = pinned_grid_icon_color(L::FileText, true, fallback);
+        let pics = pinned_grid_icon_color(L::Image, true, fallback);
+        let folder = pinned_grid_icon_color(L::Folder, true, fallback);
+        assert_ne!(desktop, downloads);
+        assert_ne!(downloads, docs);
+        assert_ne!(docs, pics);
+        assert_ne!(pics, folder);
+        assert_eq!(pinned_grid_icon_color(L::Star, true, fallback), fallback);
+        assert!(crate::settings::Settings::default().sidebar_pinned_grid);
     }
 }

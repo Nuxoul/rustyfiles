@@ -388,6 +388,32 @@ pub enum ToolbarIconSize {
     Large,
 }
 
+/// Which titlebar layouts display the running applications strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TitlebarAppsScope {
+    /// Show in both the content-tab layout and the default titlebar-tab layout.
+    #[default]
+    Both,
+    /// Show only in the content-tab layout (Directory Opus style).
+    ContentTabsOnly,
+    /// Show only in the default titlebar-tab layout.
+    TitlebarTabsOnly,
+}
+
+/// How dragging files over or dropping them onto a titlebar running-app icon behaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TitlebarAppsDrop {
+    /// Hovering brings the target window to the front; dropping opens the dragged files with that app.
+    #[default]
+    RaiseAndOpen,
+    /// Hovering brings the target window to the front; plain drop activates it (Shift+drop opens the files).
+    HoverRaiseOnly,
+    /// Dropping opens the dragged files with that app without auto-raising on hover.
+    DropOpenOnly,
+}
+
 impl MenuMaterial {
     /// For the popups that are not menus (the View flyout, the Status Center: issue 380, they did not follow the setting): what a
     /// popup that would draw `auto_liquid` glass, and an opaque card in the Explorer look (`explorer`), gets with this material.
@@ -905,6 +931,8 @@ pub struct Settings {
     pub toolbar_icon_size: ToolbarIconSize,
     /// The command bar's pictures are Windows' own (the Explorer look's) in the other look too (issue 382). Off.
     pub toolbar_windows_icons: bool,
+    /// Display the sidebar's Pinned section as a compact multi-column icon grid instead of a vertical list. On by default.
+    pub sidebar_pinned_grid: bool,
     /// The sidebar's rows (and the folder tree's drives) have Windows' own pictures, as in the Explorer look, in the other look
     /// too (issue 1211). Off.
     pub sidebar_windows_icons: bool,
@@ -1172,12 +1200,20 @@ pub struct Settings {
     pub text_percent: u16,
     pub show_toolbar: bool,
     pub show_statusbar: bool,
-    /// The favorites bar under the navigation row: a row of folder buttons, as a browser's bookmarks bar (Directory Opus 13's
-    /// Favorites Bar). On.
+    /// Legacy favorites bar visibility (merged into `bookmarks_bar`; kept for one-time upgrade migration).
     pub show_favorites_bar: bool,
-    /// The favorites bar's buttons, in order. `None`: the defaults (`favorites_bar::defaults`), until the user changes the list.
+    /// Running Windows applications shown in the top titlebar (left of the window controls). On by default.
+    pub show_titlebar_apps: bool,
+    /// Which titlebar layouts show the running applications strip.
+    pub titlebar_apps_scope: TitlebarAppsScope,
+    /// How dragging files over or dropping them onto a titlebar running-app icon behaves.
+    pub titlebar_apps_drop: TitlebarAppsDrop,
+    /// Legacy favorites bar entries from older builds; migrated once into `bookmarks.json`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub favorites: Option<Vec<crate::workspace::favorites_bar::Favorite>>,
+    /// Whether legacy `favorites` have already been migrated into `bookmarks.json`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub favorites_migrated: bool,
     /// The navigation row's extra buttons after Refresh: Home, the sidebar and dual-pane switches and the This PC menu (as Directory
     /// Opus' location bar). On.
     pub nav_extra_buttons: bool,
@@ -1737,6 +1773,7 @@ impl Default for Settings {
             toolbar_look: Vec::new(),
             toolbar_icon_size: ToolbarIconSize::Medium,
             toolbar_windows_icons: false,
+            sidebar_pinned_grid: true,
             sidebar_windows_icons: false,
             toolbar_accent_icons: false,
             menu_windows_icons: false,
@@ -1853,7 +1890,11 @@ impl Default for Settings {
             show_toolbar: true,
             show_statusbar: true,
             show_favorites_bar: true,
+            show_titlebar_apps: true,
+            titlebar_apps_scope: TitlebarAppsScope::Both,
+            titlebar_apps_drop: TitlebarAppsDrop::RaiseAndOpen,
             favorites: None,
+            favorites_migrated: false,
             nav_extra_buttons: true,
             home_folder: None,
             statusbar_media_duration: false,
@@ -1870,7 +1911,7 @@ impl Default for Settings {
             list_thumbnails: true,
             windows_placeholder_icons: PlaceholderIconsPref::Off,
             windows_preview_icons: None,
-            bookmarks_bar: false,
+            bookmarks_bar: true,
             bookmarks_live_drag: true,
             bookmarks_bar_tab_height: false,
             show_overlays: true,

@@ -518,8 +518,8 @@ impl FolderView {
                 let d = target_dir.clone();
                 tools.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(me, move |v, _, cx| v.pin(d.clone(), cx))));
                 let d = target_dir.clone();
-                tools.push(Item::action(t!("Sık kullanılanlar çubuğuna ekle"), icon(L::StarPlus), move |_, cx| {
-                    crate::workspace::favorites_bar::add_folders([d.clone()], cx);
+                tools.push(Item::action(t!("Bu klasörü çubuğa ekle"), icon(L::Bookmark), move |_, cx| {
+                    crate::bookmarks::add_paths([d.clone()], cx);
                 }));
             }
         } else if pin_kind(items, single_dir).filter(|_| mp.pin) == Some(true) {
@@ -889,8 +889,8 @@ impl FolderView {
         let d = dir.to_path_buf();
         tools.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(me, move |v, _, cx| v.pin(d.clone(), cx))));
         let d = dir.to_path_buf();
-        tools.push(Item::action(t!("Sık kullanılanlar çubuğuna ekle"), icon(L::StarPlus), move |_, cx| {
-            crate::workspace::favorites_bar::add_folders([d.clone()], cx);
+        tools.push(Item::action(t!("Bu klasörü çubuğa ekle"), icon(L::Bookmark), move |_, cx| {
+            crate::bookmarks::add_paths([d.clone()], cx);
         }));
         v.push(Item::sub(t!("Araçlar"), icon(L::Wrench), tidy_menu_items(tools)));
         if crate::ferry::running(cx) {

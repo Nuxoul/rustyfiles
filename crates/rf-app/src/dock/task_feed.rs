@@ -28,9 +28,11 @@ struct Feed {
     listeners: Vec<UnboundedSender<()>>,
     /// Kept for as long as the process lives: the watch stops when this is dropped.
     watch: Option<TaskWatch>,
+    /// Dock-only watchers (attention dots, taskbar badges, toast position): started only when a Dock subscribes.
+    dock_extras: bool,
 }
 
-static FEED: Mutex<Feed> = Mutex::new(Feed { listeners: Vec::new(), watch: None });
+static FEED: Mutex<Feed> = Mutex::new(Feed { listeners: Vec::new(), watch: None, dock_extras: false });
 /// Counts the task-list events (a window came, went, was shown, hidden, minimised, restored or took the front).
 static EVENTS: AtomicU64 = AtomicU64::new(0);
 
@@ -42,13 +44,25 @@ struct Listing {
 
 static LISTING: Mutex<Option<Listing>> = Mutex::new(None);
 
+/// Subscribes only to the shared task-list watch (without starting Dock-only attention, badge or toast hooks).
+pub fn subscribe_tasks_only(tx: UnboundedSender<()>) {
+    subscribe_core(tx, false);
+}
+
 /// An island asks to be told (with one unit on `tx`) whenever the task list changes. The first call starts the one watch.
 pub fn subscribe(tx: UnboundedSender<()>) {
+    subscribe_core(tx, true);
+}
+
+fn subscribe_core(tx: UnboundedSender<()>, with_dock_extras: bool) {
     let mut feed = FEED.lock().unwrap_or_else(|p| p.into_inner());
     feed.listeners.push(tx);
     if feed.watch.is_none() {
         // (a window that only changes its title is not news: the dock shows no titles)
         feed.watch = tasklist::watch(on_change).map_err(|e| log::warn!("dock: cannot watch the task windows: {e:#}")).ok();
+    }
+    if with_dock_extras && !feed.dock_extras {
+        feed.dock_extras = true;
         // a window that asks for attention (or stops) is news too: its icon gets or loses its dot
         rf_win::dock::attention::start(|| on_change(Changes { list: false, titles: false, active: true }));
         // so is a badge an app puts on its taskbar button, or takes away

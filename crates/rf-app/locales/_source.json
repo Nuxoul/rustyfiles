@@ -18953,5 +18953,113 @@
     "key": "Disk kullanımını görmek için tıklayın",
     "tr": "Disk kullanımını görmek için tıklayın",
     "en": "Click to view disk usage"
+  },
+  {
+    "id": "f4b58072",
+    "key": "Öne getir",
+    "tr": "Öne getir",
+    "en": "Bring to front"
+  },
+  {
+    "id": "1b9751ca",
+    "key": "Simge durumuna küçült",
+    "tr": "Simge durumuna küçült",
+    "en": "Minimize"
+  },
+  {
+    "id": "644b4fcd",
+    "key": "Diğer çalışan uygulamalar",
+    "tr": "Diğer çalışan uygulamalar",
+    "en": "More running apps"
+  },
+  {
+    "id": "ca472ba1",
+    "key": "Başlık çubuğundaki uygulamaları gizle",
+    "tr": "Başlık çubuğundaki uygulamaları gizle",
+    "en": "Hide running apps in titlebar"
+  },
+  {
+    "id": "acfa9c92",
+    "key": "Başlık çubuğunda çalışan uygulamalar",
+    "tr": "Başlık çubuğunda çalışan uygulamalar",
+    "en": "Running apps in titlebar"
+  },
+  {
+    "id": "fb3e4a79",
+    "key": "Pencere düğmelerinin solunda çalışan uygulamaların simgelerini gösterir; tıklayarak geçebilir veya dosya sürükleyip bırakabilirsiniz",
+    "tr": "Pencere düğmelerinin solunda çalışan uygulamaların simgelerini gösterir; tıklayarak geçebilir veya dosya sürükleyip bırakabilirsiniz",
+    "en": "Shows running app icons to the left of the window controls; click to switch or drag and drop files onto them"
+  },
+  {
+    "id": "67995cfd",
+    "key": "Gösterilecek düzenler",
+    "tr": "Gösterilecek düzenler",
+    "en": "Layouts"
+  },
+  {
+    "id": "4e2eae56",
+    "key": "Çalışan uygulamalar çubuğunun hangi başlık çubuğu düzenlerinde görüneceği",
+    "tr": "Çalışan uygulamalar çubuğunun hangi başlık çubuğu düzenlerinde görüneceği",
+    "en": "Which titlebar layouts display the running apps strip"
+  },
+  {
+    "id": "543d41c6",
+    "key": "Her iki düzende",
+    "tr": "Her iki düzende",
+    "en": "Both layouts"
+  },
+  {
+    "id": "3a626029",
+    "key": "Yalnızca içerik sekmeleri düzeninde",
+    "tr": "Yalnızca içerik sekmeleri düzeninde",
+    "en": "Content tabs layout only"
+  },
+  {
+    "id": "d9bcc162",
+    "key": "Yalnızca başlık çubuğu sekmeleri düzeninde",
+    "tr": "Yalnızca başlık çubuğu sekmeleri düzeninde",
+    "en": "Titlebar tabs layout only"
+  },
+  {
+    "id": "e872cafe",
+    "key": "Dosya sürükleme davranışı",
+    "tr": "Dosya sürükleme davranışı",
+    "en": "File drag-and-drop behavior"
+  },
+  {
+    "id": "9eb73440",
+    "key": "Bir uygulama simgesinin üzerine dosya sürüklendiğinde veya bırakıldığında ne yapılacağı",
+    "tr": "Bir uygulama simgesinin üzerine dosya sürüklendiğinde veya bırakıldığında ne yapılacağı",
+    "en": "What happens when dragging files over or dropping them onto an app icon"
+  },
+  {
+    "id": "e6013a4e",
+    "key": "Bekleyince öne getir, bırakınca aç",
+    "tr": "Bekleyince öne getir, bırakınca aç",
+    "en": "Hover to raise, drop to open"
+  },
+  {
+    "id": "3af77b19",
+    "key": "Yalnızca öne getir (Shift+bırak: aç)",
+    "tr": "Yalnızca öne getir (Shift+bırak: aç)",
+    "en": "Hover to raise only (Shift+drop to open)"
+  },
+  {
+    "id": "bc537c58",
+    "key": "Yalnızca bırakınca uygulamayla aç",
+    "tr": "Yalnızca bırakınca uygulamayla aç",
+    "en": "Drop to open with app only"
+  },
+  {
+    "id": "2a976890",
+    "key": "Sabitlenenleri ızgara olarak göster",
+    "tr": "Sabitlenenleri ızgara olarak göster",
+    "en": "Show pinned folders as a grid"
+  },
+  {
+    "id": "bf412bd3",
+    "key": "Kenar çubuğundaki Sabitlenenler bölümünü liste yerine çok sütunlu simge ızgarası olarak gösterir",
+    "tr": "Kenar çubuğundaki Sabitlenenler bölümünü liste yerine çok sütunlu simge ızgarası olarak gösterir",
+    "en": "Displays the sidebar's Pinned section as a compact multi-column icon grid instead of a vertical list"
   }
 ]

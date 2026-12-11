@@ -33,6 +33,20 @@ impl Measures {
     }
 }
 
+/// Height of the bookmarks bar in logical px (0 when hidden, in picker dialogs, or in compact overlay).
+pub(super) fn bar_height(s: &crate::settings::Settings, is_picker: bool, is_compact: bool) -> f32 {
+    if !s.bookmarks_bar || is_picker || is_compact {
+        return 0.0;
+    }
+    if s.bookmarks_bar_tab_height {
+        f32::from(theme::titlebar_h())
+    } else {
+        let text = 0.875 * crate::settings::rem_for(s.text_percent);
+        let button = (text + 12.0).round();
+        button + 6.0
+    }
+}
+
 /// What is carried while a bookmark is dragged: to another place on the bar, or onto the sidebar's pinned folders (it is pinned).
 /// It is drawn as the bookmark's own button, following the pointer.
 #[derive(Clone)]
@@ -51,6 +65,9 @@ impl Render for BookmarkDrag {
         let icon: AnyElement = match (&self.picture, self.folder, &self.target) {
             (Some(picture), _, _) => img(picture.clone()).size(px(16.)).flex_shrink_0().into_any_element(),
             (None, true, _) => Icon::new(L::Folder).size(px(16.)).text_color(theme::kind_color(crate::icons::Category::Folder, p.dark)).into_any_element(),
+            (None, false, Some(t)) if bookmarks::shell_location(t) == Some(Location::RecycleBin) => Icon::new(L::Trash).size(px(16.)).text_color(p.text_secondary).into_any_element(),
+            (None, false, Some(t)) if bookmarks::shell_location(t) == Some(Location::Home) => Icon::new(L::Monitor).size(px(16.)).text_color(p.accent).into_any_element(),
+            (None, false, Some(t)) if bookmarks::shell_location(t).is_some() => Icon::new(L::Folder).size(px(16.)).text_color(theme::kind_color(crate::icons::Category::Folder, p.dark)).into_any_element(),
             (None, false, Some(t)) if bookmarks::local_path(t).is_none() => Icon::new(L::Globe).size(px(16.)).text_color(p.text_secondary).into_any_element(),
             _ => div().size(px(16.)).into_any_element(),
         };
@@ -87,10 +104,10 @@ pub(super) struct DropPreview {
 }
 
 impl Workspace {
-    /// The bar, when Settings has it on (not in the Open / Save dialog).
+    /// The bar, when Settings has it on (not in the Open / Save dialog or compact overlay).
     pub(super) fn render_bookmarks_bar(&mut self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let s = cx.global::<crate::settings::Settings>();
-        if !s.bookmarks_bar || self.picker.is_some() {
+        if !s.bookmarks_bar || self.picker.is_some() || self.compact.is_some() {
             return None;
         }
         let explorer_look = s.windows_file_explorer_theme;
@@ -271,18 +288,30 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// A bookmark's icon: a folder of bookmarks', the folder's (or file's) own as Windows draws it, a web address's.
+    /// A bookmark's icon: a folder of bookmarks', the folder's (or file's) own as Windows draws it, a shell location's, or a web address's.
     fn bookmark_icon(&mut self, b: &Bookmark, p: &Palette, cx: &mut Context<Self>) -> (AnyElement, Option<Arc<RenderImage>>) {
         let folder_color = theme::kind_color(crate::icons::Category::Folder, p.dark);
         match b {
             Bookmark::Folder { .. } => (Icon::new(L::Folder).size(px(16.)).text_color(folder_color).into_any_element(), None),
-            Bookmark::Link { target, .. } => match bookmarks::local_path(target) {
-                Some(path) => match self.images.update(cx, |im, cx| im.shell_icon_ui(&path.to_string_lossy(), 16, cx)) {
-                    Some(picture) => (img(picture.clone()).size(px(16.)).flex_shrink_0().into_any_element(), Some(picture)),
-                    None => (Icon::new(L::Folder).size(px(16.)).text_color(folder_color).into_any_element(), None),
-                },
-                None => (Icon::new(L::Globe).size(px(16.)).text_color(p.text_secondary).into_any_element(), None),
-            },
+            Bookmark::Link { target, .. } => {
+                if let Some(loc) = bookmarks::shell_location(target) {
+                    return match loc {
+                        Location::RecycleBin => match self.images.update(cx, |im, cx| im.shell_icon_ui("::{645ff040-5081-101b-9f08-00aa002f954e}", 16, cx)) {
+                            Some(picture) => (img(picture.clone()).size(px(16.)).flex_shrink_0().into_any_element(), Some(picture)),
+                            None => (Icon::new(L::Trash).size(px(16.)).text_color(p.text_secondary).into_any_element(), None),
+                        },
+                        Location::Home => (Icon::new(L::Monitor).size(px(16.)).text_color(p.accent).into_any_element(), None),
+                        _ => (Icon::new(L::Folder).size(px(16.)).text_color(folder_color).into_any_element(), None),
+                    };
+                }
+                match bookmarks::local_path(target) {
+                    Some(path) => match self.images.update(cx, |im, cx| im.shell_icon_ui(&path.to_string_lossy(), 16, cx)) {
+                        Some(picture) => (img(picture.clone()).size(px(16.)).flex_shrink_0().into_any_element(), Some(picture)),
+                        None => (Icon::new(L::Folder).size(px(16.)).text_color(folder_color).into_any_element(), None),
+                    },
+                    None => (Icon::new(L::Globe).size(px(16.)).text_color(p.text_secondary).into_any_element(), None),
+                }
+            }
         }
     }
 
@@ -364,7 +393,13 @@ impl Workspace {
         let (icon, picture) = self.bookmark_icon(b, p, cx);
         let is_folder = matches!(b, Bookmark::Folder { .. });
         let tip: SharedString = match b {
-            Bookmark::Link { target, .. } => target.clone().into(),
+            Bookmark::Link { name, target } => {
+                if bookmarks::shell_location(target).is_some() {
+                    name.clone().into()
+                } else {
+                    target.clone().into()
+                }
+            }
             Bookmark::Folder { children, .. } => t!("{n} yer imi").replace("{n}", &children.len().to_string()).into(),
         };
         let (clicked, middle) = (b.clone(), b.clone());
@@ -482,9 +517,22 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Opens a bookmark: a folder in this tab (or a new one), a file with its program, a web address in the browser.
+    /// Opens a bookmark: a folder or shell place in this tab (or a new one), a file with its program, a web address in the browser.
     /// `new_tab`: `None` opens it in the active tab, `Some(shift)` in a new tab placed as the setting says (see `open_tab_as_set`).
     pub(super) fn open_bookmark(&mut self, target: &str, new_tab: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(loc) = bookmarks::shell_location(target) {
+            if let Some(shift) = new_tab {
+                self.open_tab_as_set(loc, shift, window, cx);
+            } else if self.picker.is_none()
+                && (matches!(loc, Location::Home | Location::RecycleBin) || cx.global::<crate::settings::Settings>().reuse_open_folder_tab)
+                && let Some((ix, is_right)) = self.tab_showing_match(&loc, true, cx)
+            {
+                self.activate_matching_tab(ix, is_right, window, cx);
+            } else {
+                self.active_tab().clone().update(cx, |v, cx| v.navigate(loc, cx));
+            }
+            return;
+        }
         match bookmarks::local_path(target) {
             Some(path) if !path.is_file() => {
                 let loc = Location::Path(path);
@@ -526,7 +574,7 @@ impl Workspace {
                 v.push(Item::action(t!("Aç"), icon(L::SquareArrowOutUpRight), move |w, cx| {
                     let _ = m.update(cx, |ws, cx| ws.open_bookmark(&t, None, w, cx));
                 }));
-                if bookmarks::local_path(target).is_some() {
+                if bookmarks::local_path(target).is_some() || bookmarks::shell_location(target).is_some() {
                     let (m, t) = (me.clone(), target.clone());
                     v.push(Item::action(t!("Yeni sekmede aç"), icon(L::Plus), move |w, cx| {
                         let _ = m.update(cx, |ws, cx| ws.open_bookmark(&t, Some(false), w, cx));
@@ -699,7 +747,13 @@ fn bookmark_items(me: WeakEntity<Workspace>, list: &[Bookmark]) -> Vec<Item> {
         .map(|b| match b {
             Bookmark::Link { name, target } => {
                 let (m, t) = (me.clone(), target.clone());
-                let icon = if bookmarks::local_path(target).is_some() { MenuIcon::Lucide(L::Folder) } else { MenuIcon::Lucide(L::Globe) };
+                let icon = match bookmarks::shell_location(target) {
+                    Some(Location::RecycleBin) => MenuIcon::Lucide(L::Trash),
+                    Some(Location::Home) => MenuIcon::Lucide(L::Monitor),
+                    Some(_) => MenuIcon::Lucide(L::Folder),
+                    None if bookmarks::local_path(target).is_some() => MenuIcon::Lucide(L::Folder),
+                    None => MenuIcon::Lucide(L::Globe),
+                };
                 Item::action(name.clone(), icon, move |w, cx| {
                     let _ = m.update(cx, |ws, cx| ws.open_bookmark(&t, None, w, cx));
                 })

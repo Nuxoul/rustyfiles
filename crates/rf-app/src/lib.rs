@@ -94,6 +94,7 @@ mod suggest;
 mod settings_view;
 mod share;
 mod taskbar_preview;
+mod titlebar_apps;
 mod update_splash;
 mod shelf_view;
 mod status_center;
@@ -1171,6 +1172,10 @@ pub fn main() {
             s
         });
         start_mark("settings loaded");
+        // Migrate legacy fork favorites-bar entries once into bookmarks.json (after i18n is set by Settings::load).
+        if !dock {
+            bookmarks::migrate_legacy_favorites(cx);
+        }
         // (an update may have written the shortcuts again: the chosen icon goes back on them)
         if !dock {
             app_icon::reapply(cx.global::<settings::Settings>().app_icon.clone());
