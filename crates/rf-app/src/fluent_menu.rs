@@ -627,12 +627,22 @@ fn close_inner(restore_window: bool, window: &mut Window, cx: &mut App) {
     });
 }
 
+/// Set by a menu command that intentionally hands focus to an external window/app (e.g. titlebar running-apps menu)
+/// so closing the popup does not yank the RustyFiles main window back on top of it.
+static SUPPRESS_OWNER_REACTIVATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the currently closing menu command not to pull the RustyFiles main window back to the front.
+pub fn keep_external_focus() {
+    SUPPRESS_OWNER_REACTIVATE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Whether closing a menu after running a command should re-activate the window that owned the menu.
-/// Skipped if another menu opened meanwhile (issue 203) or if the command opened a new window
+/// Skipped if another menu opened meanwhile (issue 203), if the command explicitly handed focus to an
+/// external window ([`keep_external_focus`]), or if the command opened a new window
 /// (issue 658: GPUI's `activate_window()` runs asynchronously on the next loop turn and would pull
 /// focus back from the newly opened window).
-fn should_reactivate_menu_owner<T: PartialEq>(menu_reopened: bool, before: &[T], now: &[T]) -> bool {
-    !menu_reopened && !now.iter().any(|id| !before.contains(id))
+fn should_reactivate_menu_owner<T: PartialEq>(menu_reopened: bool, external_focus: bool, before: &[T], now: &[T]) -> bool {
+    !menu_reopened && !external_focus && !now.iter().any(|id| !before.contains(id))
 }
 
 /// Runs a menu command in the app window (never in a popup), after the menu is gone.
@@ -656,6 +666,7 @@ fn run_in_main(run: Run, window: &mut Window, cx: &mut App) {
         for w in wins {
             let _ = w.update(cx, |_, window, _| window.remove_window());
         }
+        SUPPRESS_OWNER_REACTIVATE.store(false, std::sync::atomic::Ordering::SeqCst);
         let _ = main.update(cx, |_, window, cx| {
             if let Some(f) = &restore {
                 window.focus(f, cx);
@@ -663,12 +674,16 @@ fn run_in_main(run: Run, window: &mut Window, cx: &mut App) {
             window.refresh();
             run(window, cx);
         });
+        let external_focus = SUPPRESS_OWNER_REACTIVATE.swap(false, std::sync::atomic::Ordering::SeqCst);
+        if external_focus {
+            return;
+        }
         // Two-step defer: runs after commands that defer opening a new window (OpenInNewWindow,
         // sidebar menu, detach_tab) and after dispatched actions whose handlers defer it (NewWindow).
         cx.defer(move |cx| {
             cx.defer(move |cx| {
                 let now: Vec<WindowId> = cx.windows().into_iter().map(|w| w.window_id()).collect();
-                if should_reactivate_menu_owner(host(cx).is_some(), &before, &now) {
+                if should_reactivate_menu_owner(host(cx).is_some(), external_focus, &before, &now) {
                     let hwnd = main.update(cx, |_, window, _| crate::look::window::hwnd_of(window)).unwrap_or(0);
                     if hwnd != 0 {
                         cx.spawn(async move |_| rf_win::window::bring_to_front_quietly(hwnd)).detach();
@@ -2035,10 +2050,11 @@ mod tests {
 
     #[test]
     fn menu_owner_is_not_reactivated_when_command_opens_a_new_window() {
-        assert!(should_reactivate_menu_owner(false, &[1u64, 2], &[1]), "popup closed, no new window opened");
-        assert!(should_reactivate_menu_owner(false, &[1u64], &[1]));
-        assert!(!should_reactivate_menu_owner(true, &[1u64], &[1]), "another menu opened meanwhile");
-        assert!(!should_reactivate_menu_owner(false, &[1u64, 2], &[1, 3]), "new window opened: keep focus on it");
+        assert!(should_reactivate_menu_owner(false, false, &[1u64, 2], &[1]), "popup closed, no new window opened");
+        assert!(should_reactivate_menu_owner(false, false, &[1u64], &[1]));
+        assert!(!should_reactivate_menu_owner(true, false, &[1u64], &[1]), "another menu opened meanwhile");
+        assert!(!should_reactivate_menu_owner(false, false, &[1u64, 2], &[1, 3]), "new window opened: keep focus on it");
+        assert!(!should_reactivate_menu_owner(false, true, &[1u64, 2], &[1]), "command activated an external window: do not steal focus back");
     }
 
     #[test]

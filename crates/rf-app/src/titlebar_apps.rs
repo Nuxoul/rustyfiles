@@ -466,6 +466,13 @@ fn activate_window_async(hwnd: isize) {
     std::thread::spawn(move || rf_win::dock::launch::activate(hwnd));
 }
 
+/// Activates an external window from a `fluent_menu` item: suppresses the menu's delayed
+/// main-window reactivation and defers the switch by one tick until popup teardown finishes.
+fn activate_from_menu(hwnd: isize, cx: &mut App) {
+    fluent_menu::keep_external_focus();
+    cx.defer(move |_| activate_window_async(hwnd));
+}
+
 fn minimize_window_async(hwnd: isize) {
     std::thread::spawn(move || rf_win::dock::launch::minimize(hwnd));
 }
@@ -533,7 +540,7 @@ fn window_picker_items(app: &RunningApp, icon: &Option<Arc<RenderImage>>, includ
         let hwnd = w.hwnd;
         let win_ref = WinRef { hwnd: w.hwnd, pid: w.pid };
         let label = window_display_title(w, &app.name);
-        let mut row = Item::action(label, row_icon.clone(), move |_, _| activate_window_async(hwnd))
+        let mut row = Item::action(label, row_icon.clone(), move |_, cx| activate_from_menu(hwnd, cx))
             .side(L::X, t!("Pencereyi kapat"), false, move |_, _| close_windows_async(vec![win_ref]));
         if w.minimized {
             row = row.hint(t!("Simge durumunda"));
@@ -548,6 +555,7 @@ fn window_picker_items(app: &RunningApp, icon: &Option<Arc<RenderImage>>, includ
         let launch = app.launch.clone();
         let first_hwnd = app.windows.first().map(|w| w.hwnd);
         items.push(Item::action(t!("Yeni pencere"), MenuIcon::Lucide(L::Plus), move |_, _| {
+            fluent_menu::keep_external_focus();
             start_new_instance_async(name.clone(), launch.clone(), first_hwnd);
         }));
     }
@@ -569,8 +577,8 @@ fn open_app_context_menu(app: &RunningApp, icon: &Option<Arc<RenderImage>>, pos:
     if app.windows.len() == 1 {
         let w = &app.windows[0];
         let hwnd = w.hwnd;
-        items.push(Item::action(t!("Öne getir"), MenuIcon::Lucide(L::SquareArrowOutUpRight), move |_, _| {
-            activate_window_async(hwnd);
+        items.push(Item::action(t!("Öne getir"), MenuIcon::Lucide(L::SquareArrowOutUpRight), move |_, cx| {
+            activate_from_menu(hwnd, cx);
         }));
         if !w.minimized {
             items.push(Item::action(t!("Simge durumuna küçült"), MenuIcon::Lucide(L::Minus), move |_, _| {
@@ -583,7 +591,7 @@ fn open_app_context_menu(app: &RunningApp, icon: &Option<Arc<RenderImage>>, pos:
             let hwnd = w.hwnd;
             let win_ref = WinRef { hwnd: w.hwnd, pid: w.pid };
             let label = window_display_title(w, &app.name);
-            let mut row = Item::action(label, row_icon.clone(), move |_, _| activate_window_async(hwnd))
+            let mut row = Item::action(label, row_icon.clone(), move |_, cx| activate_from_menu(hwnd, cx))
                 .side(L::X, t!("Pencereyi kapat"), false, move |_, _| close_windows_async(vec![win_ref]));
             if w.minimized {
                 row = row.hint(t!("Simge durumunda"));
@@ -599,6 +607,7 @@ fn open_app_context_menu(app: &RunningApp, icon: &Option<Arc<RenderImage>>, pos:
         let launch = app.launch.clone();
         let first_hwnd = app.windows.first().map(|w| w.hwnd);
         items.push(Item::action(t!("Yeni pencere"), MenuIcon::Lucide(L::Plus), move |_, _| {
+            fluent_menu::keep_external_focus();
             start_new_instance_async(name.clone(), launch.clone(), first_hwnd);
         }));
     }
@@ -634,7 +643,7 @@ fn open_overflow_menu(apps: &[(RunningApp, Option<Arc<RenderImage>>)], pos: Poin
                 let hwnd = w.hwnd;
                 let win_ref = WinRef { hwnd: w.hwnd, pid: w.pid };
                 let label = app_tooltip(app);
-                let mut row = Item::action(label, row_icon, move |_, _| activate_window_async(hwnd))
+                let mut row = Item::action(label, row_icon, move |_, cx| activate_from_menu(hwnd, cx))
                     .side(L::X, t!("Pencereyi kapat"), false, move |_, _| close_windows_async(vec![win_ref]));
                 if w.minimized {
                     row = row.hint(t!("Simge durumunda"));
@@ -645,7 +654,7 @@ fn open_overflow_menu(apps: &[(RunningApp, Option<Arc<RenderImage>>)], pos: Poin
             let sub = window_picker_items(app, icon, true);
             let first_hwnd = app.windows[0].hwnd;
             let label = format!("{} ({})", app.name, app.windows.len());
-            items.push(Item::sub_click(label, row_icon, sub, move |_, _| activate_window_async(first_hwnd)));
+            items.push(Item::sub_click(label, row_icon, sub, move |_, cx| activate_from_menu(first_hwnd, cx)));
         }
     }
     if !items.is_empty() {

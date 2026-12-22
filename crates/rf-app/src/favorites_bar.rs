@@ -176,7 +176,7 @@ impl Workspace {
         let s = cx.global::<crate::settings::Settings>();
         let opus = self.opus_layout(cx);
         let explorer = s.windows_file_explorer_theme;
-        let bookmarks_h = super::bookmarks_bar::bar_height(s, self.picker.is_some(), self.compact.is_some());
+        let bookmarks_h = super::bookmarks_bar::bar_height(s, self.compact.is_some());
         layout_geometry(
             opus,
             explorer,

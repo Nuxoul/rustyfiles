@@ -33,9 +33,9 @@ impl Measures {
     }
 }
 
-/// Height of the bookmarks bar in logical px (0 when hidden, in picker dialogs, or in compact overlay).
-pub(super) fn bar_height(s: &crate::settings::Settings, is_picker: bool, is_compact: bool) -> f32 {
-    if !s.bookmarks_bar || is_picker || is_compact {
+/// Height of the bookmarks bar in logical px (0 when hidden or in compact overlay; shown in Open / Save dialogs too).
+pub(super) fn bar_height(s: &crate::settings::Settings, is_compact: bool) -> f32 {
+    if !s.bookmarks_bar || is_compact {
         return 0.0;
     }
     if s.bookmarks_bar_tab_height {
@@ -104,10 +104,10 @@ pub(super) struct DropPreview {
 }
 
 impl Workspace {
-    /// The bar, when Settings has it on (not in the Open / Save dialog or compact overlay).
+    /// The bar, when Settings has it on (shown in Open / Save dialogs too; hidden in compact overlay).
     pub(super) fn render_bookmarks_bar(&mut self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let s = cx.global::<crate::settings::Settings>();
-        if !s.bookmarks_bar || self.picker.is_some() || self.compact.is_some() {
+        if !s.bookmarks_bar || self.compact.is_some() {
             return None;
         }
         let explorer_look = s.windows_file_explorer_theme;
@@ -547,6 +547,12 @@ impl Workspace {
                     self.active_tab().clone().update(cx, |v, cx| v.navigate(loc, cx));
                 }
             }
+            Some(path) if self.picker.is_some() => {
+                if let Some(parent) = path.parent() {
+                    let loc = Location::Path(parent.to_path_buf());
+                    self.active_tab().clone().update(cx, |v, cx| v.navigate(loc, cx));
+                }
+            }
             Some(path) => {
                 if let Err(e) = rf_win::shell::open(&path) {
                     log::warn!("bookmark: {e:#}");
@@ -765,8 +771,17 @@ fn bookmark_items(me: WeakEntity<Workspace>, list: &[Bookmark]) -> Vec<Item> {
 
 #[cfg(test)]
 mod tests {
-    use super::bookmarks_that_fit;
+    use super::{bar_height, bookmarks_that_fit};
     use gpui_kit::px;
+
+    #[test]
+    fn bar_height_is_nonzero_when_enabled_and_zero_when_hidden_or_compact() {
+        let mut s = crate::settings::Settings::default();
+        assert!(bar_height(&s, false) > 0.0);
+        assert_eq!(bar_height(&s, true), 0.0);
+        s.bookmarks_bar = false;
+        assert_eq!(bar_height(&s, false), 0.0);
+    }
 
     #[test]
     fn the_bookmarks_past_the_bars_end_go_behind_the_overflow_button() {
