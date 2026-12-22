@@ -4261,6 +4261,10 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     let on = shown("tags");
                     move |_, cx| settings::update(cx, |s| show_section(s, "tags", !on))
                 })),
+                sub(&pp, "Ferry", None, switch("sb-ferry-shown", &pp, shown("ferry"), {
+                    let on = shown("ferry");
+                    move |_, cx| settings::update(cx, |s| show_section(s, "ferry", !on))
+                })),
                 // (discussion 720)
                 sub(&pp, t!("Geri Dönüşüm Kutusu"), None, switch("sb-recycle-shown", &pp, shown("recycle"), {
                     let on = shown("recycle");

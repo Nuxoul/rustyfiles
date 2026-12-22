@@ -26,7 +26,7 @@ use crate::fluent_menu::{Item, MenuIcon};
 use crate::settings::{self, FerryVisibility, Settings};
 use crate::t;
 
-pub(crate) use settings_page::{page, page_seen};
+pub(crate) use settings_page::{page, page_seen, render_page};
 
 /// "Everyone" lasts this long, then the crate falls back to trusted devices.
 const EVERYONE_MINUTES: u32 = 10;
@@ -1012,8 +1012,7 @@ pub(crate) fn open_compose(peer_id: String, peer_name: String, cx: &mut App) {
 }
 
 pub(crate) fn open_settings(cx: &mut App) {
-    crate::settings_view::open_page(crate::settings_view::Page::Ferry, cx);
-    crate::workspace::show_settings(cx);
+    crate::workspace::show_ferry(cx);
 }
 
 /// The devices seen nearby right now, for the classic menu's second menu (`FolderView::ferry_menu`).

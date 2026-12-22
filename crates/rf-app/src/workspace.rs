@@ -1249,6 +1249,48 @@ pub fn show_settings(cx: &mut App) -> bool {
     crate::open_main_window_made(Some(Location::Settings), None, None, cx)
 }
 
+/// Ferry's standalone page, asked for from a context menu or status notice: brings an existing Ferry tab forward,
+/// otherwise opens one in the latest non-picker window, or opens a window when none is open.
+pub fn show_ferry(cx: &mut App) -> bool {
+    let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+    let mut fallback: Option<(AnyWindowHandle, Entity<Workspace>)> = None;
+    for (handle, ws) in list.into_iter().rev() {
+        let Some(ws) = ws.upgrade() else { continue };
+        let (is_picker, tab) = {
+            let w = ws.read(cx);
+            (w.picker.is_some(), w.tabs.iter().position(|t| matches!(t.view().read(cx).location(), Location::Ferry)))
+        };
+        if is_picker {
+            continue;
+        }
+        if fallback.is_none() {
+            fallback = Some((handle, ws.clone()));
+        }
+        let Some(tab) = tab else { continue };
+        let shown = handle
+            .update(cx, |_, window, cx| {
+                ws.update(cx, |w, cx| w.activate(tab, window, cx));
+                window.activate_window();
+            })
+            .is_ok();
+        if shown {
+            return true;
+        }
+    }
+    if let Some((handle, ws)) = fallback {
+        let shown = handle
+            .update(cx, |_, window, cx| {
+                ws.update(cx, |w, cx| w.open_tab(Location::Ferry, window, cx));
+                window.activate_window();
+            })
+            .is_ok();
+        if shown {
+            return true;
+        }
+    }
+    crate::open_main_window_made(Some(Location::Ferry), None, None, cx)
+}
+
 /// The "What's new" page, asked for from outside a window (the About page's row, the one-time offer after an update): the tab that
 /// shows it comes forward, else a tab is opened in the window that was opened last (an Open / Save picker is another app's dialog,
 /// as in `show_settings`), else a window is. Says whether it is taken care of.
@@ -1600,6 +1642,7 @@ fn session_text(loc: &Location) -> String {
         Location::Downloads => "rustyfiles:downloads".into(),
         // (a Settings tab came back as Home after a restart, Discord 2026-12-20)
         Location::Settings => "rustyfiles:settings".into(),
+        Location::Ferry => "rustyfiles:ferry".into(),
         Location::Shell { parsing, name } => format!("{SHELL_PREFIX}{parsing}\t{name}"),
         _ => String::new(),
     }
@@ -2276,6 +2319,7 @@ pub(crate) fn is_reusable_folder_location(loc: &Location) -> bool {
             | Location::Shell { .. }
             | Location::Tag(_)
             | Location::Downloads
+            | Location::Ferry
     )
 }
 
@@ -2290,6 +2334,7 @@ pub(crate) fn same_folder_location(a: &Location, b: &Location) -> bool {
         (Location::RecycleBin, Location::RecycleBin)
         | (Location::Settings, Location::Settings)
         | (Location::Downloads, Location::Downloads)
+        | (Location::Ferry, Location::Ferry)
         | (Location::Home, Location::Home) => true,
         _ => false,
     }
@@ -2742,7 +2787,7 @@ mod search_history_tests {
 
 /// The pages a window keeps in one tab: asked for again, the tab that shows them comes to the front (issues 281, 300, 1412).
 fn one_tab_per_window(loc: &Location) -> bool {
-    matches!(loc, Location::Settings | Location::RecycleBin | Location::Downloads | Location::WhatsNew)
+    matches!(loc, Location::Settings | Location::RecycleBin | Location::Downloads | Location::WhatsNew | Location::Ferry)
 }
 
 /// Whether two places are the same one for a tab that is there already: equal, or This PC and Home when `this_pc_opens_home` turns
@@ -2933,6 +2978,7 @@ mod new_tab_tests {
         assert_eq!(new_tab_start(true, Some(Location::Settings)), Location::Home);
         assert_eq!(new_tab_start(true, Some(Location::RecycleBin)), Location::Home);
         assert_eq!(new_tab_start(true, Some(Location::Downloads)), Location::Home);
+        assert_eq!(new_tab_start(true, Some(Location::Ferry)), Location::Home);
     }
 
     #[test]
@@ -4286,8 +4332,8 @@ impl Workspace {
             self.tabs[ix].left.update(cx, |v, _| v.leave_split());
         } else {
             let loc = self.tabs[ix].left.read(cx).location().clone();
-            if !dual_pane_allowed(self.picker.is_some(), matches!(loc, Location::Settings)) {
-                return; // Pickers and Settings stay single-pane (issues 281, 1005)
+            if !dual_pane_allowed(self.picker.is_some(), matches!(loc, Location::Settings | Location::Ferry)) {
+                return; // Pickers, Settings, and Ferry stay single-pane (issues 281, 1005)
             }
             let locked = self.tabs[ix].locked;
             let view = self.new_view(loc, window, cx);
@@ -5649,8 +5695,8 @@ impl Workspace {
             crate::downloads_view::open_window(cx);
             return;
         }
-        // HyperDownload's page asked for in a tab while another tab shows it: that tab comes to the front (issue 1412)
-        if matches!(loc, Location::Downloads)
+        // HyperDownload and Ferry pages asked for in a tab while another tab shows them: that tab comes to the front (issue 1412)
+        if matches!(loc, Location::Downloads | Location::Ferry)
             && let Some(ix) = self.tab_showing(&loc, cx)
             && ix != self.active
         {
@@ -5666,17 +5712,17 @@ impl Workspace {
             self.activate_matching_tab(ix, is_right, window, cx);
             return;
         }
-        // Settings and the Recycle Bin in a tab of their own when the setting says so, unless the tab in front shows nothing to keep:
-        // Home, or one of the two pages (issue 386: "prevent the user from losing their current position")
-        if matches!(loc, Location::Settings | Location::RecycleBin)
+        // Settings, Ferry, and the Recycle Bin in a tab of their own when the setting says so, unless the tab in front shows nothing to keep:
+        // Home, or one of those pages (issue 386: "prevent the user from losing their current position")
+        if matches!(loc, Location::Settings | Location::RecycleBin | Location::Ferry)
             && cx.global::<crate::settings::Settings>().pages_in_new_tab
-            && !matches!(self.active_tab().read(cx).location(), Location::Home | Location::Settings | Location::RecycleBin)
+            && !matches!(self.active_tab().read(cx).location(), Location::Home | Location::Settings | Location::RecycleBin | Location::Ferry)
         {
             self.open_tab_beside(loc, None, true, window, cx);
             return;
         }
-        // Settings always gets a single pane: asked for from a split tab, it opens in a tab of its own (issue 281).
-        if matches!(loc, Location::Settings) && self.tabs[self.active].right.is_some() {
+        // Settings and Ferry always get a single pane: asked for from a split tab, they open in a tab of their own (issue 281).
+        if matches!(loc, Location::Settings | Location::Ferry) && self.tabs[self.active].right.is_some() {
             self.open_tab_beside(loc, None, true, window, cx);
             return;
         }
@@ -11030,6 +11076,23 @@ impl Workspace {
                 bottom.push(row.into_any_element());
             }
         }
+        // Ferry's standalone page at the bottom of the main sidebar (hidden in file pickers or via Sidebar sections)
+        if self.picker.is_none() && shown("ferry") {
+            let row = self.sidebar_item(
+                "sb-ferry".into(),
+                L::Send,
+                if crate::ferry::running(cx) { p.accent } else { p.text_secondary },
+                "Ferry".into(),
+                Location::Ferry,
+                cur == Location::Ferry,
+                false,
+                None,
+                p,
+                cx,
+                &[],
+            );
+            bottom.push(row.into_any_element());
+        }
         // (it can be left out, Settings › Appearance › Sidebar sections: discussion 720)
         if bin_layout.recycle_in_list || bin_layout.recycle_at_bottom {
             let row = self.sidebar_item(
@@ -12947,7 +13010,7 @@ impl Render for Workspace {
         let surface = crate::transfer_view::surface(cx.global::<crate::settings::Settings>().transfer_progress, show_statusbar, self.picker.is_some());
         let handle = window.window_handle();
         let strip_due = surface == crate::transfer_view::Surface::Strip && crate::transfer_view::strip_due(&self.ops, handle, cx);
-        let show_statusbar = show_statusbar && (strip_due || !matches!(self.active_tab().read(cx).location(), Location::Home | Location::Settings | Location::WhatsNew));
+        let show_statusbar = show_statusbar && (strip_due || !matches!(self.active_tab().read(cx).location(), Location::Home | Location::Settings | Location::WhatsNew | Location::Ferry));
         use crate::settings::BackdropPref;
         // RUSTYFILES_GLASS=1 forces Glass for this run (nothing is saved); a window whose glass failed is on Mica until the setting changes
         if self.backdrop_pref_seen != Some(backdrop) {
@@ -14725,7 +14788,7 @@ mod launch_tests {
             parsing: r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\?\usb#vid_04e8&pid_6860#r58n#{6ac27878-a6fa-4155-ba85-f98f491d4f33}".into(),
             name: "Galaxy S24".into(),
         };
-        for loc in [Location::Path(PathBuf::from(r"C:\Kullanıcılar\Özer")), Location::RecycleBin, Location::Downloads, Location::Settings, phone] {
+        for loc in [Location::Path(PathBuf::from(r"C:\Kullanıcılar\Özer")), Location::RecycleBin, Location::Downloads, Location::Settings, Location::Ferry, phone] {
             assert_eq!(parse_launch(&super::session_text(&loc)).0, loc);
         }
         // places a session can't keep come back as Home
@@ -15500,6 +15563,7 @@ mod picker_single_pane_tests {
         assert!(!can_sort_or_filter(&Location::RecycleBin));
         assert!(!can_sort_or_filter(&Location::Settings));
         assert!(!can_sort_or_filter(&Location::Downloads));
+        assert!(!can_sort_or_filter(&Location::Ferry));
 
         assert!(!filter_button_enabled(false, &Location::Home));
         assert!(filter_button_enabled(true, &Location::Home));
@@ -15640,7 +15704,7 @@ mod picker_single_pane_tests {
         assert!(super::should_reuse_tab(&folder, true));
         assert!(!super::should_reuse_tab(&Location::Home, false));
         assert!(!super::should_reuse_tab(&Location::Home, true));
-        for page in [Location::Settings, Location::RecycleBin, Location::Downloads, Location::WhatsNew] {
+        for page in [Location::Settings, Location::RecycleBin, Location::Downloads, Location::WhatsNew, Location::Ferry] {
             assert!(super::should_reuse_tab(&page, false));
             assert!(super::should_reuse_tab(&page, true));
         }

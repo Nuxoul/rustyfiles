@@ -237,6 +237,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn chinese_markdown_pdf_renders_glyphs_through_windows() {
+        let dir = temp("pdf-cjk");
+        let md = "# 中文 Markdown 转换测试\n\n这是一段用于验证中文字符、**粗体中文**、`中文代码` 以及全角标点（，。！？《》）在 PDF 中正常渲染而不显示豆腐块的测试文本。\n\n| 字段 | 说明 |\n| --- | --- |\n| 字体 | 微软雅黑 TrueType 字体集合 |\n";
+        let md_path = dir.join("zh.md");
+        std::fs::write(&md_path, md).unwrap();
+        let made = rf_convert::convert_document_file(&md_path, rf_convert::DocFormat::Pdf).unwrap();
+        assert!(made.notes.is_empty(), "no missing glyphs expected: {:?}", made.notes);
+        let pdf_path = made.files[0].clone();
+        let pdf = crate::look::pdf::Pdf::open(&pdf_path, None).unwrap();
+        assert_eq!(pdf.page_count(), 1);
+        let img = pdf.render(0, 800).unwrap();
+        let dark = img.data.chunks_exact(4).filter(|p| p[0] < 100 && p[1] < 100 && p[2] < 100).count();
+        let white = img.data.chunks_exact(4).filter(|p| p[0] > 240 && p[1] > 240 && p[2] > 240).count();
+        assert!(dark > 1000, "Chinese text must render as dark pixels: {dark}");
+        assert!(white > img.data.len() / 4 / 2, "the page is mostly white");
+        drop(pdf);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Issue 3407: 600 dpi gives an A4 page its 4961 px, not the 4096 the screen's renderer stops at; what is more than a picture may
     /// hold is brought down to a size that fits, not to nothing.
     #[test]

@@ -23,6 +23,8 @@ pub enum Location {
     Downloads,
     /// The "What's new" page a window shows once after an update (not saved in a session: it is only ever shown once).
     WhatsNew,
+    /// Ferry's standalone page: nearby devices, encrypted file & text transfers, and pairing.
+    Ferry,
 }
 
 impl Location {
@@ -50,6 +52,8 @@ impl Location {
             "rustyfiles:downloads" => Some(Location::Downloads),
             // (the Settings page, as a saved session names it)
             "rustyfiles:settings" => Some(Location::Settings),
+            // (Ferry's standalone page, as a saved session names it)
+            "rustyfiles:ferry" => Some(Location::Ferry),
             _ => None,
         }
     }
@@ -112,7 +116,7 @@ impl Location {
             },
             Location::Search { root, .. } => Some(Location::Path(root.clone())),
             Location::DiskUsage(p) => Some(Location::Path(p.clone())),
-            Location::RecycleBin | Location::Settings | Location::Tag(_) | Location::Library { .. } | Location::Downloads | Location::WhatsNew => {
+            Location::RecycleBin | Location::Settings | Location::Tag(_) | Location::Library { .. } | Location::Downloads | Location::WhatsNew | Location::Ferry => {
                 Some(Location::Home)
             }
             Location::Shell { parsing, .. } => Some(shell_parent(parsing)),
@@ -134,6 +138,7 @@ impl Location {
             Location::DiskUsage(p) => crate::tr::tr("Disk kullanımı — {name}").replace("{name}", &display_name(p)),
             Location::Downloads => "HyperDownload".into(),
             Location::WhatsNew => "Yenilikler".into(),
+            Location::Ferry => "Ferry".into(),
             Location::Path(p) => display_name(p),
         }
     }

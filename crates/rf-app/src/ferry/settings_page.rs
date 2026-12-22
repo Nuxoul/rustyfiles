@@ -1,5 +1,6 @@
 //! Settings > Ferry UI page and visibility lifecycle while the page is on screen.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +21,77 @@ use crate::theme::Palette;
 
 static CHOSEN: AtomicBool = AtomicBool::new(false);
 const PAGE_GONE: Duration = Duration::from_secs(5);
+
+thread_local! {
+    static FERRY_SCROLL_Y: Cell<Option<f32>> = const { Cell::new(None) };
+}
+
+/// Standalone Ferry page (`Location::Ferry`), opened directly from the main sidebar.
+pub(crate) fn render_page(p: &Palette, window: &mut Window, cx: &mut App, scroll: &ScrollHandle) -> AnyElement {
+    // Keep this PC visible to everyone while the standalone Ferry page is open on screen, matching Settings > Ferry.
+    page_seen(window.window_handle(), cx);
+    let s = cx.global::<Settings>().clone();
+    let on = s.ferry_enabled;
+    let body = page(p, &s, cx);
+    let scroll_seen = scroll.clone();
+    div()
+        .relative()
+        .size_full()
+        .child(
+            div().id("ferry-page").size_full().overflow_y_scroll().track_scroll(scroll).child(
+                v_flex()
+                    .relative()
+                    .w_full()
+                    .max_w(px(980.))
+                    .px_6()
+                    .pt_5()
+                    .pb_8()
+                    .gap_2()
+                    // Close any open dropdown popup (e.g. visibility selector) when the standalone Ferry page scrolls.
+                    .child(
+                        canvas(
+                            move |_, window, cx| {
+                                let y = f32::from(scroll_seen.offset().y);
+                                let moved = FERRY_SCROLL_Y.with(|c| {
+                                    let prev = c.get();
+                                    c.set(Some(y));
+                                    prev.is_some_and(|p| (p - y).abs() > 1.0)
+                                });
+                                if moved {
+                                    crate::select_box::close_open_for(window.window_handle(), cx);
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    )
+                    .child(
+                        h_flex()
+                            .pb_2()
+                            .gap_3()
+                            .items_center()
+                            .child(Icon::new(L::Send).size(px(22.)).flex_shrink_0().text_color(if on { p.accent } else { p.text_secondary }))
+                            .child(
+                                v_flex()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Ferry"))
+                                    .child(div().text_xs().text_color(p.text_secondary).child(t!("Yakındaki cihazlara dosya gönderme"))),
+                            ),
+                    )
+                    .children(body),
+            ),
+        )
+        .child(
+            gpui_kit::component::scroll::Scrollbar::vertical(scroll)
+                .id("ferry-scrollbar")
+                .mode(gpui_kit::component::scroll::ScrollbarMode::Always),
+        )
+        .into_any_element()
+}
 
 fn peer_card(p: &Palette, icon: L, title: &str, online: bool, desc: Option<&str>, control: AnyElement) -> AnyElement {
     let dot_color = status_dot_color(online, p.dark);

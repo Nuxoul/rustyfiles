@@ -18,7 +18,7 @@ use crate::doc::{Block, Document, Image, Span};
 // fonts
 // ---------------------------------------------------------------------------------------------------------------------------
 
-/// The font files the writer takes: TrueType (glyf) files. Only `regular` must be there.
+/// The font files the writer takes: TrueType (glyf) files or `.ttc` collections (face 0). Only `regular` must be there.
 #[derive(Default)]
 pub struct FontFiles {
     pub regular: Vec<u8>,
@@ -28,10 +28,16 @@ pub struct FontFiles {
     pub mono: Option<Vec<u8>>,
     /// Arrows, check marks and the like, for what the main font lacks.
     pub symbols: Option<Vec<u8>>,
+    /// Primary CJK fallback font (regular weight) so Chinese, Japanese, and Korean text do not render as empty boxes.
+    pub cjk: Option<Vec<u8>>,
+    /// Bold CJK fallback font for headings and bold spans.
+    pub cjk_bold: Option<Vec<u8>>,
+    /// Secondary CJK fallback font from a different family (e.g. Hangul / Japanese / Ext-B) for glyphs missing in `cjk`.
+    pub cjk_extra: Option<Vec<u8>>,
 }
 
-/// The fonts the system has: Segoe UI with Consolas on Windows, else Arial or DejaVu where they are. `None` when no usable regular
-/// font was found.
+/// The fonts the system has: Segoe UI with Consolas and CJK fallbacks on Windows, else Arial or DejaVu where they are.
+/// `None` when no usable regular font was found.
 pub fn system_fonts() -> Option<FontFiles> {
     let mut dirs: Vec<std::path::PathBuf> = Vec::new();
     for var in ["WINDIR", "SystemRoot"] {
@@ -39,12 +45,64 @@ pub fn system_fonts() -> Option<FontFiles> {
             dirs.push(std::path::Path::new(&w).join("Fonts"));
         }
     }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(std::path::Path::new(&local).join("Microsoft").join("Windows").join("Fonts"));
+    }
     dirs.extend(
-        ["C:/Windows/Fonts", "/Library/Fonts", "/System/Library/Fonts/Supplemental", "/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/dejavu"].iter().map(std::path::PathBuf::from),
+        [
+            "C:/Windows/Fonts",
+            "/System/Library/Fonts",
+            "/System/Library/Fonts/Supplemental",
+            "/Library/Fonts",
+            "/usr/share/fonts/truetype/dejavu",
+            "/usr/share/fonts/dejavu",
+            "/usr/share/fonts/opentype/noto",
+            "/usr/share/fonts/truetype/noto",
+            "/usr/share/fonts/noto-cjk",
+            "/usr/share/fonts/truetype/wqy",
+            "/usr/share/fonts/wenquanyi",
+        ]
+        .iter()
+        .map(std::path::PathBuf::from),
     );
     let read = |name: &str| -> Option<Vec<u8>> {
         dirs.iter().find_map(|d| std::fs::read(d.join(name)).ok()).filter(|b| is_truetype(b))
     };
+    // Paired regular/bold TrueType (glyf) CJK families; Windows ships YaHei/JhengHei/Yu Gothic as `.ttc` collections.
+    const CJK_FAMILIES: [[&str; 2]; 13] = [
+        ["msyh.ttc", "msyhbd.ttc"],
+        ["msyh.ttf", "msyhbd.ttf"],
+        ["Deng.ttf", "Dengb.ttf"],
+        ["simhei.ttf", "msyhbd.ttc"],
+        ["simsun.ttc", "msyhbd.ttc"],
+        ["msjh.ttc", "msjhbd.ttc"],
+        ["YuGothR.ttc", "YuGothB.ttc"],
+        ["meiryo.ttc", "meiryob.ttc"],
+        ["malgun.ttf", "malgunbd.ttf"],
+        ["PingFang.ttc", "PingFang.ttc"],
+        ["NotoSansCJK-Regular.ttc", "NotoSansCJK-Bold.ttc"],
+        ["NotoSansSC-VF.ttf", "NotoSansSC-VF.ttf"],
+        ["wqy-zenhei.ttc", "wqy-zenhei.ttc"],
+    ];
+    const CJK_EXTRA_CANDIDATES: [&str; 6] = ["malgun.ttf", "YuGothR.ttc", "msjh.ttc", "simsunb.ttf", "NotoSansCJK-Regular.ttc", "wqy-microhei.ttc"];
+    let mut cjk_primary_name: Option<&str> = None;
+    let mut cjk = None;
+    let mut cjk_bold = None;
+    for fam in CJK_FAMILIES {
+        if let Some(reg) = read(fam[0]) {
+            cjk_primary_name = Some(fam[0]);
+            cjk = Some(reg);
+            if fam[1] != fam[0] {
+                cjk_bold = read(fam[1]);
+            }
+            break;
+        }
+    }
+    let cjk_extra = CJK_EXTRA_CANDIDATES
+        .iter()
+        .copied()
+        .filter(|n| Some(*n) != cjk_primary_name)
+        .find_map(read);
     const FAMILIES: [[&str; 4]; 3] = [
         ["segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf"],
         ["arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"],
@@ -59,14 +117,42 @@ pub fn system_fonts() -> Option<FontFiles> {
                 bold_italic: read(fam[3]),
                 mono: ["consola.ttf", "cour.ttf", "DejaVuSansMono.ttf"].iter().find_map(|n| read(n)),
                 symbols: ["seguisym.ttf", "DejaVuSans.ttf"].iter().find_map(|n| read(n)),
+                cjk,
+                cjk_bold,
+                cjk_extra,
             });
         }
     }
     None
 }
 
+/// Byte offset of face 0's sfnt table directory (0 for standalone TTF, or tableDirectoryOffsets[0] for a `.ttc` collection).
+fn sfnt_offset(b: &[u8]) -> Option<usize> {
+    if b.len() < 12 {
+        return None;
+    }
+    let off = if &b[..4] == b"ttcf" {
+        if b.len() < 16 || be32(b, 8)? == 0 {
+            return None;
+        }
+        be32(b, 12)? as usize
+    } else {
+        0
+    };
+    let sig = b.get(off..off + 4)?;
+    if sig == [0, 1, 0, 0] || sig == b"true" { Some(off) } else { None }
+}
+
 fn is_truetype(b: &[u8]) -> bool {
-    b.len() > 12 && (b[..4] == [0, 1, 0, 0] || &b[..4] == b"true")
+    let Some(off) = sfnt_offset(b) else { return false };
+    let Some(num_tables) = be16(b, off + 4) else { return false };
+    for i in 0..usize::from(num_tables) {
+        let rec = off + 12 + i * 16;
+        if b.get(rec..rec + 4) == Some(b"glyf") {
+            return true;
+        }
+    }
+    false
 }
 
 fn be16(d: &[u8], at: usize) -> Option<u16> {
@@ -87,13 +173,15 @@ fn table_checksum(data: &[u8]) -> u32 {
     sum
 }
 
-/// A TrueType file cut down to the glyphs in `keep` (and what composite glyphs among them are made of): the glyph numbers stay the
-/// same, the others are empty. Tables that a PDF viewer does not need to draw a composite font (cmap, name, OS/2, post…) are left out.
+/// A TrueType file (or face 0 of a `.ttc` collection) cut down to the glyphs in `keep` (and what composite glyphs among them are
+/// made of): the glyph numbers stay the same, the others are empty. Tables that a PDF viewer does not need to draw a composite font
+/// (cmap, name, OS/2, post…) are left out, and the result is always a standalone TrueType font.
 fn subset_truetype(data: &[u8], keep: &BTreeSet<u16>) -> Option<Vec<u8>> {
-    let num_tables = be16(data, 4)? as usize;
+    let sfnt = sfnt_offset(data)?;
+    let num_tables = be16(data, sfnt + 4)? as usize;
     let mut tables: BTreeMap<[u8; 4], &[u8]> = BTreeMap::new();
     for i in 0..num_tables {
-        let rec = 12 + i * 16;
+        let rec = sfnt + 12 + i * 16;
         let tag: [u8; 4] = data.get(rec..rec + 4)?.try_into().ok()?;
         let off = be32(data, rec + 8)? as usize;
         let len = be32(data, rec + 12)? as usize;
@@ -322,6 +410,41 @@ const I: usize = 2;
 const BI: usize = 3;
 const MONO: usize = 4;
 const SYM: usize = 5;
+const CJK: usize = 6;
+const CJK_B: usize = 7;
+const CJK_EXTRA: usize = 8;
+
+/// Characters belonging to CJK ideograph, kana, hangul, or fullwidth punctuation/symbol blocks.
+fn is_cjk(ch: char) -> bool {
+    let u = ch as u32;
+    matches!(
+        u,
+        0x1100..=0x11FF
+            | 0x2E80..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7FF
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE1F
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x323AF
+    )
+}
+
+/// Opening CJK brackets that should stay attached to the following character when wrapping lines.
+fn is_cjk_open(ch: char) -> bool {
+    matches!(ch, '（' | '《' | '「' | '『' | '【' | '〈' | '〔' | '｛' | '［')
+}
+
+/// Closing and mid-sentence CJK punctuation that should stay attached to the preceding character (never start a wrapped line).
+fn is_cjk_close(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。' | '、' | '！' | '？' | '；' | '：' | '）' | '》' | '」' | '』' | '】' | '〉' | '〕' | '｝' | '］' | '～' | '·' | '…' | '—' | '”' | '’'
+    )
+}
 
 struct Slot<'a> {
     face: ttf_parser::Face<'a>,
@@ -412,6 +535,9 @@ impl<'a> Gen<'a> {
             fonts.bold_italic.as_deref().and_then(load),
             fonts.mono.as_deref().and_then(load),
             fonts.symbols.as_deref().and_then(load),
+            fonts.cjk.as_deref().and_then(load),
+            fonts.cjk_bold.as_deref().and_then(load),
+            fonts.cjk_extra.as_deref().and_then(load),
         ];
         ensure!(slots[R].is_some(), "the regular font could not be read");
         let (pw, ph) = if landscape { (PH, PW) } else { (PW, PH) };
@@ -425,13 +551,25 @@ impl<'a> Gen<'a> {
         if self.slots[want].is_some() { want } else { R }
     }
 
-    /// The font and glyph that show `ch`: the wanted font's own, else the regular font's, the symbols', the mono's.
+    /// The font and glyph that show `ch`: the wanted font's own, else CJK fallbacks (matching weight) for CJK text, or regular/symbols/mono/CJK.
     fn glyph(&mut self, slot: usize, ch: char) -> (usize, u16) {
         // (these scripts run right to left and join; the glyphs are drawn one after another as they come, which is not how they read)
         if (0x590..=0x8FF).contains(&(ch as u32)) || (0xFB1D..=0xFDFF).contains(&(ch as u32)) || (0xFE70..=0xFEFF).contains(&(ch as u32)) {
             self.rtl = true;
         }
-        for s in [slot, R, SYM, MONO] {
+        let bold = matches!(slot, B | BI);
+        let order = if is_cjk(ch) {
+            if bold {
+                [slot, CJK_B, CJK, CJK_EXTRA, R, SYM, MONO]
+            } else {
+                [slot, CJK, CJK_B, CJK_EXTRA, R, SYM, MONO]
+            }
+        } else if bold {
+            [slot, R, SYM, MONO, CJK_B, CJK, CJK_EXTRA]
+        } else {
+            [slot, R, SYM, MONO, CJK, CJK_B, CJK_EXTRA]
+        };
+        for s in order {
             if let Some(sl) = &mut self.slots[s] {
                 if let Some(g) = sl.face.glyph_index(ch) {
                     sl.used.entry(g.0).or_insert(ch);
@@ -452,16 +590,20 @@ impl<'a> Gen<'a> {
     fn tokens(&mut self, spans: &[Span], look: Look) -> Vec<Tok> {
         let mut toks: Vec<Tok> = Vec::new();
         let mut word: Vec<Seg> = Vec::new();
-        let flush = |g: &Self, word: &mut Vec<Seg>, toks: &mut Vec<Tok>| {
+        // CJK text wraps between ideographs without spaces while keeping opening/closing punctuation attached to neighbors.
+        let mut break_ready = false;
+        let mut open_only = false;
+        let flush = |word: &mut Vec<Seg>, toks: &mut Vec<Tok>, break_ready: &mut bool, open_only: &mut bool| {
             if !word.is_empty() {
                 let w = word.iter().map(|s| s.width).sum();
                 toks.push(Tok::Word(std::mem::take(word), w));
             }
-            let _ = g;
+            *break_ready = false;
+            *open_only = false;
         };
         for span in spans {
             if span.text == "\n" {
-                flush(self, &mut word, &mut toks);
+                flush(&mut word, &mut toks, &mut break_ready, &mut open_only);
                 toks.push(Tok::Break(look.size));
                 continue;
             }
@@ -477,12 +619,12 @@ impl<'a> Gen<'a> {
                 match ch {
                     '\u{ad}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\r' => continue,
                     '\n' => {
-                        flush(self, &mut word, &mut toks);
+                        flush(&mut word, &mut toks, &mut break_ready, &mut open_only);
                         toks.push(Tok::Break(size));
                         continue;
                     }
                     c if c.is_whitespace() && c != '\u{a0}' => {
-                        flush(self, &mut word, &mut toks);
+                        flush(&mut word, &mut toks, &mut break_ready, &mut open_only);
                         if !matches!(toks.last(), Some(Tok::Space(_))) {
                             toks.push(Tok::Space(self.space_width(slot, size)));
                         }
@@ -492,6 +634,14 @@ impl<'a> Gen<'a> {
                     _ => {}
                 }
                 let ch = if ch == '\u{a0}' { ' ' } else { ch };
+                let cjk = is_cjk(ch);
+                let cjk_open = is_cjk_open(ch);
+                let cjk_close = is_cjk_close(ch);
+                // Flush before the next character when the previous unit ended on a breakable CJK glyph (unless this is closing punctuation),
+                // or when transitioning from a Latin word into a CJK character (not closing punctuation).
+                if !cjk_close && (break_ready || (cjk && !word.is_empty() && !open_only)) {
+                    flush(&mut word, &mut toks, &mut break_ready, &mut open_only);
+                }
                 let (s, gid) = self.glyph(slot, ch);
                 let w = self.slots[s].as_ref().unwrap().adv(gid) * size;
                 match word.last_mut() {
@@ -501,10 +651,17 @@ impl<'a> Gen<'a> {
                     }
                     _ => word.push(Seg { slot: s, size, gids: vec![gid], width: w, color, link }),
                 }
+                if cjk_open {
+                    open_only = word.len() == 1 && word[0].gids.len() == 1;
+                    break_ready = false;
+                } else {
+                    open_only = false;
+                    break_ready = cjk || cjk_close;
+                }
             }
-            // a word goes on across spans (bold**ed**): it is only ended by a space
+            // a word goes on across spans (bold**ed**, or **中文**。): it is ended by a space or next CJK break opportunity
         }
-        flush(self, &mut word, &mut toks);
+        flush(&mut word, &mut toks, &mut break_ready, &mut open_only);
         toks
     }
 
@@ -513,6 +670,22 @@ impl<'a> Gen<'a> {
         let mut cur = Line { segs: Vec::new(), max_size: 0.0 };
         let mut cur_w = 0.0f32;
         let mut space = 0.0f32;
+        let push_seg = |cur: &mut Line, x: f32, seg: Seg| {
+            cur.max_size = cur.max_size.max(seg.size);
+            if let Some((lx, last)) = cur.segs.last_mut() {
+                if (*lx + last.width - x).abs() < 0.01
+                    && last.slot == seg.slot
+                    && last.size == seg.size
+                    && last.color == seg.color
+                    && last.link == seg.link
+                {
+                    last.gids.extend_from_slice(&seg.gids);
+                    last.width += seg.width;
+                    return;
+                }
+            }
+            cur.segs.push((x, seg));
+        };
         let finish = |cur: &mut Line, lines: &mut Vec<Line>, cur_w: &mut f32, size: f32| {
             let mut l = std::mem::replace(cur, Line { segs: Vec::new(), max_size: 0.0 });
             if l.max_size == 0.0 {
@@ -548,8 +721,7 @@ impl<'a> Gen<'a> {
                                 let gw = sl.adv(g) * seg.size;
                                 if x + part.width + gw > width + 0.01 && (!part.gids.is_empty() || x > 0.0) {
                                     if !part.gids.is_empty() {
-                                        cur.max_size = cur.max_size.max(part.size);
-                                        cur.segs.push((x, std::mem::replace(&mut part, Seg { gids: Vec::new(), width: 0.0, ..seg.clone() })));
+                                        push_seg(&mut cur, x, std::mem::replace(&mut part, Seg { gids: Vec::new(), width: 0.0, ..seg.clone() }));
                                     }
                                     finish(&mut cur, &mut lines, &mut cur_w, base_size);
                                     x = 0.0;
@@ -558,18 +730,16 @@ impl<'a> Gen<'a> {
                                 part.width += gw;
                             }
                             if !part.gids.is_empty() {
-                                cur.max_size = cur.max_size.max(part.size);
                                 let pw = part.width;
-                                cur.segs.push((x, part));
+                                push_seg(&mut cur, x, part);
                                 x += pw;
                             }
                         }
                         cur_w = x;
                     } else {
                         for seg in segs {
-                            cur.max_size = cur.max_size.max(seg.size);
                             let sw = seg.width;
-                            cur.segs.push((x, seg.clone()));
+                            push_seg(&mut cur, x, seg.clone());
                             x += sw;
                         }
                         cur_w = x;
@@ -1364,5 +1534,57 @@ mod tests {
         let mut notes = Vec::new();
         document_pdf(&doc, &f, &mut notes).unwrap();
         assert!(notes.iter().any(|n| n.contains("right-to-left")), "{notes:?}");
+    }
+
+    #[test]
+    fn cjk_markdown_embeds_glyphs_without_missing_boxes_and_wraps_lines() {
+        let Some(f) = fonts() else { return };
+        let Some(cjk) = &f.cjk else { return };
+        // Subsetting must work on `.ttc` collections as well as standalone `.ttf` files.
+        let face = ttf_parser::Face::parse(cjk, 0).unwrap();
+        let keep: BTreeSet<u16> = "中文排版，。".chars().map(|c| face.glyph_index(c).unwrap().0).collect();
+        let small = subset_truetype(cjk, &keep).unwrap();
+        let cut = ttf_parser::Face::parse(&small, 0).unwrap();
+        for c in "中文排版，。".chars() {
+            let g = face.glyph_index(c).unwrap();
+            assert_eq!(cut.glyph_hor_advance(g), face.glyph_hor_advance(g));
+            assert!(cut.outline_glyph(g, &mut Counter(0)).is_some(), "{c} keeps its outline in the subset");
+        }
+
+        let md = "\
+# 中文文档标题与 Markdown 转换
+
+这是一段较长的中文测试正文，用来验证**加粗中文**、*斜体提示*、`行内中文代码`以及[中文链接](https://example.com/zh)都能正常嵌入字体，不会出现豆腐块（□），并且支持《书名号》与【方括号】的自动换行。
+
+```rust
+// 中文注释不会变成豆腐块
+let greeting = \"你好，世界！\";
+```
+
+| 栏目名称 | 详细说明 |
+| --- | --- |
+| 字体子集化 | 支持 Windows 系统的微软雅黑等 TrueType 字体集合 |
+| 自动换行 | 长中文段落与表格单元格可以按字符合理断行 |
+";
+        let doc = crate::doc_read::markdown(md, None);
+        let mut notes = Vec::new();
+        let pdf = document_pdf(&doc, &f, &mut notes).unwrap();
+        check_structure(&pdf);
+        assert!(notes.is_empty(), "CJK Markdown should produce no missing-glyph notes: {notes:?}");
+
+        // Verify CJK line wrapping splits without spaces and keeps closing punctuation off line starts.
+        let mut g = Gen::new(&f, false).unwrap();
+        let look = Look { size: 11.0, bold: false, color: BLACK, mono: false };
+        let toks = g.tokens(&[Span::plain("一二三四五六七八九十，甲乙丙丁戊己庚辛壬癸。")], look);
+        let lines = g.wrap(&toks, 110.0, 11.0);
+        assert!(lines.len() >= 2, "long CJK line without spaces must wrap: {} line(s)", lines.len());
+        let comma_gid = g.slots[CJK].as_ref().and_then(|s| s.face.glyph_index('，')).map(|id| id.0);
+        let period_gid = g.slots[CJK].as_ref().and_then(|s| s.face.glyph_index('。')).map(|id| id.0);
+        for line in lines.iter().skip(1) {
+            let first_gid = line.segs.first().and_then(|(_, seg)| seg.gids.first().copied());
+            assert_ne!(first_gid, comma_gid, "closing comma should not start a wrapped line");
+            assert_ne!(first_gid, period_gid, "closing period should not start a wrapped line");
+            assert_eq!(line.segs.len(), 1, "adjacent same-style CJK glyphs merge into one text run");
+        }
     }
 }
