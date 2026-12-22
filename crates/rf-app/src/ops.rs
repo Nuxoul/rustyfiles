@@ -735,7 +735,7 @@ impl FolderView {
             let _ = tx.send(rf_win::clipboard::get_files(owner).map_err(|e| log::warn!("paste: {e:#}")).ok().flatten());
         });
         if rf_win::ftp::is_remote(&dir) {
-            // FTP or SFTP: upload the clipboard files, folders with all they hold, then refresh
+            // FTP or SFTP: upload the clipboard files, folders with all they hold (the panes there are read again when it is over)
             let url = dir.to_string_lossy().into_owned();
             cx.spawn(async move |this, cx| {
                 if let Ok(Some((paths, kind))) = rx.await {
@@ -747,11 +747,7 @@ impl FolderView {
                     // The upload a drop makes, with the clipboard's own verb (#1716: a cut pasted onto the server was only copied
                     // there and stayed on this PC); a move deletes the items here once they are all up, and a failure shows in the
                     // Status Center instead of only in the log.
-                    let _ = cx.update(|cx| {
-                        crate::status_center::transfer_then(cx, kind, paths, dir, move |_, cx| {
-                            let _ = this.update(cx, |v, cx| v.refresh(cx));
-                        })
-                    });
+                    let _ = cx.update(|cx| crate::status_center::transfer(cx, kind, paths, dir));
                 }
             })
             .detach();

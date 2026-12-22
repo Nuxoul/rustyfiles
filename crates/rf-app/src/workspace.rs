@@ -1075,6 +1075,12 @@ pub struct Workspace {
 pub struct OpenWorkspaces(Vec<(AnyWindowHandle, WeakEntity<Workspace>)>);
 impl Global for OpenWorkspaces {}
 
+/// The windows that are an Open / Save dialog. Kept outside the workspaces on purpose: `browser_windows` runs while a workspace is
+/// being drawn or updated, and GPUI panics when an entity is read in that state (the program closed on its first frame, issue 4948).
+#[derive(Default)]
+struct PickerWindows(std::collections::HashSet<WindowId>);
+impl Global for PickerWindows {}
+
 #[derive(Clone)]
 struct MainPlacement {
     bounds: [f32; 5],
@@ -1459,13 +1465,13 @@ pub fn main_windows(cx: &App) -> Vec<AnyWindowHandle> {
 /// The browser windows that draw a transfer strip or card. A picker window draws neither.
 pub(crate) fn browser_windows(cx: &App) -> Vec<AnyWindowHandle> {
     let open = cx.windows();
+    let pickers = cx.try_global::<PickerWindows>();
     cx.try_global::<OpenWorkspaces>()
         .map(|g| {
             open.into_iter()
                 .filter(|w| {
-                    g.0.iter().any(|(h, ws)| {
-                        ws.upgrade().is_some_and(|ws| ws.read(cx).picker.is_none()) && w.window_id() == h.window_id()
-                    })
+                    !pickers.is_some_and(|p| p.0.contains(&w.window_id()))
+                        && g.0.iter().any(|(h, ws)| ws.upgrade().is_some() && w.window_id() == h.window_id())
                 })
                 .collect()
         })
@@ -3493,6 +3499,7 @@ impl Workspace {
         // the keyboard starts in the file name box so a full path can be pasted at once (issue 1785)
         session.name.update(cx, |st, cx| st.focus(window, cx));
         self.picker = Some(session);
+        cx.default_global::<PickerWindows>().0.insert(window.window_handle().window_id());
         cx.default_global::<MainPlacements>().0.remove(&window.window_handle().window_id());
         // the dialog's size is kept once the user resized it, a moment after the last change (issue 89)
         cx.observe_window_bounds(window, |this: &mut Self, window, cx| {
@@ -7002,7 +7009,7 @@ impl Workspace {
 
     fn render_titlebar(&mut self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let popups_open = self.popups_open(cx);
-        let vertical_tabs = cx.global::<crate::settings::Settings>().vertical_tabs && self.compact.is_none() && self.picker.is_none();
+        let vertical_tabs = cx.global::<crate::settings::Settings>().vertical_tabs && self.compact.is_none();
         let vtab_w = if vertical_tabs {
             let s = cx.global::<crate::settings::Settings>();
             vertical_tabs_layout(s.vertical_tabs_width, s.vertical_tabs_collapsed, self.viewport_w).0
@@ -12180,7 +12187,6 @@ pub(crate) fn drop_files_then(paths: &ExternalPaths, dest: PathBuf, cx: &mut App
 fn ask_drop(sources: Vec<PathBuf>, dest: PathBuf, after: Box<dyn FnOnce(&mut App)>, cx: &mut App) {
     use crate::fluent_menu::{self, MenuIcon};
     let allowed = gpui_platform_windows::dnd_hint::allowed();
-    let Some((handle, at)) = window_under_cursor(cx) else { return };
     let after = std::rc::Rc::new(std::cell::RefCell::new(Some(after)));
     let item = |label: &'static str, icon: L, keys: (bool, bool, bool)| {
         let (sources, dest, after) = (sources.clone(), dest.clone(), after.clone());
@@ -12208,9 +12214,15 @@ fn ask_drop(sources: Vec<PathBuf>, dest: PathBuf, after: Box<dyn FnOnce(&mut App
         }
         cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
         let _ = cx.update(|cx| {
-            let _ = handle.update(cx, |_, window, cx| {
-                fluent_menu::show(fluent_menu::Menu { quick: Vec::new(), items }, at, window, cx);
-            });
+            // The window under the cursor is found here rather than at drop time: while the drop is
+            // being handled this window is mid-update and taken out of the window map, so updating it
+            // then fails. With only one window open that meant the menu never appeared. Once the drag
+            // has parted the window is back in the map and can be updated.
+            if let Some((handle, at)) = window_under_cursor(cx) {
+                let _ = handle.update(cx, |_, window, cx| {
+                    fluent_menu::show(fluent_menu::Menu { quick: Vec::new(), items }, at, window, cx);
+                });
+            }
         });
     })
     .detach();
@@ -12221,8 +12233,15 @@ fn ask_drop(sources: Vec<PathBuf>, dest: PathBuf, after: Box<dyn FnOnce(&mut App
 fn window_under_cursor(cx: &mut App) -> Option<(AnyWindowHandle, Point<Pixels>)> {
     let mut p = windows::Win32::Foundation::POINT::default();
     unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) }.ok()?;
-    cx.windows().into_iter().find_map(|h| {
-        let at = h
+    // The menu belongs to the window that is really on top under the pointer. The bounds test alone returns
+    // whichever window comes first in the list, so with two windows overlapping under the cursor the one
+    // behind was chosen and showing its menu took that window's focus. WindowFromPoint respects the z-order;
+    // a window is the target only when it is that window. When none of ours is on top (an overlay or another
+    // app took the point) the old bounds-based choice is kept as a fallback so the menu still appears.
+    let top = unsafe { windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(p) };
+    let mut fallback: Option<(AnyWindowHandle, Point<Pixels>)> = None;
+    for h in cx.windows() {
+        let hit = h
             .update(cx, |_, window, _| {
                 // A hidden window cannot take the drop or show the menu (issue 2714).
                 let hwnd = crate::look::window::hwnd_of(window);
@@ -12231,12 +12250,24 @@ fn window_under_cursor(cx: &mut App) -> Option<(AnyWindowHandle, Point<Pixels>)>
                 let s = window.scale_factor().max(0.01);
                 let b = window.bounds();
                 let at = point(px(p.x as f32 / s) - b.origin.x, px(p.y as f32 / s) - b.origin.y);
-                (shown && at.x >= px(0.) && at.y >= px(0.) && at.x < b.size.width && at.y < b.size.height).then_some(at)
+                let inside = shown && at.x >= px(0.) && at.y >= px(0.) && at.x < b.size.width && at.y < b.size.height;
+                let is_top = hwnd != 0 && windows::Win32::Foundation::HWND(hwnd as *mut _) == top;
+                (inside, is_top, at)
             })
-            .ok()
-            .flatten()?;
-        Some((h, at))
-    })
+            .ok();
+        if let Some((inside, is_top, at)) = hit {
+            if !inside {
+                continue;
+            }
+            if is_top {
+                return Some((h, at));
+            }
+            if fallback.is_none() {
+                fallback = Some((h, at));
+            }
+        }
+    }
+    fallback
 }
 
 /// [`drop_files_then`] with the keys decided: Ctrl copies, Shift moves, Alt (or Ctrl+Shift) makes shortcuts, none: the usual rule.
@@ -13012,9 +13043,10 @@ impl Render for Workspace {
         self.tab_lens = glass_on && !opus;
         self.tab_lens_claimed = false;
         self.plus_lens_claimed = false;
-        // The tabs stand in the column at the left (issue 1790): not in the small compact window, and not in an Open / Save
-        // dialog, which keeps its one tab in its title bar. The other strip starts at the top of its list when the place changes.
-        let vertical_tabs = cx.global::<crate::settings::Settings>().vertical_tabs && self.compact.is_none() && self.picker.is_none();
+        // The tabs stand in the column at the left (issue 1790): not in the small compact window. The Open / Save dialog follows
+        // the same setting, so the folders it carries come up in the column instead of the strip at the top. The other strip
+        // starts at the top of its list when the place changes.
+        let vertical_tabs = cx.global::<crate::settings::Settings>().vertical_tabs && self.compact.is_none();
         if self.tabs_vertical != vertical_tabs {
             self.tabs_vertical = vertical_tabs;
             self.tab_scrolled_to = None;

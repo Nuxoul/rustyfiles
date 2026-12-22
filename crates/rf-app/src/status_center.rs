@@ -290,6 +290,11 @@ impl Ops {
         self.ops.iter().find(|o| o.id == id).map(|o| (o.title.clone(), o.phase.clone(), o.started.elapsed()))
     }
 
+    /// The newest running operation for HyperIsland: its id, title and how far it is in percent (`None` before the first report).
+    pub fn newest_running(&self) -> Option<(u64, String, Option<u32>)> {
+        self.ops.iter().rev().find(|o| o.phase == OpPhase::Running).map(|o| (o.id, o.title.clone(), percent_of(o.done, o.total, o.bytes.get())))
+    }
+
     pub fn running(&self) -> usize {
         self.ops.iter().filter(|o| o.phase == OpPhase::Running).count()
     }
@@ -2214,7 +2219,7 @@ fn delete_in_shell_now(cx: &mut App, paths: Vec<std::path::PathBuf>, after: impl
 }
 
 pub fn delete(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool) {
-    delete_ex(cx, paths, permanent, true)
+    delete_ex(cx, paths, permanent, DeleteHistory::Record)
 }
 
 /// What an operation works on, by name: the one item's name, or the first item's name and how many more ("photo1.jpg + 4 more").
@@ -2240,16 +2245,23 @@ fn short_name(name: &str, most: usize) -> String {
     chars[..head].iter().chain(std::iter::once(&'…')).chain(chars[chars.len() - tail..].iter()).collect()
 }
 
-pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, record: bool) {
+pub(crate) enum DeleteHistory {
+    Record,
+    Ignore,
+    Redo(crate::undo::RecycleReplay),
+}
+
+pub(crate) fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, history: DeleteHistory) {
     // first nothing of ours may hold a folder under these (issue 1236): after the update that asked for the delete, as it updates
     // every window
     cx.defer(move |cx| {
         crate::workspace::release_paths(&paths, cx);
-        delete_now(cx, paths, permanent, record);
+        delete_now(cx, paths, permanent, history);
     });
 }
 
-fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, record: bool) {
+fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, history: DeleteHistory) {
+    let record = matches!(history, DeleteHistory::Record);
     // a pinned folder that is deleted leaves the sidebar (its question was answered before this)
     for p in &paths {
         crate::places::pins_follow(cx, p, None);
@@ -2301,7 +2313,10 @@ fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, rec
             fileops::delete_tracked(&paths, permanent, t.clone())
         };
         let pairs = t.results.lock().unwrap().clone();
-        if record && !permanent && !pairs.is_empty() {
+        if let DeleteHistory::Redo(mut replay) = history {
+            // Each delete allocates new bin names, even for the same paths.
+            replay.moved(pairs);
+        } else if record && !permanent && !pairs.is_empty() {
             *marker.lock().unwrap() = pairs.first().map(|(_, bin)| bin.clone());
             crate::undo::push(crate::undo::UndoOp::Recycled { pairs });
         }
