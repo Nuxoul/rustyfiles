@@ -120,7 +120,8 @@ fn open_media(path: &std::path::Path) -> Opened {
         return Opened(kind, prepared);
     }
     let name = super::file_name(path);
-    let opened = rf_player::open(path);
+    // (stopped when the window lets the file go, see `LoadAbort`)
+    let opened = rf_player::open_abortable(path, crate::look::window::load_abort(path));
     let (kind, prepared) = match opened {
         Ok(media) => match media.info().video.clone() {
             // FilmCraft decodes on the CPU: 4K, or anything past 1080p60, doesn't keep up (4K60
@@ -237,6 +238,28 @@ mod heavy_tests {
     }
 }
 
+/// Whether Media Foundation is worth trying for a video FilmCraft could not decode. Windows has no
+/// decoder for 4:4:4 H.264 (High 4:4:4 Predictive, what graphics and grading programs export): its
+/// own decoder takes 4:2:0 only and DXVA has no 4:4:4 H.264 profile. Handed over, such a file
+/// showed a black window until `poll_mf` gave up waiting for it to open.
+///
+/// `codec` and `pixel_format` as FilmCraft names them ("H.264 (High 4:4:4)", "YUV 4:4:4 8-bit").
+fn windows_may_decode(codec: &str, pixel_format: &str) -> bool {
+    !(codec.starts_with("H.264") && pixel_format.contains("4:4:4"))
+}
+
+#[cfg(test)]
+mod windows_decode_tests {
+    #[test]
+    fn h264_444_is_not_handed_to_windows() {
+        assert!(!super::windows_may_decode("H.264 (High 4:4:4)", "YUV 4:4:4 8-bit"));
+        assert!(super::windows_may_decode("H.264 (High)", "YUV 4:2:0 8-bit"));
+        assert!(super::windows_may_decode("H.264 (High 4:2:2)", "YUV 4:2:2 10-bit"));
+        assert!(super::windows_may_decode("HEVC", "YUV 4:4:4 8-bit"));
+        assert!(super::windows_may_decode("unknown", ""));
+    }
+}
+
 /// MPEG-TS: 188 baytlık (ya da 4 bayt zaman damgalı 192 baytlık) paketlerin başında 0x47.
 pub(crate) fn is_transport_stream(head: &[u8]) -> bool {
     let synced = |start: usize, step: usize| (0..3).all(|k| head.get(start + k * step) == Some(&0x47));
@@ -316,7 +339,7 @@ pub struct MediaView {
     rd_fallback: Option<Kind>,
     rd_opening: bool,
     rd_rect: Option<[i32; 4]>,
-    rd_state: Option<rustdecoder::window::WindowState>,
+    rd_state: Option<rd_video::WindowState>,
     /// The video's own window reported a double click: the next render toggles fullscreen (it
     /// has the window).
     want_fullscreen: bool,
@@ -489,7 +512,7 @@ impl MediaView {
                 let Some(rd) = v.rd.as_ref() else { return false };
                 let st = rd.state();
                 let events = rd.take_events();
-                let coarse = |s: &rustdecoder::window::WindowState| ((s.position * 10.0) as i64, s.playing, s.ended, (s.duration * 10.0) as i64);
+                let coarse = |s: &rd_video::WindowState| ((s.position * 10.0) as i64, s.playing, s.ended, (s.duration * 10.0) as i64);
                 if v.rd_state.as_ref().is_none_or(|o| coarse(o) != coarse(&st)) {
                     cx.notify();
                 }
@@ -508,20 +531,20 @@ impl MediaView {
                         // the popup swallows the pointer, so what the viewer's own root does for the
                         // other routes (click plays, double click is fullscreen, the wheel is the
                         // volume, moving shows the controls) is done here from the popup's events
-                        rustdecoder::window::WindowEvent::Click => v.toggle_play(cx),
+                        rd_video::WindowEvent::Click => v.toggle_play(cx),
                         // the second half of a double click: its first click's toggle is taken back
-                        rustdecoder::window::WindowEvent::DoubleClick => {
+                        rd_video::WindowEvent::DoubleClick => {
                             v.toggle_play(cx);
                             v.want_fullscreen = true;
                             cx.notify();
                         }
-                        rustdecoder::window::WindowEvent::Wheel(d) => {
+                        rd_video::WindowEvent::Wheel(d) => {
                             v.set_volume(v.volume + 0.04 * d as f32 / 120.0, cx);
                             v.show_controls(cx);
                         }
-                        rustdecoder::window::WindowEvent::MouseMove => v.show_controls(cx),
-                        rustdecoder::window::WindowEvent::Leave => v.arm_hide(cx),
-                        rustdecoder::window::WindowEvent::Closed => {}
+                        rd_video::WindowEvent::MouseMove => v.show_controls(cx),
+                        rd_video::WindowEvent::Leave => v.arm_hide(cx),
+                        rd_video::WindowEvent::Closed => {}
                     }
                 }
                 true
@@ -535,12 +558,16 @@ impl MediaView {
     /// FilmCraft bazı biçimleri (ör. 4:2:2 HEVC) açar ama karesini çözemez: ilk kare arka planda
     /// denenir, olmazsa Media Foundation'a (o da yoksa açıklamaya) geçilir.
     fn probe_first_frame(&mut self, media: rf_player::Media, cx: &mut Context<Self>) {
+        let windows_may = media.info().video.as_ref().is_none_or(|i| windows_may_decode(&i.codec, &i.pixel_format));
         let probe = cx.background_spawn(async move { media.frame_at(0.0).err().map(|e| format!("{e:#}")) });
         self._tasks.push(cx.spawn(async move |this, cx| {
             let Some(err) = probe.await else { return };
             let _ = this.update(cx, |v, cx| {
                 v.player = None;
-                if rf_win::preview_host::is_playable(&v.path) {
+                if !windows_may {
+                    log::info!("look: neither FilmCraft nor Windows decodes {}: {err}", v.path.display());
+                    v.failed = Some(t!("Bu biçim desteklenmiyor (ne FilmCraft ne de Windows çözebildi)").to_string());
+                } else if rf_win::preview_host::is_playable(&v.path) {
                     log::info!("look: rf-player cannot decode {}, Media Foundation: {err}", v.path.display());
                     v.opened_at = Instant::now();
                     v.start_mf(cx);
@@ -650,6 +677,9 @@ impl MediaView {
     fn start_mf(&mut self, cx: &mut Context<Self>) {
         self.mf = true;
         self.controls = true;
+        // the volume and mute the window was opened with (the heavy clips of a game recorder take this route and had
+        // no volume control at all)
+        self.push_mf_sound();
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         rf_win::preview_host::set_media_events(move |e| {
             let _ = tx.unbounded_send(e);
@@ -805,6 +835,14 @@ impl MediaView {
         }
     }
 
+    /// Gives the volume and mute to the video Windows plays (the Media Foundation route has no sink of ours to set them on).
+    fn push_mf_sound(&self) {
+        if self.mf {
+            let (v, m) = (self.volume, self.muted);
+            rf_win::sta::run_preview(move |_| rf_win::preview_host::media_set_sound(v, m));
+        }
+    }
+
     fn set_volume(&mut self, v: f32, cx: &mut Context<Self>) {
         self.volume = v.clamp(0.0, 1.0);
         if let Some(p) = &mut self.player {
@@ -813,6 +851,7 @@ impl MediaView {
         if let Some(rd) = &self.rd {
             rd.set_volume(self.volume);
         }
+        self.push_mf_sound();
         crate::look::config::update(cx, |s| s.look_volume = self.volume);
         cx.notify();
     }
@@ -936,19 +975,21 @@ impl MediaView {
                     crate::look::config::update(cx, |s| s.look_loop = on);
                     cx.notify();
                 })))
-                .child(btn("media-mute", if self.muted { L::Minus } else { L::Music }, self.muted).on_click(cx.listener(|v, _, _, cx| {
-                    v.muted = !v.muted;
-                    let m = v.muted;
-                    if let Some(p) = &mut v.player {
-                        p.set_mute(m);
-                    }
-                    if let Some(rd) = &v.rd {
-                        rd.set_muted(m);
-                    }
-                    cx.notify();
-                })))
-                .child(div().w(px(34.)).text_right().child(format!("{:.0}%", self.volume * 100.0)))
             })
+            // (also on the Media Foundation route: a 1440p120 recording from a game recorder takes it, and had no volume at all)
+            .child(btn("media-mute", if self.muted { L::Minus } else { L::Music }, self.muted).on_click(cx.listener(|v, _, _, cx| {
+                v.muted = !v.muted;
+                let m = v.muted;
+                if let Some(p) = &mut v.player {
+                    p.set_mute(m);
+                }
+                if let Some(rd) = &v.rd {
+                    rd.set_muted(m);
+                }
+                v.push_mf_sound();
+                cx.notify();
+            })))
+            .child(div().w(px(34.)).text_right().child(format!("{:.0}%", self.volume * 100.0)))
             .into_any_element()
     }
 }
@@ -1007,6 +1048,7 @@ impl Render for MediaView {
                 let dy = match ev.delta {
                     ScrollDelta::Pixels(p) => f32::from(p.y) / 100.0,
                     ScrollDelta::Lines(l) => l.y / 3.0,
+                    // (a wheel set to one screen at a time: a page is one notch of volume)
                 };
                 v.set_volume(v.volume + 0.04 * dy, cx);
                 v.show_controls(cx);
@@ -1062,7 +1104,10 @@ impl Render for MediaView {
                 let owner = crate::look::window::hwnd_of(window);
                 self.mf_owner = owner;
                 let path = self.path.clone();
+                #[cfg(windows)]
                 let r = windows::Win32::Foundation::RECT { left: rect[0], top: rect[1], right: rect[2], bottom: rect[3] };
+                #[cfg(not(windows))]
+                let r = rect;
                 if first {
                     rf_win::preview_host::begin_show(owner);
                 }

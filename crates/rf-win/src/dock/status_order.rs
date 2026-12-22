@@ -83,10 +83,11 @@ pub fn shown(saved: &[String], hidden: &[String], removable: bool, languages: bo
 /// What the island draws: [`shown`], and the IME's mode directly before the input language while the window in front types through
 /// an IME (`mode`).
 ///
-/// WHY THE TWO TOGETHER, AND THE MODE ALSO WITHOUT A SECOND LAYOUT (issue 453; Windows 11's taskbar, looked at with Japanese IMEs
-/// and with US English added): the taskbar has the mode's symbol and, after it, the button that switches the input; the symbol is
-/// there only while the window types through an IME. With a single layout there is nothing to switch to, and the symbol stands alone
-/// where the pair would.
+/// WHY THE TWO TOGETHER, AND THE MODE ALSO WITHOUT A SECOND INPUT METHOD (Windows 11's taskbar, looked at with the IMEs Mozkey, Google
+/// Japanese Input, Microsoft IME and Meltype, and with US English added): the taskbar has the mode's symbol and, after it, one button
+/// for the input methods, which shows the IME in use by its icon or a keyboard's language by its short name ("ENG") and lists them
+/// all; the symbol is there only while the window types through an IME. With a single input method there is nothing to list, and the
+/// symbol stands alone where the pair would.
 pub fn drawn(saved: &[String], hidden: &[String], removable: bool, languages: bool, mode: bool, battery: bool) -> Vec<Status> {
     let mut out = shown(saved, hidden, removable, languages || mode, battery);
     if let Some(at) = out.iter().position(|s| *s == Status::Language) {
@@ -324,8 +325,8 @@ mod tests {
     #[test]
     fn the_ime_mode_goes_with_the_input_language() {
         const M: Status = Status::ImeMode;
-        assert_eq!(drawn(&[], &[], false, true, true, false), [S, M, L, N, V], "the mode, then the input language's button");
-        assert_eq!(drawn(&[], &[], false, false, true, false), [S, M, N, V], "one layout: the mode alone, where the pair stands");
+        assert_eq!(drawn(&[], &[], false, true, true, false), [S, M, L, N, V], "the mode, then the input methods' button");
+        assert_eq!(drawn(&[], &[], false, false, true, false), [S, M, N, V], "one input method: the mode alone, where the pair stands");
         assert_eq!(drawn(&[], &[], false, true, false, false), [S, L, N, V], "a keyboard without an IME in front: no mode");
         assert_eq!(drawn(&[], &[], false, false, false, false), [S, N, V]);
         assert_eq!(drawn(&[], &keys(&["language"]), false, true, true, false), [S, N, V], "hidden with it");

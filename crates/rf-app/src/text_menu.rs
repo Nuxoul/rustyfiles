@@ -3,6 +3,7 @@
 //! no menu of ours at all (issue 628: "I can't copy path with mouse but works with keyboard"; a Discord request for the rename box).
 
 use gpui_kit::assets::IconName as L;
+use gpui_kit::base::input::{InputBaseState, InputModeKind};
 use gpui_kit::component::input::{Copy, Cut, Input, InputState, Paste, SelectAll, Textarea, TextareaState};
 use gpui_kit::*;
 
@@ -13,7 +14,7 @@ use crate::t;
 pub fn input(state: &Entity<InputState>) -> Input {
     let st = state.clone();
     Input::new(state).context_menu(move |nothing, window, cx| {
-        show_input(&st, window, cx);
+        show_mode(&st, window, cx);
         // (the kit shows nothing for an empty menu: ours is the one on the screen)
         nothing
     })
@@ -23,7 +24,7 @@ pub fn input(state: &Entity<InputState>) -> Input {
 pub fn textarea(state: &Entity<TextareaState>) -> Textarea {
     let st = state.clone();
     Textarea::new(state).context_menu(move |nothing, window, cx| {
-        show_textarea(&st, window, cx);
+        show_mode(&st, window, cx);
         nothing
     })
 }
@@ -34,11 +35,15 @@ fn offers(editable: bool, masked: bool, selected: bool) -> (bool, bool, bool) {
     (copy && editable, copy, editable)
 }
 
-fn show_input(state: &Entity<InputState>, window: &mut Window, cx: &mut App) {
-    show_at(state, window.mouse_position(), window, cx);
+fn show_mode<M: InputModeKind>(state: &Entity<InputBaseState<M>>, window: &mut Window, cx: &mut App) {
+    show_at_mode(state, window.mouse_position(), window, cx);
 }
 
 pub(crate) fn show_at(state: &Entity<InputState>, at: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    show_at_mode(state, at, window, cx);
+}
+
+fn show_at_mode<M: InputModeKind>(state: &Entity<InputBaseState<M>>, at: Point<Pixels>, window: &mut Window, cx: &mut App) {
     let (editable, masked, selected) = {
         let s = state.read(cx);
         let p = s.presentation();
@@ -46,24 +51,6 @@ pub(crate) fn show_at(state: &Entity<InputState>, at: Point<Pixels>, window: &mu
     };
     let st = state.clone();
     show_menu(editable, masked, selected, move |window, cx| st.update(cx, |s, cx| s.focus(window, cx)), at, window, cx);
-}
-
-fn show_textarea(state: &Entity<TextareaState>, window: &mut Window, cx: &mut App) {
-    let (editable, masked, selected) = {
-        let s = state.read(cx);
-        let p = s.presentation();
-        (p.is_editable(), p.is_masked(), !s.selected_range().is_empty())
-    };
-    let st = state.clone();
-    show_menu(
-        editable,
-        masked,
-        selected,
-        move |window, cx| st.update(cx, |s, cx| s.focus(window, cx)),
-        window.mouse_position(),
-        window,
-        cx,
-    );
 }
 
 fn show_menu(

@@ -67,6 +67,8 @@ fn subscribe_core(tx: UnboundedSender<()>, with_dock_extras: bool) {
         rf_win::dock::attention::start(|| on_change(Changes { list: false, titles: false, active: true }));
         // so is a badge an app puts on its taskbar button, or takes away
         rf_win::dock::badges::on_change(|| on_change(Changes { list: false, titles: false, active: true }));
+        // and so is a window that changed its own icon
+        rf_win::dock::iconwatch::start(|| on_change(Changes { list: false, titles: false, active: true }));
         // Windows' notification banners stand right above the dock, not where Windows' own margin puts them
         rf_win::dock::toastpos::start();
     }
@@ -74,7 +76,7 @@ fn subscribe_core(tx: UnboundedSender<()>, with_dock_extras: bool) {
 
 /// Called on the watch's background thread, at most once a frame.
 fn on_change(changes: Changes) {
-    if !(changes.list || changes.active) {
+    if !(changes.list || changes.active || (changes.titles && super::thin::window_titles())) {
         return;
     }
     EVENTS.fetch_add(1, Ordering::SeqCst);
@@ -85,6 +87,10 @@ fn on_change(changes: Changes) {
     }
     // (the thin dock asks whether a maximised window is there; one atomic read when its setting is off)
     super::thin::task_changed();
+    if changes.list {
+        // A window appeared, hid, closed, or cloaked (e.g. an unfocused window closed over a full-screen game).
+        rf_win::dock::system::check_fullscreen_now();
+    }
 }
 
 /// Whether a listing made at `at_events` / `age` still answers a request that comes when the counter is `now_events`.

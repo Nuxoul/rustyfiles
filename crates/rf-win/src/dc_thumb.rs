@@ -33,14 +33,54 @@ fn threads_for(len: u64) -> usize {
     cores.min(8).min((len / (512 << 10)).max(1) as usize)
 }
 
+/// How many files may be held in memory (and decoded) at once. Each of the pool's workers read a whole file (10 to 25 MB for a camera
+/// JPEG, up to `MAX_BYTES`) and started up to eight threads of its own, so a folder filling in held five files and some forty
+/// threads at once. A decode is already spread over the machine's cores, so two side by side keep them busy and the rest wait.
+const IN_FLIGHT: usize = 2;
+
+/// Counting gate for [`IN_FLIGHT`]; a guard gives the place back when dropped, panic or not.
+static GATE: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+struct Place;
+
+impl Place {
+    fn take(limit: usize) -> Place {
+        let mut n = GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= limit {
+            n = GATE.1.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+        Place
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        *GATE.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        GATE.1.notify_one();
+    }
+}
+
 /// The file's thumbnail, its long side at most `size`, turned upright; `None` when this does not apply (see the module's notes).
 pub fn thumbnail(path: &Path, size: u32) -> Option<Bgra> {
     let len = std::fs::metadata(path).ok()?.len();
     if !handles(path, len) {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
+    // (the place is held while the file is in memory: read, decode, drop)
+    let _place = Place::take(IN_FLIGHT);
+    let bytes = read_limited(path, crate::thumb_limit::LIMIT, |p| std::fs::read(p).ok())?;
     from_bytes(&bytes, size, threads_for(len))
+}
+
+/// The file's bytes, read on a thread of its own that is given up on after `wait`. The read used to run on the worker itself while
+/// it held one of the [`IN_FLIGHT`] places: two files on a share that does not answer (or a OneDrive placeholder being downloaded)
+/// kept both places for as long as those reads blocked, and every other big JPEG, the open preview's included, waited behind them.
+/// Now a read that is too slow gives its place back after `wait` and the picture goes to the shell, as for any `None`; the thread
+/// and its buffer are let go when the read finally returns (`thumb_limit` keeps the threads that never end few per drive).
+fn read_limited(path: &Path, wait: std::time::Duration, read: impl FnOnce(std::path::PathBuf) -> Option<Vec<u8>> + Send + 'static) -> Option<Vec<u8>> {
+    let p = path.to_path_buf();
+    crate::thumb_limit::run_within(wait, path, move || read(p)).ok().flatten()
 }
 
 /// The same from the bytes of the file (the part that is tested).
@@ -185,7 +225,9 @@ mod tests {
     }
 
     /// What the block averages cannot serve is `None`, so that the shell gets the file: a picture whose 1/8 size is smaller than
-    /// the thumbnail, a progressive file, bytes that are no JPEG, a file cut short or damaged (and none of them may panic).
+    /// the thumbnail, a file marked progressive whose first scan is the AC of the whole picture (the DC coefficients never
+    /// arrive for such a scan, so there is nothing to average), bytes that are no JPEG, a file cut short or damaged (and none of
+    /// them may panic).
     #[test]
     fn what_it_cannot_serve_is_left_to_the_shell() {
         // 1200 px is 150 blocks: too few for a 256 px thumbnail
@@ -211,6 +253,25 @@ mod tests {
         }
     }
 
+    /// A progressive file is served from its first scan, which holds the DC coefficients of every component: its block averages
+    /// match the image crate's full decode as a baseline file's do, and the AC scans that make up the rest of the file are never
+    /// read (damaging them leaves the thumbnail as it was).
+    #[test]
+    fn a_progressive_file_is_served_from_its_first_scan() {
+        let bytes = include_bytes!("../tests/data/progressive.jpg");
+        let want = reference(bytes, 256, None);
+        let got = from_bytes(bytes, 256, 4).expect("a thumbnail of a progressive file");
+        assert!(mean_diff(&got, &want) < 6.0);
+        // every scan after the first is an AC scan: flipping its bytes may not change the picture
+        let first = bytes.windows(2).position(|w| w == [0xFF, 0xDA]).expect("a scan");
+        let rest = first + 2 + bytes[first + 2..].windows(2).position(|w| w == [0xFF, 0xDA]).expect("a second scan");
+        let mut damaged = bytes.to_vec();
+        for b in &mut damaged[rest..] {
+            *b ^= 0xA5;
+        }
+        assert_eq!(from_bytes(&damaged, 256, 4).expect("the same thumbnail").data, got.data);
+    }
+
     /// The release build aborts on a panic (`panic = "abort"`), so the `catch_unwind` above holds nothing there: the decoder itself
     /// must not panic on any bytes. Random damage to the head and to the scan, with and without a restart interval, decoded
     /// directly (a panic fails this test) on one thread and on several.
@@ -220,6 +281,8 @@ mod tests {
         let mut with_dri = base[..2].to_vec();
         with_dri.extend_from_slice(&[0xFF, 0xDD, 0, 4, 0, 16]);
         with_dri.extend_from_slice(&base[2..]);
+        // the progressive file's DC scan is the newer code: damage there too
+        let progressive = include_bytes!("../tests/data/progressive.jpg").to_vec();
         let mut seed = 0x2545_F491_4F6C_DD1Du64;
         let mut next = move || {
             seed ^= seed << 13;
@@ -228,7 +291,7 @@ mod tests {
             seed
         };
         let nothing = || {};
-        for file in [&base, &with_dri] {
+        for file in [&base, &with_dri, &progressive] {
             for round in 0..1500 {
                 let mut bad = file.clone();
                 // damage the first 700 bytes (markers, tables, headers) as often as the scan
@@ -261,5 +324,64 @@ mod tests {
         assert!(!handles(Path::new("a.png"), big));
         assert!(!handles(Path::new("a.arw"), big));
         assert!(!handles(Path::new("jpg"), big));
+    }
+
+    /// Never more than the limit of files at once, and a place comes back even when the holder panics.
+    #[test]
+    fn the_gate_lets_in_no_more_than_the_limit_and_gives_places_back() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (inside, peak) = (std::sync::Arc::new(AtomicUsize::new(0)), std::sync::Arc::new(AtomicUsize::new(0)));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (inside, peak) = (inside.clone(), peak.clone());
+                std::thread::spawn(move || {
+                    let _p = Place::take(2);
+                    let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    inside.fetch_sub(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
+        let _ = std::thread::spawn(|| {
+            let _p = Place::take(2);
+            panic!("a decode that panics");
+        })
+        .join();
+        // both places are free again: two more can be taken without waiting
+        let _a = Place::take(2);
+        let _b = Place::take(2);
+    }
+
+    /// Two reads that never come back must not keep both places for good: after the wait they are given up on and a third file is
+    /// let in at once (the old code held the places for as long as the reads blocked).
+    #[test]
+    fn reads_that_never_come_back_give_their_places_back() {
+        let wait = std::time::Duration::from_millis(100);
+        let hung: Vec<_> = (0..2)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    let _place = Place::take(2);
+                    // (each on a drive of its own, so that no root is left alone)
+                    let path = std::path::PathBuf::from(format!("{}:\\hung-{}.jpg", ['X', 'Y'][i], std::process::id()));
+                    read_limited(&path, wait, |_| {
+                        std::thread::sleep(std::time::Duration::from_secs(3));
+                        Some(vec![1])
+                    })
+                })
+            })
+            .collect();
+        for h in hung {
+            assert_eq!(h.join().unwrap(), None, "a read that is too slow is none");
+        }
+        let started = std::time::Instant::now();
+        let _third = Place::take(2);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "a place was free again: {:?}", started.elapsed());
+        let path = std::path::PathBuf::from("Z:\\ok.jpg");
+        assert_eq!(read_limited(&path, std::time::Duration::from_secs(5), |_| Some(vec![7])), Some(vec![7]), "a quick read is returned");
     }
 }

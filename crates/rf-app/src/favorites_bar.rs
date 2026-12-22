@@ -1,14 +1,14 @@
 //! Directory Opus 13 layout geometry, navigation-row Home button extras, and legacy `Favorite` data types
 //! kept for one-time migration into the unified bookmarks bar (`bookmarks.rs` / `bookmarks_bar.rs`).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use gpui_kit::assets::IconName as L;
 use gpui_kit::*;
 use rf_core::Location;
-use serde::{Deserialize, Serialize};
 
+pub use crate::settings::Favorite;
 use super::Workspace;
 use crate::fluent_menu::{Item, Menu, MenuIcon};
 use crate::t;
@@ -79,32 +79,6 @@ pub(super) fn layout_geometry(
             commandbar_bottom,
             nav_bottom,
         }
-    }
-}
-
-/// Legacy favorites-bar item kept so older `settings.toml` `[[favorites]]` entries deserialize and migrate into `bookmarks.json`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Favorite {
-    /// A folder's path, or a place of the shell by the name Explorer takes ([`RECYCLE_BIN`], [`THIS_PC`]).
-    pub target: String,
-    /// The button's text; empty: the folder's own (localized) name.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub name: String,
-}
-
-impl Favorite {
-    pub fn folder(path: &Path) -> Self {
-        Favorite { target: path.to_string_lossy().into_owned(), name: String::new() }
-    }
-
-    pub fn location(&self) -> Location {
-        if self.target.len() > 6 && self.target[..6].eq_ignore_ascii_case("shell:") {
-            if let Some(loc) = Location::from_shell_name(&self.target) {
-                return loc;
-            }
-        }
-        Location::Path(PathBuf::from(&self.target))
     }
 }
 
@@ -221,7 +195,7 @@ impl Workspace {
     }
 
     /// The navigation row's extra button after Refresh: Home (right-click to set the current folder as Home, middle-click for a new tab).
-    pub(super) fn render_nav_extras(&mut self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_nav_extras(&mut self, nav_px: f32, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !cx.global::<crate::settings::Settings>().nav_extra_buttons {
             return None;
         }
@@ -235,7 +209,7 @@ impl Workspace {
                     this.open_in_background(loc, window, cx)
                 }),
             )
-            .child(self.nav_button("nav-home", L::House, true, p, cx, |this, w, cx| {
+            .child(self.nav_button("nav-home", L::House, nav_px, true, p, cx, |this, w, cx| {
                 let loc = home_location(cx);
                 this.navigate(loc, w, cx)
             }))
@@ -245,7 +219,7 @@ impl Workspace {
 
     /// Right-click on Home: make the open folder the Home folder, or go back to the Home page.
     fn home_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dir = self.active_tab().read(cx).location().path().map(Path::to_path_buf);
+        let dir = self.active_tab().read(cx).location().path().map(std::path::Path::to_path_buf);
         let set = cx.global::<crate::settings::Settings>().home_folder.is_some();
         let can = dir.is_some();
         let items = vec![
@@ -287,7 +261,7 @@ mod tests {
     fn favorite_location_resolves_shell_names_and_paths() {
         assert_eq!(fav(RECYCLE_BIN).location(), Location::RecycleBin);
         assert_eq!(fav("SHELL:RecycleBinFolder").location(), Location::RecycleBin);
-        assert_eq!(fav(THIS_PC).location(), Location::Home);
+        assert_eq!(fav(THIS_PC).location(), Location::this_pc());
         assert_eq!(fav(r"D:\Code").location(), Location::Path(PathBuf::from(r"D:\Code")));
     }
 

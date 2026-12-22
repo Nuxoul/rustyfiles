@@ -3,7 +3,8 @@
 //! user moved here, in rows of up to six, each a 20 px picture in a 40 px cell.
 //!
 //! WHAT IT DOES. A click on a cell is the click on the icon (left, right, middle, double): it goes to the program through the tray host.
-//! After a left, middle or double click the panel puts itself away (something was chosen). After a RIGHT click it stays: the program
+//! After a middle or double click the panel puts itself away (something was chosen); after a single left click it stays, so the second
+//! press of a double click still finds the icon (issue 1964), and goes when the program comes to the front. After a RIGHT click it stays: the program
 //! shows its own menu, and the panel is held up while that menu is and goes with it (`panel::hold_for_menu`, `geo::menu_hold`), as
 //! Windows' own panel does. (A click from the keyboard still puts the panel away: the view has stopped listening to keys by then.) Dragging a cell out of the panel onto a gap of
 //! the strip shows the icon again; dragging an icon of the strip onto the panel or onto the chevron hides it. The drag is followed by
@@ -25,14 +26,12 @@ use gpui_kit::*;
 use rf_win::dock::panel::{self as geo, CloseCause};
 use rf_win::dock::tray_strip as ts;
 
-use super::backdrop::IslandGlass;
 use super::panel_parts::Look;
 use super::tray_source;
 use super::tray_strip::{self, Source, TrayState};
 use crate::glass_watch::{self, PopupGlass};
 
 pub struct OverflowView {
-    island: Rc<RefCell<IslandGlass>>,
     hwnd: isize,
     popup: Option<PopupGlass>,
     _watch: Option<Task<()>>,
@@ -50,7 +49,7 @@ pub struct OverflowView {
 }
 
 impl OverflowView {
-    pub fn new(island: Rc<RefCell<IslandGlass>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // the strip's state changed (an icon arrived, went, was dragged): the cells and the window's size follow
         // (a hidden window is not drawn again for it: nothing is notified while the panel is closed)
         let obs = cx.observe_global::<TrayState>(|this: &mut Self, cx| {
@@ -60,7 +59,6 @@ impl OverflowView {
             }
         });
         OverflowView {
-            island,
             hwnd: crate::look::window::hwnd_of(window),
             popup: None,
             _watch: None,
@@ -196,7 +194,7 @@ impl Render for OverflowView {
         if !self.shown {
             return div().size_full().into_any_element();
         }
-        let (pal, _) = super::host::frame_palette(&self.island, window);
+        let pal = super::panel::palette(cx);
         let look = Look::of(pal);
         // The island's glass is growing into this panel (`grow_host.rs`): the motion decides what is seen, the 120 ms easing stays out of it.
         let grown = super::grow_host::view_frame(super::panel::OVERFLOW, cx);

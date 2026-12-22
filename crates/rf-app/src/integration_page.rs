@@ -10,7 +10,7 @@ use gpui_kit::assets::IconName as L;
 use gpui_kit::component::h_flex;
 use gpui_kit::*;
 
-use crate::settings::{self, DesktopDblClick, LaunchAction, Settings, StartupPref, WinEHook};
+use crate::settings::{self, DesktopDblClick, DialogPlacement, LaunchAction, Settings, StartupPref, WinEHook};
 use crate::settings_view::{button, card, dropdown, expander, section, sub, sw, switch};
 use crate::t;
 use crate::theme::Palette;
@@ -193,6 +193,13 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             ],
             |s, v| s.run_in_background = v,
         ),
+    ));
+    out.push(card(
+        p,
+        L::EyeOff,
+        t!("Hide system tray icon"),
+        Some(t!("Keep running in the background without showing an icon in the notification area")),
+        sw("hide-tray-icon", p, s.hide_tray_icon, |s, v| s.hide_tray_icon = v),
     ));
     let needs_bg = s.win_e_hook != WinEHook::Off
         || s.launch_desktop_double_click != DesktopDblClick::Off
@@ -400,15 +407,24 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ));
         crate::settings_view::part_at(out.len(), crate::settings_nav::Sub::Integration);
     }
+    // (issue 4165: Smart App Control blocks the unsigned dialog DLL inside browsers, so the card says so while it is on)
+    let dialogs_desc: String = {
+        let base = if has_dll {
+            t!("Uygulamaların dosya açma, kaydetme ve klasör seçme pencereleri rustyfiles ile açılır. Pencereye kendi seçeneklerini ekleyen uygulamalarda Windows'un penceresi açılır. Açık uygulamalarda, yeniden başlatınca geçerli olur.")
+        } else {
+            t!("rustyfiles_dialog.dll bulunamadı: rustyfiles'ı kurulum betiğiyle kurun.")
+        };
+        if rf_win::smart_app_control::is_on() {
+            format!("{base} {}", t!("Akıllı Uygulama Denetimi açık: rustyfiles imzalanana kadar tarayıcılarda indirmeler engellenebilir."))
+        } else {
+            base.to_string()
+        }
+    };
     out.push(card(
         p,
         L::FolderOpen,
         t!("Aç / Kaydet pencerelerinde rustyfiles"),
-        Some(if has_dll {
-            t!("Uygulamaların dosya açma, kaydetme ve klasör seçme pencereleri rustyfiles ile açılır. Pencereye kendi seçeneklerini ekleyen uygulamalarda Windows'un penceresi açılır. Açık uygulamalarda, yeniden başlatınca geçerli olur.")
-        } else {
-            t!("rustyfiles_dialog.dll bulunamadı: rustyfiles'ı kurulum betiğiyle kurun.")
-        }),
+        Some(dialogs_desc.as_str()),
         switch("dlg", p, dialogs_on, move |_, cx| {
             if !has_dll && !dialogs_on {
                 return;
@@ -446,6 +462,23 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         t!("Aç / Kaydet penceresinde kenar çubuğu açık"),
         Some(t!("Kapalıyken kenar çubuğu bir simge şerididir, üstüne gelince açılır. Pencerede kenarını sürükleyerek de değişir.")),
         sw("picker-sidebar", p, !s.picker_sidebar_rail, |s, v| s.picker_sidebar_rail = !v),
+    ));
+    // issue 1022: the dialog used to open on the primary monitor even when the app was on a secondary one
+    out.push(card(
+        p,
+        L::Monitor,
+        t!("Aç / Kaydet penceresinin konumu"),
+        Some(t!("Diğer programların Aç / Kaydet penceresi programın olduğu ekranda açılır; konumu buradan seçilir.")),
+        dropdown(
+            "dialog-placement",
+            p,
+            s.dialog_placement,
+            vec![
+                (DialogPlacement::Center, t!("Ekranın ortası").into()),
+                (DialogPlacement::TopLeft, t!("Sol üst köşe").into()),
+            ],
+            |s, v| s.dialog_placement = v,
+        ),
     ));
     for (i, (app, dir)) in s.dialog_folders.iter().enumerate() {
         let key = app.clone();

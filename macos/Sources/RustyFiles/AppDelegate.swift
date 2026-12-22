@@ -122,6 +122,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if parts.count > 1 { CommandPalette.demoType(parts[1]) }
             }
         }
+        // RF_DEMO_HYPERSEARCH=<text> (development): HyperSearch open, typed into
+        if let text = ProcessInfo.processInfo.environment["RF_DEMO_HYPERSEARCH"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                HyperSearch.show()
+                HyperSearch.demoType(text)
+            }
+        }
         if ProcessInfo.processInfo.environment["RF_DEMO_STATUS"] != nil {
             StatusCenter.demo()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
@@ -145,7 +152,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let wc = openWindow(at: home)
                 wc.openSettings(nil)
                 let page = env.split(separator: ":").dropFirst().first.map(String.init) ?? ""
-                if let p = SettingsPage.allCases.first(where: { "\($0)" == page }) { wc.showSettingsPage(p) }
+                if let p = SettingsPage.allCases.first(where: { "\($0)" == page }) {
+                    wc.showSettingsPage(p)
+                } else if let c = SettingsCategory.allCases.first(where: { "\($0)" == page }) {
+                    wc.list.settingsView?.show(category: c)
+                }
+            } else if env == "downloads" {
+                // RF_START=downloads: HyperDownload's page
+                openWindow(at: BrowserTab.downloadsURL)
             } else if let env, env.hasPrefix("diskusage:") {
                 // RF_START=diskusage:<folder>
                 openWindow(at: BrowserTab.diskUsageURL(URL(fileURLWithPath: String(env.dropFirst("diskusage:".count)))))
@@ -177,7 +191,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let main = self?.controllers.first?.window
             // RF_SNAPSHOT_POPOVER: the popover open over the window instead
             let popover = ProcessInfo.processInfo.environment["RF_SNAPSHOT_POPOVER"] != nil ? NSApp.windows.first { $0.className.contains("Popover") && $0.isVisible } : nil
-            let shown = popover ?? main?.attachedSheet ?? main?.childWindows?.last ?? main
+            // HyperSearch is a window of its own, drawn when it is open
+            let shown = popover ?? HyperSearch.window ?? main?.attachedSheet ?? main?.childWindows?.last ?? main
             guard let view = shown?.contentView?.superview,
                 let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)
             else { exit(1) }

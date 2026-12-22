@@ -83,9 +83,30 @@ pub fn thumbnail(path: &Path, size: u32) -> Option<Bgra> {
     let orientation = found.orientation;
     // (a broken preview must not take the worker down: a decoder's panic is an answer of "none" here)
     std::panic::catch_unwind(move || {
-        let mut img = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).ok()?;
+        use image::ImageDecoder;
+        let mut decoder = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg)).ok()?;
+        // Keep ImageReader::decode's allocation limit when reading the profile separately.
+        let mut limits = image::Limits::default();
+        limits.reserve(decoder.total_bytes()).ok()?;
+        decoder.set_limits(limits).ok()?;
+        let profile = decoder.icc_profile().ok().flatten();
+        let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
         if let Some(o) = image::metadata::Orientation::from_exif(orientation) {
             img.apply_orientation(o);
+        }
+        // A camera's JPEG can have a different profile from its container. Transform only the fitted preview.
+        if let Some(profile) = profile.filter(|p| p.get(16..20) == Some(b"RGB ")) {
+            if img.width().max(img.height()) > size {
+                img = img.resize(size, size, image::imageops::FilterType::Triangle);
+            }
+            if let Some(rgb) = img.as_rgb8() {
+                let (w, h) = rgb.dimensions();
+                if let Some(rgba) = crate::pane_picture::profile_to_srgb(&profile, w, h, rgb.as_raw(), 8)
+                    .and_then(|pixels| image::RgbaImage::from_raw(w, h, pixels))
+                {
+                    return Some(crate::look::decode::bgra_within(rgba, size));
+                }
+            }
         }
         Some(crate::look::decode::bgra_within(img.into_rgba8(), size))
     })
@@ -420,5 +441,31 @@ mod tests {
     fn only_camera_types_are_handled_and_the_switch_turns_it_off() {
         assert!(handles(Path::new("a.JPG")) && handles(Path::new("b.arw")) && handles(Path::new("c.dng")));
         assert!(!handles(Path::new("d.png")) && !handles(Path::new("e.mp4")) && !handles(Path::new("noext")));
+    }
+
+    #[test]
+    fn embedded_jpeg_uses_its_own_profile_and_the_containers_orientation() {
+        use image::{ImageDecoder, ImageEncoder};
+        let png = include_bytes!("../tests/data/linear16.png");
+        let mut decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(png)).unwrap();
+        let linear = decoder.icc_profile().unwrap().unwrap();
+        let img = image::RgbImage::from_pixel(400, 200, image::Rgb([128, 64, 32]));
+        let mut broken = vec![0; 128];
+        broken[16..20].copy_from_slice(b"RGB ");
+        for (profile, expected) in [(linear, [99, 137, 188]), (broken, [32, 64, 128])] {
+            let mut preview = Vec::new();
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut preview, 100);
+            encoder.set_icc_profile(profile).unwrap();
+            encoder.encode_image(&img).unwrap();
+            let mut file = tiff_naming(6, 512, preview.len() as u32);
+            file.resize(512, 0);
+            file.extend_from_slice(&preview);
+            let p = temp("profile.nef", &file);
+            let b = thumbnail(&p, 200).unwrap();
+            assert_eq!((b.width, b.height), (100, 200));
+            assert!(b.data[..3].iter().zip(expected).all(|(v, e)| v.abs_diff(e) <= 5), "{:?}", &b.data[..4]);
+            assert_eq!(b.data[3], 255);
+            let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        }
     }
 }

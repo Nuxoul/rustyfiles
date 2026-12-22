@@ -2,6 +2,7 @@
 //! süreç birbirinin değişikliğini ezmesin diye ayrı). Her değişiklik diskten taze okunur, üzerine
 //! yazılır, kaydedilir.
 
+use crate::t;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{App, Global};
@@ -105,7 +106,8 @@ impl LookSettings {
             s.look_topmost = false;
             s.look_topmost_settled = true;
             if p.exists() {
-                s.save_to(&p);
+                // (a settings file that cannot be written is logged by `save_to`; the settings in memory are right either way)
+                let _ = s.save_to(&p);
             }
         }
         s
@@ -123,23 +125,31 @@ impl LookSettings {
 
     pub fn save(&self) {
         if let Some(p) = path() {
-            self.save_to(&p);
+            let _ = self.save_to(&p);
         }
     }
 
-    /// Yaz-sonra-yeniden-adlandır (yarım dosya kalmaz).
-    pub fn save_to(&self, p: &Path) {
+    /// Yaz-sonra-yeniden-adlandır (yarım dosya kalmaz). A failure is logged with the file and given back (issue 1857: a portable copy
+    /// under Program Files could not write here, and every switch of the page went back without a word).
+    pub fn save_to(&self, p: &Path) -> std::io::Result<()> {
         static LOCK: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
         let mut n = LOCK.lock();
         *n += 1;
-        let Ok(text) = toml::to_string_pretty(self) else { return };
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
+        let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
         let tmp = p.with_extension(format!("toml.{}.{}.tmp", std::process::id(), *n));
-        if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, p).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        let r = (|| {
+            if let Some(dir) = p.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(&tmp, text)?;
+            std::fs::rename(&tmp, p).inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })
+        })();
+        if let Err(e) = &r {
+            log::warn!("directlook settings: cannot write {}: {e}", p.display());
         }
+        r
     }
 }
 
@@ -148,9 +158,16 @@ impl LookSettings {
 pub fn update(cx: &mut App, f: impl FnOnce(&mut LookSettings)) {
     let mut s = LookSettings::load();
     f(&mut s);
-    s.save();
+    let failed = path().and_then(|p| s.save_to(&p).err().map(|e| (p, e)));
     cx.set_global(s);
     cx.refresh_windows();
+    // (the page reads the file again, so a change that was not written seems to do nothing: say why)
+    if let Some((p, e)) = failed {
+        let text = format!("{}\n\n{}: {e}", t!("DirectLook ayarları kaydedilemedi. Taşınabilir sürüm, yazılabilir bir klasörde olmalı (Program Files'ın dışında)."), p.display());
+        if let Some(w) = cx.active_window() {
+            let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("DirectLook"), text, window, cx));
+        }
+    }
 }
 
 /// Bu süreçteki kopya (yoksa diskten okunur).
@@ -181,7 +198,7 @@ mod tests {
         let mut s = LookSettings::default();
         s.look_topmost = false;
         s.look_volume = 0.5;
-        s.save_to(&p);
+        s.save_to(&p).unwrap();
         assert_eq!(LookSettings::load_from(&p), s);
         // eski/eksik/bilinmeyen alanlar: varsayılanla doldurulur, dosya bozuk sayılmaz
         std::fs::write(&p, "look_topmost = false\nbilinmeyen = 3\n").unwrap();

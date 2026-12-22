@@ -524,7 +524,7 @@ impl Workspace {
             if let Some(shift) = new_tab {
                 self.open_tab_as_set(loc, shift, window, cx);
             } else if self.picker.is_none()
-                && (matches!(loc, Location::Home | Location::RecycleBin) || cx.global::<crate::settings::Settings>().reuse_open_folder_tab)
+                && (matches!(loc, Location::Home | Location::RecycleBin) || cx.global::<crate::settings::Settings>().reuse_existing_tab)
                 && let Some((ix, is_right)) = self.tab_showing_match(&loc, true, cx)
             {
                 self.activate_matching_tab(ix, is_right, window, cx);
@@ -539,7 +539,7 @@ impl Workspace {
                 if let Some(shift) = new_tab {
                     self.open_tab_as_set(loc, shift, window, cx);
                 } else if self.picker.is_none()
-                    && cx.global::<crate::settings::Settings>().reuse_open_folder_tab
+                    && cx.global::<crate::settings::Settings>().reuse_existing_tab
                     && let Some((ix, is_right)) = self.tab_showing_match(&loc, true, cx)
                 {
                     self.activate_matching_tab(ix, is_right, window, cx);

@@ -27,11 +27,16 @@ pub(super) fn open_compose_window(peer_id: String, peer_name: String, cx: &mut A
         window_background: WindowBackgroundAppearance::Opaque,
         ..Default::default()
     };
-    let _ = cx.open_window(opts, move |window, cx| {
-        let hwnd = crate::look::window::hwnd_of(window);
-        rf_win::window::set_dark_mode(hwnd, Palette::for_window(window).dark);
+    let opened = cx.open_window(opts, move |window, cx| {
+        crate::theme::style_popup(window, cx, Palette::for_window(window).dark, false);
         cx.new(|cx| ComposeView::new(peer_id, peer_name, window, cx))
     });
+    cx.spawn(async move |_| {
+        if let Err(e) = opened.await {
+            log::warn!("ferry: compose window: {e:#}");
+        }
+    })
+    .detach();
 }
 
 struct ComposeView {

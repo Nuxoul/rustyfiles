@@ -896,7 +896,7 @@ fn on_drag_over_app(ws: &mut Workspace, app_key: &str, hwnd: isize, over: bool, 
     }
 
     // Signal to the OLE drag source that dropping onto a running app is accepted.
-    gpui_windows::dnd_hint::set(gpui_windows::dnd_hint::COPY);
+    gpui_platform_windows::dnd_hint::set(gpui_platform_windows::dnd_hint::COPY);
 
     let mode = cx.global::<Settings>().titlebar_apps_drop;
     if mode == TitlebarAppsDrop::DropOpenOnly || hwnd == 0 {

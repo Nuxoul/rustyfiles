@@ -7,6 +7,10 @@
 
 use crate::settings_nav::Sub;
 
+/// The start-at-sign-in switch's title, as `settings_view` draws it on this system.
+const START_WITH_SYSTEM: &str =
+    if cfg!(target_os = "linux") { "Oturum açıldığında rustyfiles'ı aç" } else { "Windows başladığında rustyfiles'ı aç" };
+
 /// The related settings of a sub-page: (the sub-page it is on, its title).
 pub fn related(sub: Sub) -> &'static [(Sub, &'static str)] {
     match sub {
@@ -18,7 +22,7 @@ pub fn related(sub: Sub) -> &'static [(Sub, &'static str)] {
         Sub::FilesSizes => &[(Sub::FileSearch, "Hızlı arama dizini")],
         Sub::AppearanceWindow => &[(Sub::DockGeneral, "Düz arka plan")],
         Sub::DockGeneral => &[(Sub::Desktop, "Masaüstü simgelerini göster")],
-        Sub::Integration => &[(Sub::GeneralStartup, "Windows başladığında rustyfiles'ı aç")],
+        Sub::Integration => &[(Sub::GeneralStartup, START_WITH_SYSTEM)],
         Sub::Tabs => &[(Sub::TwinPane, "Yeni sekmeleri çift bölmeyle aç")],
         Sub::TwinPane => &[(Sub::Tabs, "Yeni sekme şunu açar")],
         _ => &[],
@@ -40,19 +44,24 @@ mod tests {
             return Some(Sub::Desktop);
         }
         let src = include_str!("settings_view.rs");
+        let integration = include_str!("integration_page.rs");
         let names: Vec<(String, Sub)> = SUBS.iter().map(|i| (format!("{:?}", i.sub), i.sub)).collect();
         let by_name = |n: &str| names.iter().find(|(s, _)| s == n).map(|x| x.1);
-        for (func, home) in [
-            ("general", Sub::GeneralLanguage),
-            ("files", Sub::FilesView),
-            ("advanced", Sub::GeneralBackup),
-            ("look", Sub::LookWindow),
-            ("layout", Sub::FilesLayout),
-            ("quick_search_cards", Sub::HyperSearch),
+        for (file_src, func, home) in [
+            (src, "general", Sub::GeneralLanguage),
+            (integration, "page", Sub::GeneralStartup),
+            (src, "files", Sub::FilesView),
+            (src, "advanced", Sub::GeneralBackup),
+            (src, "look", Sub::LookWindow),
+            (src, "layout", Sub::FilesLayout),
+            (src, "quick_search_cards", Sub::HyperSearch),
         ] {
-            let start = src.find(&format!("\nfn {func}(")).unwrap_or_else(|| panic!("fn {func}"));
-            let end = src[start + 1..].find("\nfn ").map_or(src.len(), |e| start + 1 + e);
-            let body = &src[start..end];
+            let start = file_src
+                .find(&format!("\nfn {func}("))
+                .or_else(|| file_src.find(&format!("\npub(crate) fn {func}(")))
+                .unwrap_or_else(|| panic!("fn {func}"));
+            let end = file_src[start + 1..].find("\nfn ").map_or(file_src.len(), |e| start + 1 + e);
+            let body = &file_src[start..end];
             let Some(at) = body.find(&format!("t!(\"{title}\")")) else { continue };
             let before = &body[..at];
             let mark = ["part_at(", "note_as("].iter().filter_map(|m| before.rfind(m)).max();

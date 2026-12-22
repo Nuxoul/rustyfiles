@@ -6,7 +6,7 @@ import AppKit
 /// background of its own: the window's glass shows.
 @MainActor
 final class SidebarView: FlippedView {
-    enum Kind { case home, place, pinned, cloud, drive, tag, tree, trash, settings, header }
+    enum Kind { case home, place, pinned, cloud, drive, tag, tree, downloads, trash, settings, header }
 
     struct Item {
         let kind: Kind
@@ -181,7 +181,7 @@ final class SidebarView: FlippedView {
     }
 
     @objc private func settingsChanged(_ note: Notification) {
-        if ["sidebarSectionOrder", "sidebarHidden", "sidebarFolded", "sidebarTree", "tagList", "hiddenPlaces", "sidebarDriveSpace", "compactSidebar", "sidebarTextPercent"].contains(AppSettings.changedKey(note)) { reload() }
+        if ["addons", "sidebarSectionOrder", "sidebarHidden", "sidebarFolded", "sidebarTree", "tagList", "hiddenPlaces", "sidebarDriveSpace", "compactSidebar", "sidebarTextPercent"].contains(AppSettings.changedKey(note)) { reload() }
     }
 
     @available(*, unavailable)
@@ -269,6 +269,10 @@ final class SidebarView: FlippedView {
             }
         }
         defer { needsLayout = true }
+        // HyperDownload's page, once the add-on is installed (above Trash, as on Windows)
+        if HyperDownload.isInstalled {
+            items.append(Item(kind: .downloads, title: "HyperDownload", icon: "download", url: BrowserTab.downloadsURL))
+        }
         items.append(Item(kind: .trash, title: String(localized: "Trash"), icon: "trash", url: fm.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")))
         list.items = items
         needsLayout = true
@@ -314,7 +318,18 @@ final class SidebarView: FlippedView {
     func clicked(_ item: Item) { onSelect?(item) }
 
     /// File URLs compared in their standard form; other places (Settings) as they are.
-    static func norm(_ u: URL) -> URL { u.isFileURL ? u.standardizedFileURL : u }
+    /// Standardizing stats the path on disk, so each call on a network share is a
+    /// network round trip — and layout/draw ask every pass (issue 3390: the window
+    /// sat in layout waiting on stat()). A path's standard form does not change
+    /// while the app runs, so remember it.
+    private static var normCache: [String: URL] = [:]
+    static func norm(_ u: URL) -> URL {
+        guard u.isFileURL else { return u }
+        if let cached = normCache[u.path] { return cached }
+        let standardized = u.standardizedFileURL
+        normCache[u.path] = standardized
+        return standardized
+    }
 }
 
 /// One column of sidebar items (`px_2`, `py_1`, `gap_0p5`).
@@ -479,7 +494,10 @@ final class SidebarListView: HoverView {
             DispatchQueue.global(qos: .userInitiated).async {
                 let pairs = (try? FileOps.trash(urls)) ?? []
                 DispatchQueue.main.async {
-                    MainActor.assumeIsolated { FileUndo.shared.record(.moves(pairs), title: String(localized: "Move to Trash")) }
+                    MainActor.assumeIsolated {
+                        FileUndo.shared.record(.moves(pairs), title: String(localized: "Move to Trash"))
+                        FileOps.notifyChanged(pairs.flatMap { [$0.from.deletingLastPathComponent(), $0.to.deletingLastPathComponent()] })
+                    }
                 }
             }
             return true
@@ -544,7 +562,8 @@ final class SidebarListView: HoverView {
             } else if isSelected && !p.dark {
                 Draw.roundedRect(r, radius: 14, fill: p.tabActive.withAlphaComponent(0.60))
             } else if !isSelected && hot == i {
-                Draw.roundedRect(r, radius: Metrics.radiusSmall, fill: p.hover)
+                // The hover has the corners of the selection it would become: the glass lens's 14, else 6.
+                Draw.roundedRect(r, radius: hasLens && AppSettings.isGlass ? 14 : Metrics.radiusSmall, fill: p.hover)
             }
             // px_2, icon 16, gap_2, text_sm
             let iconColor: NSColor = (item.kind == .home || item.kind == .place || item.kind == .pinned || item.kind == .cloud) ? p.accent : p.textSecondary

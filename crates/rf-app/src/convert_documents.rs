@@ -28,7 +28,7 @@ pub fn all_pdf(items: &[PathBuf]) -> bool {
 pub const PAGE_FORMATS: [PictureFormat; 2] = [PictureFormat::Png, PictureFormat::Jpeg];
 
 /// The dots an inch the options dialog offers for PDF pages (150 is the usual).
-const DPIS: [u32; 5] = [72, 96, 150, 200, 300];
+const DPIS: [u32; 6] = [72, 96, 150, 200, 300, 600];
 const QUALITIES: [u8; 6] = [60, 75, 85, 90, 95, 100];
 
 /// The name of a job's files as the card shows it: the first and how many more.
@@ -191,6 +191,8 @@ pub fn pdf_pages_options_dialog(items: Vec<PathBuf>, format: PictureFormat, wind
     use crate::prompt::{Button, Choice, Kind};
     let dpi = std::rc::Rc::new(std::cell::Cell::new(2usize));
     let quality = std::rc::Rc::new(std::cell::Cell::new(3usize));
+    let key = format!("pdfpages:{}", format.label());
+    let (check, keep, reset) = crate::convert_defaults::prepare(cx, &key, &[&dpi, &quality]);
     let mut choices = vec![Choice { label: t!("Çözünürlük").into(), options: DPIS.iter().map(|d| SharedString::from(format!("{d} dpi"))).collect(), selected: dpi.clone() }];
     if format.lossy() {
         choices.push(Choice { label: t!("Kalite").into(), options: QUALITIES.iter().map(|q| SharedString::from(q.to_string())).collect(), selected: quality.clone() });
@@ -198,28 +200,51 @@ pub fn pdf_pages_options_dialog(items: Vec<PathBuf>, format: PictureFormat, wind
     let title = t!("{format} biçimine dönüştür").replace("{format}", format.label());
     let message = format!("{}: {}", t!("Seçili"), crate::i18n::items(items.len()));
     let go = Button::new(t!("Dönüştür"), Kind::Primary, move |_, _, cx| {
-        let options = PictureOptions { quality: QUALITIES.get(quality.get()).copied().unwrap_or(90), ..Default::default() };
-        convert_pdf_pages(cx, items.clone(), format, options, DPIS.get(dpi.get()).copied().unwrap_or(150));
+        if keep.get() {
+            crate::convert_defaults::save(cx, &key, &[&dpi, &quality]);
+        }
+        let (options, dpi) = pdf_pages_rows(dpi.get(), quality.get());
+        convert_pdf_pages(cx, items.clone(), format, options, dpi);
         Ok(())
     });
     let cancel = Button::new(t!("İptal"), Kind::Normal, |_, _, _| Ok(()));
-    crate::prompt::show_with(title, Some(message), None, choices, vec![go, cancel], window, cx);
+    crate::prompt::show_with_checks(title, Some(message), choices, vec![check], vec![go, cancel], reset, window, cx);
+}
+
+/// The PDF pages dialog's rows as options and a resolution.
+fn pdf_pages_rows(dpi: usize, quality: usize) -> (PictureOptions, u32) {
+    (PictureOptions { quality: QUALITIES.get(quality).copied().unwrap_or(90), ..Default::default() }, DPIS.get(dpi).copied().unwrap_or(150))
+}
+
+/// What a plain click on a PDF's page format uses: the kept rows of its dialog, else 150 dpi and the usual quality.
+pub fn pdf_pages_defaults(cx: &App, format: PictureFormat) -> (PictureOptions, u32) {
+    crate::convert_defaults::rows(cx, &format!("pdfpages:{}", format.label()), 2).map_or((PictureOptions::default(), 150), |v| pdf_pages_rows(v[0], v[1]))
+}
+
+/// What a plain click on the pictures' PDF row uses: the kept quality of its dialog, else the usual.
+pub fn pictures_pdf_defaults(cx: &App) -> PictureOptions {
+    crate::convert_defaults::rows(cx, "picturespdf", 1)
+        .map_or_else(PictureOptions::default, |v| PictureOptions { quality: QUALITIES.get(v[0]).copied().unwrap_or(90), ..Default::default() })
 }
 
 /// Shift+click on a picture selection's PDF row: the quality the photographs are kept at.
 pub fn pictures_pdf_options_dialog(items: Vec<PathBuf>, one_file: bool, window: &mut Window, cx: &mut App) {
     use crate::prompt::{Button, Choice, Kind};
     let quality = std::rc::Rc::new(std::cell::Cell::new(3usize));
+    let (check, keep, reset) = crate::convert_defaults::prepare(cx, "picturespdf", &[&quality]);
     let choices = vec![Choice { label: t!("Kalite").into(), options: QUALITIES.iter().map(|q| SharedString::from(q.to_string())).collect(), selected: quality.clone() }];
     let title = t!("{format} biçimine dönüştür").replace("{format}", "PDF");
     let message = format!("{}: {}", t!("Seçili"), crate::i18n::items(items.len()));
     let go = Button::new(t!("Dönüştür"), Kind::Primary, move |_, _, cx| {
+        if keep.get() {
+            crate::convert_defaults::save(cx, "picturespdf", &[&quality]);
+        }
         let options = PictureOptions { quality: QUALITIES.get(quality.get()).copied().unwrap_or(90), ..Default::default() };
         convert_pictures_to_pdf(cx, items.clone(), options, one_file);
         Ok(())
     });
     let cancel = Button::new(t!("İptal"), Kind::Normal, |_, _, _| Ok(()));
-    crate::prompt::show_with(title, Some(message), None, choices, vec![go, cancel], window, cx);
+    crate::prompt::show_with_checks(title, Some(message), choices, vec![check], vec![go, cancel], reset, window, cx);
 }
 
 #[cfg(test)]
@@ -233,9 +258,9 @@ mod tests {
     #[test]
     fn the_menu_gets_the_targets_that_make_sense() {
         assert_eq!(doc_targets(&[p("a.md"), p("b.txt")]), [DocFormat::Pdf, DocFormat::Docx]);
-        assert_eq!(doc_targets(&[p("a.DOCX")]), [DocFormat::Txt, DocFormat::Md, DocFormat::Html]);
-        assert_eq!(doc_targets(&[p("a.epub"), p("b.odt")]), [DocFormat::Txt, DocFormat::Md, DocFormat::Html]);
-        assert!(doc_targets(&[p("a.md"), p("b.docx")]).is_empty());
+        assert_eq!(doc_targets(&[p("a.DOCX")]), [DocFormat::Pdf, DocFormat::Txt, DocFormat::Md, DocFormat::Html]);
+        assert_eq!(doc_targets(&[p("a.epub"), p("b.odt")]), [DocFormat::Pdf, DocFormat::Txt, DocFormat::Md, DocFormat::Html]);
+        assert_eq!(doc_targets(&[p("a.md"), p("b.docx")]), [DocFormat::Pdf], "the one thing both can become");
         assert!(doc_targets(&[p("a.png")]).is_empty());
         assert!(doc_targets(&[]).is_empty());
         assert!(all_pdf(&[p("a.pdf"), p("B.PDF")]));

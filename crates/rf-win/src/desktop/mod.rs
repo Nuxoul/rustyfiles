@@ -17,6 +17,7 @@
 //! | `cover` | cover mode (F4): turns a window into one of the desktop's per-monitor cover windows and keeps it directly above Explorer's desktop (writes nothing of Explorer's; moves only our own windows) | styles, a fake-free read of the z-order; the rules are in `rf_core::desktop::cover` |
 //! | `bare` | the cover windows when Explorer's desktop leaves and comes back: placed again at once (moves only our own windows) | a fake z-order |
 //! | `showdesktop` | Show Desktop / Minimize All carried out over a trait | a fake desktop |
+//! | `wallhost` | opt-in shell-mode `Progman` / `WorkerW` host for live wallpaper apps (no `SetShellWindow`, off by default) | build layout, z-order and guard rules |
 //!
 //! Every shell call that is not a plain file call goes through [`crate::sta::call`] (workers that call the shell themselves hang it:
 //! see the comment there). Every function may block; none belongs on the UI thread.
@@ -25,15 +26,18 @@ pub mod bare;
 pub mod binwatch;
 pub mod cornerpatch;
 pub mod cover;
+pub mod explorer_icons;
 pub mod import;
 pub mod items;
 pub mod monitors;
 pub mod regnotify;
 pub mod registry;
 pub mod render;
+pub mod shared_delete;
 pub mod showdesktop;
 pub mod themewall;
 pub mod wallcache;
+pub mod wallhost;
 pub mod wallpaper;
 pub mod wallwatch;
 

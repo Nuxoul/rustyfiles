@@ -981,6 +981,32 @@ pub(crate) fn rank_addrs(peer_addrs: &[IpAddr], local_v4s: &[(Ipv4Addr, Ipv4Addr
     chosen.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
 }
 
+/// The addresses of a device this endpoint can reach, IPv4 first (used by upstream addr_tests).
+#[cfg(test)]
+fn usable_addrs(addrs: &[IpAddr], port: u16, endpoint_v6: bool) -> Vec<SocketAddr> {
+    let mut addrs: Vec<IpAddr> = addrs.iter().copied().filter(|a| endpoint_v6 || a.is_ipv4()).collect();
+    addrs.sort_by_key(|a| a.is_ipv6());
+    addrs.into_iter().map(|a| SocketAddr::new(a, port)).collect()
+}
+
+#[cfg(test)]
+mod addr_tests {
+    use super::usable_addrs;
+    use std::net::{IpAddr, SocketAddr};
+
+    #[test]
+    fn an_ipv4_endpoint_is_given_ipv4_addresses_only() {
+        let v6: IpAddr = "2a02:ff0:2a10:6bc:4816:8fd:ee8f:95a7".parse().unwrap();
+        let v4: IpAddr = "192.168.1.20".parse().unwrap();
+        // a Mac's first announcement, its IPv6 address alone: nothing to try yet
+        assert!(usable_addrs(&[v6], 55771, false).is_empty());
+        // the IPv4 address once it came
+        assert_eq!(usable_addrs(&[v6, v4], 55771, false), vec![SocketAddr::new(v4, 55771)]);
+        // a dual-stack endpoint keeps both, IPv4 first
+        assert_eq!(usable_addrs(&[v6, v4], 1, true), vec![SocketAddr::new(v4, 1), SocketAddr::new(v6, 1)]);
+    }
+}
+
 #[cfg(test)]
 mod crossing_tests {
     use super::{crossing_winner, rank_addrs};

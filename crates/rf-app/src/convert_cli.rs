@@ -4,12 +4,15 @@
 //! caller reads (`state_api::write_out`), and exits 0 when every file was converted, 1 when some were not, 2 for a command it cannot
 //! read (with the usage).
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+use anyhow::{Context, ensure};
 use rf_convert::{AudioFormat, AudioOptions, DocFormat, Metadata, PictureFormat, PictureOptions, TableFormat, TableOptions, TextFormat, VideoOptions, VideoQuality, VideoTarget};
 
 pub const ARG: &str = "convert";
+pub const HEIF_WORKER_ARG: &str = "--heif-worker";
 
 /// What the files are to become: a picture format, or a text one (plain text, Markdown, HTML).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -19,7 +22,7 @@ pub enum Target {
     /// A table or data format (csv, tsv, xlsx, ods, json). `md` and `html` are text formats here; for a table file they mean a table.
     Table(TableFormat),
     Audio(AudioFormat),
-    /// One of the video words (`mp4`, `hevc`). For a video file `m4a`, `mp3` and `wav` (the audio words) mean its sound, and `png`,
+    /// One of the video words (`mp4`, `hevc`, `av1`). For a video file `m4a`, `mp3` and `wav` (the audio words) mean its sound, and `png`,
     /// `jpg` and `gif` one frame of it (the first, or `--at`) and an animation: see [`video_target`].
     Video(VideoTarget),
     /// A document of the document family (`--to pdf` or `--to docx`).
@@ -46,8 +49,8 @@ pub struct Job {
     pub dpi: u32,
 }
 
-const USAGE: &str = "usage: rustyfiles convert <files...> --to <png|jpg|webp|avif|jxl|bmp|tif|gif|ico|qoi|md|html|txt|csv|tsv|xlsx|ods|json|mp3|m4a|flac|wav|mp4|hevc|pdf|docx> [--quality 1-100] [--max <pixels>] [--metadata remove|keep|nolocation] [--first-frame] [--semicolon] [--compact] [--separate] [--dpi <n>]
-   video: --to <mp4|hevc|m4a|mp3|wav|gif|png|jpg> [--res <1080|720|480>] [--fps <1-30>] [--at <seconds>]
+const USAGE: &str = "usage: rustyfiles convert <files...> --to <png|jpg|webp|avif|jxl|bmp|tif|gif|ico|qoi|md|html|txt|csv|tsv|xlsx|ods|json|mp3|m4a|flac|wav|mp4|hevc|av1|pdf|docx> [--quality 1-100] [--max <pixels>] [--metadata remove|keep|nolocation] [--first-frame] [--semicolon] [--compact] [--separate] [--dpi <n>]
+   video: --to <mp4|hevc|av1|m4a|mp3|wav|gif|png|jpg> [--res <1080|720|480>] [--fps <1-30>] [--at <seconds>]
    audio: --to <mp3|m4a|flac|wav> [--bitrate <kbps>] [--rate <Hz>] [--channels 1|2] [--bits 16|24] [--no-tags]";
 
 /// Reads the words after `convert`. A format is named by its extension (`png`, `jpg`, `jpeg`, `tiff`, `jxl`…), in any case.
@@ -168,6 +171,72 @@ pub fn run(args: &[String]) -> i32 {
     i32::from(failed > 0)
 }
 
+fn is_heif(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("heic") || ext.eq_ignore_ascii_case("heif"))
+}
+
+/// Windows' HEIF codec can report an apartment conflict while copying pixels in the GUI process.
+/// Run these files in the windowless converter process, where Windows can set up its codec.
+pub fn menu_picture(source: &Path, format: PictureFormat, options: &PictureOptions) -> anyhow::Result<PathBuf> {
+    if !is_heif(source) {
+        return rf_win::convert::picture(source, format, options);
+    }
+
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    #[cfg(windows)]
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.arg(HEIF_WORKER_ARG)
+        .arg(source)
+        .arg(format.ext())
+        .arg(serde_json::to_string(options)?)
+        .stdin(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW.0);
+    let output = cmd.output().context("starting the HEIF converter")?;
+    let reply = String::from_utf8_lossy(&output.stdout);
+    let reply = reply.trim_end_matches(['\r', '\n']);
+    if !output.status.success() {
+        ensure!(!reply.is_empty(), "the HEIF converter stopped ({})", output.status);
+        anyhow::bail!("{reply}");
+    }
+    let name = Path::new(reply);
+    ensure!(name.file_name() == Some(name.as_os_str()), "the HEIF converter returned an invalid file name");
+    Ok(source.parent().context("the source has no folder")?.join(name))
+}
+
+fn heif_job(args: &[OsString]) -> anyhow::Result<(PathBuf, PictureFormat, PictureOptions)> {
+    let [source, format, options] = args else { anyhow::bail!("the HEIF converter was started wrongly") };
+    let source = PathBuf::from(source);
+    ensure!(is_heif(&source), "the HEIF converter was not given a HEIF file");
+    let format = format.to_str().and_then(PictureFormat::of_ext).context("unknown picture format")?;
+    let options = serde_json::from_str(options.to_str().context("invalid picture options")?)?;
+    Ok((source, format, options))
+}
+
+/// The helper returns the new file's name on success or the conversion error on failure.
+pub fn run_heif_worker(args: &[OsString]) -> i32 {
+    let result = heif_job(args).and_then(|(source, format, options)| {
+        rf_win::convert::pictures(&[source], format, &options, &AtomicBool::new(false), &|_, _, _| {})
+            .pop()
+            .context("the picture conversion did not run")?
+            .result
+    });
+    match result {
+        Ok(path) => {
+            crate::state_api::write_out(&path.file_name().unwrap_or_default().to_string_lossy());
+            0
+        }
+        Err(e) => {
+            crate::state_api::write_out(&format!("{e:#}"));
+            1
+        }
+    }
+}
+
 /// One line the command prints for a file: "source -> new" (with what could not be kept in brackets), or "source: why".
 fn done_line(source: &Path, new: &[PathBuf], notes: &[String]) -> (bool, String) {
     let made = new.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
@@ -203,7 +272,7 @@ fn convert_all(job: &Job, files: &[PathBuf]) -> Vec<(bool, String)> {
         }
         None => {
             for f in &videos {
-                lines.push(failed_line(f, &anyhow::anyhow!("a video turns into mp4, hevc, m4a, mp3, wav, gif, png or jpg")));
+                lines.push(failed_line(f, &anyhow::anyhow!("a video turns into mp4, hevc, av1, m4a, mp3, wav, gif, png or jpg")));
             }
         }
     }
@@ -336,6 +405,22 @@ mod tests {
     }
 
     #[test]
+    fn the_heif_worker_keeps_the_source_and_picture_options() {
+        let source = PathBuf::from(r"C:\pictures\photo fête.HEIF");
+        let options = rf_convert::PictureOptions {
+            quality: 75,
+            max_side: Some(1920),
+            background: [45, 28, 12],
+            metadata: Metadata::KeepWithoutLocation,
+            first_frame_only: true,
+        };
+        let mut args = [source.clone().into_os_string(), "webp".into(), serde_json::to_string(&options).unwrap().into()];
+        assert_eq!(super::heif_job(&args).unwrap(), (source, PictureFormat::Webp, options));
+        args[0] = "photo.png".into();
+        assert!(super::heif_job(&args).is_err());
+    }
+
+    #[test]
     fn a_command_line_is_read_and_a_wrong_one_is_said() {
         assert_eq!(
             parse(&words("a.png b.heic --to JPG --quality 80 --max 1920")),
@@ -368,6 +453,7 @@ mod tests {
         assert!(parse(&words("a.jpg --to png --metadata maybe")).is_err());
         let v = parse(&words("clip.mkv --to hevc --res 720p --fps 15 --at 2.5 --quality 30")).unwrap();
         assert_eq!(v.format, Target::Video(VideoTarget::Mp4Hevc));
+        assert_eq!(parse(&words("clip.mkv --to av1")).unwrap().format, Target::Video(VideoTarget::Mp4Av1));
         assert_eq!((v.video.short_side, v.video.fps, v.video.at_secs, v.video.quality), (Some(720), 15, 2.5, VideoQuality::Low));
         assert!(parse(&words("a.mp4 --to mp4 --fps 99")).is_err());
         assert!(parse(&words("a.mp4 --to mp4 --at -1")).is_err());

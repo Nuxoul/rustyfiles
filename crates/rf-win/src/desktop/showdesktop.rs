@@ -92,6 +92,25 @@ impl<O: WindowOps> Driver<O> {
     }
 }
 
+/// Whether Explorer's taskbar window is there (Explorer runs as the shell, its taskbar maybe hidden by the dock).
+pub fn explorer_running() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+    use windows::core::w;
+    unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.is_ok_and(|h| !h.0.is_null())
+}
+
+/// Explorer's own Show Desktop (what Win+D does there): every program goes, including those with no minimize box, whose window the
+/// desktop is put above. Done again, it brings them back. Only with Explorer as the shell; call from a thread of its own (COM).
+pub fn explorer_toggle_desktop() -> windows::core::Result<()> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
+    use windows::Win32::UI::Shell::{IShellDispatch4, Shell};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let shell: IShellDispatch4 = CoCreateInstance(&Shell, None, CLSCTX_INPROC_SERVER)?;
+        shell.ToggleDesktop()
+    }
+}
+
 /// The real system. COMPILED, NEVER RUN: it would minimize and restore the user's windows.
 pub struct SystemOps;
 
@@ -127,6 +146,8 @@ impl WindowOps for SystemOps {
                     minimized: unsafe { IsIconic(w) }.as_bool(),
                     ours: pid == own_pid || super::cover::is_cover(h),
                     shell: crate::dock::fullscreen::is_shell_class(&class),
+                    // (the same measure as the Dock's running apps and Alt+Tab use, see `switcher::rules::is_speck`)
+                    speck: crate::window::rect(h).is_some_and(|(r, _)| crate::switcher::rules::is_speck(r[2] - r[0], r[3] - r[1])),
                 }
             })
             .collect()
@@ -207,7 +228,7 @@ mod tests {
 
     impl Fake {
         fn new(handles: &[Hwnd]) -> Fake {
-            let z = handles.iter().map(|&h| Win { hwnd: h, visible: true, cloaked: false, tool_window: false, minimizable: true, minimized: false, ours: false, shell: false }).collect();
+            let z = handles.iter().map(|&h| Win { hwnd: h, visible: true, cloaked: false, tool_window: false, minimizable: true, minimized: false, ours: false, shell: false, speck: false }).collect();
             Fake { z: RefCell::new(z), log: RefCell::new(Vec::new()) }
         }
         fn set(&self, h: Hwnd, f: impl FnOnce(&mut Win)) {

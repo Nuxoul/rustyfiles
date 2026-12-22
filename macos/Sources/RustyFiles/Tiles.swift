@@ -47,31 +47,40 @@ final class ThumbnailCache {
     private var keys: Set<String> = []
     private var pending: [String: [(NSImage) -> Void]] = [:]
 
-    func cached(_ path: String) -> NSImage? { images.object(forKey: path as NSString) }
+    /// What a picture is kept under: the path with the size and modification time the listing
+    /// has, so a file replaced in place (Finder's Replace) is pictured again and not shown with
+    /// its old picture until the folder is left (issue 1976). Starts with the path, which
+    /// `forget(under:)` relies on. A replacement with the same size and time keeps the old one.
+    nonisolated static func key(_ path: String, size: UInt64, modifiedMs: Int64) -> String {
+        "\(path)\u{0}\(size)\u{0}\(modifiedMs)"
+    }
 
-    /// Calls `done` with the thumbnail when there is one (not at all when there is none).
-    func request(_ path: String, scale: CGFloat, done: @escaping (NSImage) -> Void) {
-        if let image = cached(path) { return done(image) }
-        guard !failed.contains(path) else { return }
-        if pending[path] != nil {
-            pending[path]?.append(done)
+    func cached(_ key: String) -> NSImage? { images.object(forKey: key as NSString) }
+
+    /// Calls `done` with the thumbnail of the file at `path` when there is one (not at all when
+    /// there is none). `key` comes from `key(_:size:modifiedMs:)`.
+    func request(_ path: String, key: String, scale: CGFloat, done: @escaping (NSImage) -> Void) {
+        if let image = cached(key) { return done(image) }
+        guard !failed.contains(key) else { return }
+        if pending[key] != nil {
+            pending[key]?.append(done)
             return
         }
-        pending[path] = [done]
+        pending[key] = [done]
         let side = TileMetrics.visual
         let request = QLThumbnailGenerator.Request(
             fileAt: URL(fileURLWithPath: path), size: CGSize(width: side, height: side), scale: scale, representationTypes: .thumbnail)
         QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { rep, _ in
             let cg = rep?.cgImage
             Task { @MainActor in
-                let waiting = ThumbnailCache.shared.pending.removeValue(forKey: path) ?? []
+                let waiting = ThumbnailCache.shared.pending.removeValue(forKey: key) ?? []
                 guard let cg else {
-                    ThumbnailCache.shared.failed.insert(path)
+                    ThumbnailCache.shared.failed.insert(key)
                     return
                 }
                 let image = NSImage(cgImage: cg, size: NSSize(width: CGFloat(cg.width) / scale, height: CGFloat(cg.height) / scale))
-                ThumbnailCache.shared.images.setObject(image, forKey: path as NSString, cost: cg.bytesPerRow * cg.height)
-                ThumbnailCache.shared.keys.insert(path)
+                ThumbnailCache.shared.images.setObject(image, forKey: key as NSString, cost: cg.bytesPerRow * cg.height)
+                ThumbnailCache.shared.keys.insert(key)
                 waiting.forEach { $0(image) }
             }
         }
@@ -236,6 +245,9 @@ final class TileView: HoverView, NSViewToolTipOwner {
 final class TileItem: NSCollectionViewItem {
     static let id = NSUserInterfaceItemIdentifier("tile")
     var path = ""
+    /// The thumbnail asked for (`ThumbnailCache.key`): an answer for an older version of the
+    /// file, arriving late, is not put over the newer one (issue 1976).
+    var thumbKey = ""
 
     var tile: TileView { view as! TileView }
 
@@ -291,7 +303,27 @@ final class TileCollectionView: NSCollectionView, NSServicesMenuRequestor {
         }
     }
     override func scrollWheel(with event: NSEvent) {
-        if list?.commandScrolled(event) != true { super.scrollWheel(with: event) }
+        if list?.commandScrolled(event) == true { return }
+        super.scrollWheel(with: list?.listByColumns == true ? Self.sideways(event) : event)
+    }
+
+    /// The List fills column by column and only moves sideways, so a mouse wheel turned up or
+    /// down moves it left or right, as Explorer's List does (issue 3287). A trackpad already
+    /// scrolls sideways by itself and is left alone.
+    static func sideways(_ event: NSEvent) -> NSEvent {
+        guard !event.hasPreciseScrollingDeltas, event.scrollingDeltaX == 0, event.scrollingDeltaY != 0,
+              let cg = event.cgEvent?.copy() else { return event }
+        let pairs: [(CGEventField, CGEventField)] = [
+            (.scrollWheelEventDeltaAxis1, .scrollWheelEventDeltaAxis2),
+            (.scrollWheelEventPointDeltaAxis1, .scrollWheelEventPointDeltaAxis2),
+        ]
+        for (v, h) in pairs {
+            cg.setIntegerValueField(h, value: cg.getIntegerValueField(v))
+            cg.setIntegerValueField(v, value: 0)
+        }
+        cg.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: cg.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1))
+        cg.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: 0)
+        return NSEvent(cgEvent: cg) ?? event
     }
 
     override func becomeFirstResponder() -> Bool {

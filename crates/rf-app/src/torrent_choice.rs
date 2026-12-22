@@ -196,6 +196,7 @@ pub fn open(name: String, files: Vec<(String, u64)>, suggested: Vec<usize>, repl
     if is_open(window, cx) {
         close(window, cx);
     }
+    crate::hover_tip::dismiss(cx);
     let restore = window.focused(cx);
     let view = cx.new(|cx| ChoiceView { tree: Tree::new(&files, &suggested), name: name.into(), reply: Some(reply), error: None, scroll: UniformListScrollHandle::new(), focus: cx.focus_handle() });
     let focus = view.read(cx).focus.clone();
@@ -347,8 +348,10 @@ impl Render for ChoiceView {
                 .rounded(theme::RADIUS_SM)
                 .text_sm()
                 .cursor_pointer()
-                .when(primary, |d| d.bg(p.accent).text_color(p.accent_text))
+                .when(primary, |d| d.bg(p.accent).text_color(p.accent_text).border_2().border_color(transparent_black()))
                 .when(!primary, |d| d.bg(p.hover))
+                .when(primary, |d| d.hover(|s| p.dialog_primary_hover(s)).active(|s| s.bg(p.dialog_colored_button(p.accent, true))))
+                .when(!primary, |d| d.hover(|s| s.bg(p.dialog_button_hover())).active(|s| s.bg(p.dialog_button_pressed())))
                 .child(label)
         };
         div()

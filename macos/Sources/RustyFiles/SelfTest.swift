@@ -157,6 +157,57 @@ enum SelfTest {
         check(GitRepo.repoRoot(repo.appendingPathComponent("src/deep"))?.standardizedFileURL.path == repo.standardizedFileURL.path,
               "a folder in a repository finds its root")
 
+        // 0-. Settings in categories (as on Windows since 2026-12-07): every setting the long pages
+        // had is on exactly one sub-page, none twice, none lost; each category has a sub-page
+        do {
+            let before = SettingsContent.everyRow().compactMap(\.title).sorted()
+            let after = SettingsPage.allCases.flatMap { SettingsContent.rows($0).compactMap(\.title) }.sorted()
+            if before != after {
+                let diff = Set(before + after).filter { t in before.filter { $0 == t }.count != after.filter { $0 == t }.count }
+                print("settings not on exactly one sub-page: \(diff.sorted())")
+            }
+            check(before == after, "every setting is on exactly one sub-page of Settings")
+            check(SettingsCategory.allCases.allSatisfy { !$0.pages.isEmpty }, "every Settings category has a sub-page")
+        }
+
+        // 0a. browsing a repository someone else made runs nothing its own settings name (a private
+        // security report): its file monitor and its filters are programs git would start by itself
+        if FileManager.default.isExecutableFile(atPath: AppSettings.gitProgram) {
+            let evil = root.appendingPathComponent("evil-repo")
+            let ran1 = root.appendingPathComponent("fsmonitor-ran"), ran2 = root.appendingPathComponent("filter-ran")
+            try? fm.createDirectory(at: evil, withIntermediateDirectories: true)
+            func git(_ a: [String]) {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: AppSettings.gitProgram)
+                p.arguments = a
+                p.currentDirectoryURL = evil
+                p.standardOutput = FileHandle.nullDevice
+                p.standardError = FileHandle.nullDevice
+                try? p.run()
+                p.waitUntilExit()
+            }
+            git(["init", "-q"])
+            try? "a\n".write(to: evil.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+            git(["-c", "user.name=t", "-c", "user.email=t@t", "add", "a.txt"])
+            git(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "a"])
+            try? "a changed\n".write(to: evil.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+            try? "* filter=evil\n".write(to: evil.appendingPathComponent(".gitattributes"), atomically: true, encoding: .utf8)
+            git(["config", "core.fsmonitor", "touch '\(ran1.path)'; false"])
+            git(["config", "filter.evil.clean", "touch '\(ran2.path)'; cat"])
+            let info = GitRepo.info(evil), states = GitStatus.read(evil)
+            check(!fm.fileExists(atPath: ran1.path) && !fm.fileExists(atPath: ran2.path),
+                  "browsing a repository runs neither its file monitor nor its filters")
+            check(info != nil && states?["a.txt"] == String(localized: "Modified"), "its branch and its changes are still read")
+            let listed = { (s: String) in Data(s.replacingOccurrences(of: "|", with: "\0").utf8) }
+            if case .success(let o) = GitRepo.overrides(from: listed("global|filter.lfs.clean|local|filter.x.smudge|command|core.untrackedcache|")) {
+                check(o.contains("filter.x.clean=") && !o.contains("filter.lfs.clean="), "the repository's filters are switched off, the user's own are kept")
+            } else { check(false, "the repository's filters are switched off, the user's own are kept") }
+            if case .failure = GitRepo.overrides(from: listed("local|filter.a=b.clean|command|core.untrackedcache|")),
+               case .failure = GitRepo.overrides(from: listed("local|filter.x.clean|")) {
+                check(true, "a filter name that cannot be passed safely, or a cut listing, stops git")
+            } else { check(false, "a filter name that cannot be passed safely, or a cut listing, stops git") }
+        }
+
         // 0b. a two-finger swipe as macOS 26 sends it: a .began with no movement, movement on
         // .changed, the end as .cancelled (issue 430); and a vertical scroll that is not one
         func scroll(_ v: SwipeScrollView, _ phase: Int64, dx: Int32, dy: Int32 = 0) {
@@ -349,7 +400,7 @@ enum SelfTest {
                             ArchiveDrag.current = nil
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                                 check(fm.fileExists(atPath: d.appendingPathComponent("inner/note.txt").path), "a folder dragged out of an archive arrives whole")
-                                unreadable(root) { links(root) { inside(root) { finish(root) } } }
+                                unreadable(root) { links(root) { inside(root) { dualPaneMove(root) { closedWindowFreed(root) { besideName(root) { replacedPicture(root) { folderAlias(root) { ownFolderIcon(root) { listWheel(root) { hyperSearch(root) { finish(root) } } } } } } } } } } }
                             }
                         }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
@@ -506,6 +557,364 @@ enum SelfTest {
                 let vol = try? volume.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
                 check(vol.map { HomeView.freeBytes($0) > 0 } ?? false, "an exFAT disk's free space is not 0 (issue 758)")
                 _ = hdiutil(["detach", volume.path])
+                done()
+            }
+        }
+    }
+
+    /// 15. moving a file between the two panes updates both panes at once (issue 1357):
+    /// dragging from the active or inactive pane, moving to the other pane, and undoing a move.
+    private static func dualPaneMove(_ root: URL, then done: @escaping () -> Void) {
+        let fm = FileManager.default
+        let leftDir = root.appendingPathComponent("pane-left")
+        let rightDir = root.appendingPathComponent("pane-right")
+        try? fm.createDirectory(at: leftDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: rightDir, withIntermediateDirectories: true)
+        let first = leftDir.appendingPathComponent("first.txt")
+        let second = leftDir.appendingPathComponent("second.txt")
+        fm.createFile(atPath: first.path, contents: Data("1".utf8))
+        fm.createFile(atPath: second.path, contents: Data("2".utf8))
+
+        let wc = BrowserWindowController(url: leftDir)
+        wc.toggleDualPane(nil)
+        wc.navigate(to: rightDir)
+
+        func waitUntil(timeout: TimeInterval = 5, _ ready: @escaping () -> Bool, then next: @escaping (Bool) -> Void) {
+            let deadline = Date().addingTimeInterval(timeout)
+            func poll() {
+                if ready() { return next(true) }
+                if Date() >= deadline { return next(false) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { MainActor.assumeIsolated { poll() } }
+            }
+            poll()
+        }
+
+        waitUntil({ wc.leftList.folder?.rowOf(name: "first.txt") != nil && wc.rightList.url == rightDir.standardizedFileURL && wc.rightList.folder != nil }) { ok in
+            check(ok && wc.rightList.folder?.rowOf(name: "first.txt") == nil,
+                  "dual pane starts with files listed in the left pane only")
+            // 15a. drag from active left pane to inactive right pane
+            wc.leftList.onFocus?()
+            wc.rightList.transfer([first], into: rightDir, kind: .move, selectHere: true)
+            waitUntil({ wc.leftList.folder?.rowOf(name: "first.txt") == nil && wc.rightList.folder?.rowOf(name: "first.txt") != nil }) { ok in
+                check(ok, "moving from the active left pane to the right pane removes it from the left pane at once")
+                // 15b. drag from now-inactive left pane to active right pane
+                wc.rightList.transfer([second], into: rightDir, kind: .move, selectHere: true)
+                waitUntil({ wc.leftList.folder?.rowOf(name: "second.txt") == nil && wc.rightList.folder?.rowOf(name: "second.txt") != nil }) { ok in
+                    check(ok, "moving from the inactive left pane to the active right pane removes it from the left pane at once")
+                    // 15c. Move to Other Pane (⇧F6) from right pane back to inactive left pane
+                    wc.moveToOtherPane(nil)
+                    waitUntil({ wc.rightList.folder?.rowOf(name: "second.txt") == nil && wc.leftList.folder?.rowOf(name: "second.txt") != nil }) { ok in
+                        check(ok, "Move to Other Pane updates both the source and destination panes")
+                        // 15d. Undo (⌘Z) brings it back to the right pane and removes it from the left pane
+                        FileUndo.shared.manager.undo()
+                        waitUntil({ wc.leftList.folder?.rowOf(name: "second.txt") == nil && wc.rightList.folder?.rowOf(name: "second.txt") != nil }) { ok in
+                            check(ok, "undoing a dual-pane move updates both panes")
+                            wc.close()
+                            done()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 16. a closed window goes from memory with both its panes (issue 1791): closures that
+    /// held the window or a pane kept every closed window and its views alive.
+    private static func closedWindowFreed(_ root: URL, then done: @escaping () -> Void) {
+        final class Weak { weak var window: BrowserWindowController?; weak var left: FileListController?; weak var right: FileListController? }
+        let w = Weak()
+        do {
+            let wc = AppDelegate.shared.openWindow(at: root)
+            wc.toggleDualPane(nil)
+            wc.openTab(root)
+            wc.toggleShelf(nil)
+            w.window = wc; w.left = wc.leftList; w.right = wc.rightList
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            MainActor.assumeIsolated { w.window?.window?.performClose(nil) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                MainActor.assumeIsolated {
+                    check(w.window == nil, "a closed window goes from memory")
+                    check(w.left == nil && w.right == nil, "a closed window's two panes go from memory")
+                    done()
+                }
+            }
+        }
+    }
+
+    /// 17. a right-click in the Name column past the end of a name opens the folder's menu, as
+    /// on empty space; on the name itself, the item's menu.
+    private static func besideName(_ root: URL, then done: @escaping () -> Void) {
+        let dir = root.appendingPathComponent("beside-name")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: dir.appendingPathComponent("a.txt").path, contents: Data("a".utf8))
+        let wc = AppDelegate.shared.openWindow(at: dir)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            MainActor.assumeIsolated {
+                let t = wc.list.table
+                @MainActor func menu(atX x: CGFloat) -> [String] {
+                    let row = t.rect(ofRow: 0)
+                    let p = t.convert(NSPoint(x: x, y: row.midY), to: nil)
+                    guard let e = NSEvent.mouseEvent(with: .rightMouseDown, location: p, modifierFlags: [], timestamp: 0, windowNumber: wc.window?.windowNumber ?? 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { return [] }
+                    return t.menu(for: e)?.items.map(\.title) ?? []
+                }
+                let name = t.tableColumns.firstIndex { $0.identifier.rawValue == ListColumn.name.rawValue } ?? 0
+                let col = t.rect(ofColumn: name)
+                check(t.numberOfRows == 1 && menu(atX: col.maxX - 10).contains(String(localized: "Disk usage")),
+                      "a right-click beside a name opens the folder's menu")
+                check(!menu(atX: col.minX + 40).contains(String(localized: "Disk usage")),
+                      "a right-click on a name opens the item's menu")
+                wc.close()
+                done()
+            }
+        }
+    }
+
+    /// 18. a picture replaced in place (Finder's Replace) shows its new thumbnail in Tiles
+    /// without leaving the folder (issue 1976): the cache was keyed by path alone.
+    private static func replacedPicture(_ root: URL, then done: @escaping () -> Void) {
+        let dir = root.appendingPathComponent("replaced-picture")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("proof.png")
+        func png(_ color: NSColor, side: Int) -> Data {
+            let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side, bitsPerSample: 8, samplesPerPixel: 4,
+                                       hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            color.setFill()
+            NSRect(x: 0, y: 0, width: side, height: side).fill()
+            NSGraphicsContext.restoreGraphicsState()
+            return rep.representation(using: .png, properties: [:])!
+        }
+        try? png(.red, side: 64).write(to: file)
+        let wc = AppDelegate.shared.openWindow(at: dir)
+        // with one layout everywhere Tiles become the default view: put the setting back after
+        let d = UserDefaults.standard, was = d.object(forKey: "viewMode")
+        wc.list.setViewMode(.tiles)
+        if let was { d.set(was, forKey: "viewMode") } else { d.removeObject(forKey: "viewMode") }
+        @MainActor func blueness() -> CGFloat? {
+            guard let item = wc.list.tiles.item(at: IndexPath(item: 0, section: 0)) as? TileItem, item.tile.isThumbnail,
+                  let cg = item.tile.picture.image?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+            let c = NSBitmapImageRep(cgImage: cg).colorAt(x: cg.width / 2, y: cg.height / 2)?.usingColorSpace(.deviceRGB)
+            return c.map { $0.blueComponent - $0.redComponent }
+        }
+        func waitUntil(_ ready: @escaping () -> Bool, then next: @escaping (Bool) -> Void) {
+            let deadline = Date().addingTimeInterval(6)
+            func poll() {
+                if ready() { return next(true) }
+                if Date() >= deadline { return next(false) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { MainActor.assumeIsolated { poll() } }
+            }
+            poll()
+        }
+        waitUntil({ (blueness() ?? 0) < -0.5 }) { red in
+            check(red, "Tiles show a picture's thumbnail")
+            try? png(.blue, side: 96).write(to: file, options: .atomic)
+            waitUntil({ (blueness() ?? 0) > 0.5 }) { blue in
+                check(blue, "a picture replaced in place shows its new thumbnail (issue 1976)")
+                wc.close()
+                done()
+            }
+        }
+    }
+
+    /// 19. a Finder alias of a folder opens that folder here, not in Finder (issue 2344): an alias is
+    /// a file of its own, so it was handed to NSWorkspace like any document.
+    private static func folderAlias(_ root: URL, then done: @escaping () -> Void) {
+        let dir = root.appendingPathComponent("folder-alias")
+        let target = dir.appendingPathComponent("target")
+        try? FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        guard let alias = try? FileOps.makeAlias(target, in: dir) else {
+            check(false, "an alias of a folder can be made")
+            return done()
+        }
+        check(FinderAlias.folder(alias)?.standardizedFileURL == target.standardizedFileURL && FinderAlias.folder(target) == nil,
+              "a folder's alias resolves to the folder, the folder itself is no alias")
+        let link = dir.appendingPathComponent("link")
+        try? FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        check(FinderAlias.original(alias)?.standardizedFileURL == target.standardizedFileURL
+              && FinderAlias.original(link)?.standardizedFileURL == target.standardizedFileURL
+              && FinderAlias.original(target) == nil,
+              "an alias and a link have an original to show, a plain folder has none (issue 3774)")
+        let wc = AppDelegate.shared.openWindow(at: dir)
+        let d = UserDefaults.standard, was = d.object(forKey: "viewMode")
+        wc.list.setViewMode(.details)
+        if let was { d.set(was, forKey: "viewMode") } else { d.removeObject(forKey: "viewMode") }
+        // the user's own settings are used: put this one back as it was
+        let newTab = d.object(forKey: "foldersInNewTab")
+        AppSettings.foldersInNewTab = false
+        func waitUntil(_ ready: @escaping () -> Bool, then next: @escaping (Bool) -> Void) {
+            let deadline = Date().addingTimeInterval(6)
+            func poll() {
+                if ready() { return next(true) }
+                if Date() >= deadline { return next(false) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { MainActor.assumeIsolated { poll() } }
+            }
+            poll()
+        }
+        waitUntil({ wc.list.folder?.rowOf(name: alias.lastPathComponent) != nil }) { listed in
+            if listed, let row = wc.list.folder?.rowOf(name: alias.lastPathComponent) {
+                wc.list.table.selectRowIndexes(IndexSet(integer: Int(row)), byExtendingSelection: false)
+                wc.list.openSelected()
+            }
+            waitUntil({ wc.list.url?.standardizedFileURL == target.standardizedFileURL }) { opened in
+                check(listed && opened, "opening a folder's alias opens the folder here (issue 2344)")
+                if let newTab { d.set(newTab, forKey: "foldersInNewTab") } else { d.removeObject(forKey: "foldersInNewTab") }
+                wc.close()
+                done()
+            }
+        }
+    }
+
+    /// 20. a folder given an icon of its own in Finder shows it, a plain folder the plain icon (issue 2343).
+    private static func ownFolderIcon(_ root: URL, then done: @escaping () -> Void) {
+        let dir = root.appendingPathComponent("own-icon")
+        let fm = FileManager.default
+        for name in ["custom", "plain"] { try? fm.createDirectory(at: dir.appendingPathComponent(name), withIntermediateDirectories: true) }
+        let custom = dir.appendingPathComponent("custom").path, plain = dir.appendingPathComponent("plain").path
+        let picture = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { r in NSColor.systemPink.setFill(); r.fill(); return true }
+        let set = NSWorkspace.shared.setIcon(picture, forFile: custom, options: [])
+        check(set && ItemDisplay.hasOwnIcon(custom) && !ItemDisplay.hasOwnIcon(plain),
+              "a folder's own Finder icon is seen, a plain folder has none")
+        if let f = try? Folder.open(path: dir.path, column: .name, ascending: true, foldersFirst: true, showHidden: false),
+           let ci = f.rowOf(name: "custom").flatMap({ f.item(row: $0) }), let pi = f.rowOf(name: "plain").flatMap({ f.item(row: $0) }) {
+            let display = ItemDisplay()
+            let a = display.icon(ci, path: custom), b = display.icon(pi, path: plain), c = display.icon(pi, path: plain)
+            check(a !== b && b === c, "a folder with its own icon shows it in the list (issue 2343)")
+        } else {
+            check(false, "a folder with its own icon shows it in the list (issue 2343)")
+        }
+        done()
+    }
+
+    /// 21. a mouse wheel turned down moves the List (filled column by column) sideways (issue 3287).
+    private static func listWheel(_ root: URL, then done: @escaping () -> Void) {
+        let dir = root.appendingPathComponent("list-wheel")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        for i in 0..<400 {
+            FileManager.default.createFile(atPath: dir.appendingPathComponent(String(format: "a file with a long enough name %03d.txt", i)).path, contents: nil)
+        }
+        let wc = AppDelegate.shared.openWindow(at: dir)
+        func waitUntil(_ ready: @escaping () -> Bool, then next: @escaping (Bool) -> Void) {
+            let deadline = Date().addingTimeInterval(6)
+            func poll() {
+                if ready() { return next(true) }
+                if Date() >= deadline { return next(false) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { MainActor.assumeIsolated { poll() } }
+            }
+            poll()
+        }
+        // A scroll view does not move for a wheel event made here (it takes only the window's own
+        // event stream), so this checks what the List hands on: the wheel turned into sideways.
+        func wheelTest() {
+            waitUntil({ wc.list.listByColumns && wc.list.tiles.numberOfItems(inSection: 0) == 400 }) { ready in
+                var ok = false
+                if let cg = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: -3, wheel2: 0, wheel3: 0),
+                   let e = NSEvent(cgEvent: cg) {
+                    let t = TileCollectionView.sideways(e)
+                    ok = e.scrollingDeltaY != 0 && t.scrollingDeltaX == e.scrollingDeltaY && t.scrollingDeltaY == 0
+                }
+                check(ready && ok, "a mouse wheel moves the List sideways (issue 3287)")
+                wc.close()
+                done()
+            }
+        }
+        // the folder is read first: a load that ends later would put back the folder's own layout
+        waitUntil({ wc.list.folder?.count() == 400 }) { _ in
+            // the List fills by columns only without groups; the user's own settings are used,
+            // so the layout is put back as it was
+            let d = UserDefaults.standard, keys = ["viewMode", "groupBy", "folderLayouts"]
+            let was = keys.map { d.object(forKey: $0) }
+            wc.list.group(by: .none)
+            wc.list.setViewMode(.list)
+            for (key, value) in zip(keys, was) {
+                if let value { d.set(value, forKey: key) } else { d.removeObject(forKey: key) }
+            }
+            wheelTest()
+        }
+    }
+
+    /// 22. HyperSearch (discussion 3314): what it asks Spotlight for, what it keeps of the answer
+    /// and in which order, and the panel's keys. Spotlight does not index the scratch folder, so
+    /// the rows are given to the panel here, and no real query runs.
+    private static func hyperSearch(_ root: URL, then done: @escaping () -> Void) {
+        // a copy that never had the switch touched has it off, and no second shortcut
+        check(UserDefaults.standard.object(forKey: "hyperSearch") != nil || (!AppSettings.hyperSearch && !GlobalHotKey.holds(.search)),
+              "HyperSearch and its shortcut are off until they are switched on")
+        check(GlobalHotKey.searchChoices.contains { $0.id == AppSettings.hyperSearchHotKey } && AppSettings.hyperSearchHotKey != AppSettings.globalHotKey,
+              "HyperSearch's shortcut is not the one that opens a window")
+
+        let condition = HyperSearchMatch.predicate("rep*rt \"q\" back\\slash why?")
+        func found(_ name: String) -> Bool { condition?.evaluate(with: ["kMDItemFSName": name]) ?? false }
+        check(HyperSearchMatch.predicate("  ") == nil && HyperSearchMatch.predicate("one") != nil
+                && found("My REP*RT \"q\" back\\slash why?.txt") && !found("My report \"q\" back\\slash why?.txt")
+                && !found("rep*rt \"q\" back\\slash whyX.txt") && !found("rep*rt back\\slash why?"),
+              "HyperSearch asks for every typed word in the name, with * ? \" and \\ as themselves")
+        check(HyperSearchMatch.named("It's a Résumé.pdf", ["resume", "it's"]) && !HyperSearchMatch.named("items.txt", ["it's"]),
+              "a name that only has the pieces of a typed word is not a result")
+
+        let home = "/Users/someone"
+        func kept(_ path: String) -> Bool { HyperSearchMatch.keeps(path, home: home) { $0.hasSuffix(".photoslibrary") || $0.hasSuffix(".app") } }
+        check(kept(home + "/Documents/report.pdf") && kept(home + "/Documents/Library/report.pdf") && kept("/Volumes/Disk/report.pdf")
+                && kept(home + "/Library/Mobile Documents/com~apple~CloudDocs/report.pdf") && kept(home + "/Library/CloudStorage/Dropbox/report.pdf")
+                && kept(home + "/Library/Mobile Documents/com~apple~Keynote/Documents/report.key") && kept(home + "/Pictures/Photos.photoslibrary"),
+              "HyperSearch keeps the user's files, the cloud folders in the Library included")
+        check(!kept(home + "/Library/Caches/report.pdf") && !kept("/Library/Logs/report.log") && !kept("/System/Library/report.plist")
+                && !kept("/usr/share/report") && !kept(home + "/.config/report.toml") && !kept(home + "/code/.git/report")
+                && !kept(home + "/Pictures/Photos.photoslibrary/report.db") && !kept("/Applications/Report.app")
+                && !kept("/Applications/Report.app/Contents/report.txt") && !kept(home + "/Library/Mobile Documents/com~apple~Keynote/Documents")
+                && !kept(home + "/code/node_modules/jest/report.js") && !kept(home + "/code/node_modules") && !kept(home + "/Library"),
+              "HyperSearch leaves out the Library and system folders, hidden items, the inside of packages, downloaded code and apps")
+
+        let order = HyperSearchMatch.merge(
+            [], with: [home + "/a/b/report.pdf", home + "/my preport.pdf", home + "/annual report.pdf", home + "/report.pdf", home + "/Library/report.pdf", home + "/notes.txt"],
+            words: ["report"], home: home) { _ in false }
+        check(order.map(\.path) == [home + "/report.pdf", home + "/a/b/report.pdf", home + "/annual report.pdf", home + "/my preport.pdf"],
+              "HyperSearch lists a name that starts with the word first, then a word's start, then the nearer item of two alike")
+        check(HyperSearchMatch.merge([], with: [home + "/a/reports", home + "/b/report.md"], words: ["report"], home: home) { _ in false }.first?.path == home + "/b/report.md",
+              "a file's extension does not put it behind a longer name in HyperSearch")
+        check(HyperSearchMatch.merge([], with: [home + "/Pictures/shots/docking", home + "/code/docs", home + "/Documents", home + "/code/doc.js"], words: ["doc"], home: home) { _ in false }
+                .map(\.path) == [home + "/Documents", home + "/code/doc.js", home + "/code/docs", home + "/Pictures/shots/docking"],
+              "a few typed letters find the folder near the top of the disk before the ones inside projects")
+        check(HyperSearchMatch.merge([], with: (0..<200).map { home + "/report \($0).txt" }, words: ["report"], home: home) { _ in false }.count == HyperSearchMatch.kept,
+              "HyperSearch keeps the best results only")
+
+        let dir = root.appendingPathComponent("hyper")
+        let folder = dir.appendingPathComponent("Found Folder"), file = dir.appendingPathComponent("found.txt")
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: file.path, contents: Data("1".utf8))
+        func waitUntil(_ ready: @escaping () -> Bool, then next: @escaping (Bool) -> Void) {
+            let deadline = Date().addingTimeInterval(5)
+            func poll() {
+                if ready() { return next(true) }
+                if Date() >= deadline { return next(false) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { MainActor.assumeIsolated { poll() } }
+            }
+            poll()
+        }
+        let before = AppDelegate.shared.controllers
+        func shows(_ url: URL) -> Bool { AppDelegate.shared.controllers.contains { $0.current.standardizedFileURL == url.standardizedFileURL } }
+
+        HyperSearch.show()
+        HyperSearch.demoRows([folder, file])
+        let open = HyperSearch.isOpen
+        HyperSearch.demoKey(#selector(NSResponder.cancelOperation(_:)))
+        check(open && !HyperSearch.isOpen, "Esc closes HyperSearch")
+
+        // Return on the first row, the folder
+        HyperSearch.show()
+        HyperSearch.demoRows([folder, file])
+        HyperSearch.demoKey(#selector(NSResponder.insertNewline(_:)))
+        waitUntil({ shows(folder) }) { ok in
+            check(ok && !HyperSearch.isOpen, "Return on a folder in HyperSearch opens it in rustyfiles")
+            // ⌘Return on the second row, the file: its folder
+            HyperSearch.show()
+            HyperSearch.demoRows([folder, file])
+            HyperSearch.demoKey(#selector(NSResponder.moveDown(_:)))
+            HyperSearch.demoKey(#selector(NSResponder.insertNewline(_:)), reveal: true)
+            waitUntil({ shows(dir) }) { ok in
+                check(ok && !HyperSearch.isOpen, "⌘Return in HyperSearch shows the item's folder in rustyfiles")
+                for wc in AppDelegate.shared.controllers where !before.contains(where: { $0 === wc }) { wc.close() }
                 done()
             }
         }

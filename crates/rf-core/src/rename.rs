@@ -104,12 +104,31 @@ pub fn split_ext(name: &str, is_dir: bool) -> (&str, &str) {
     }
 }
 
+/// Extensions Windows Explorer marks `NeverShowExt` (shortcuts).
+pub const SHORTCUT_EXTENSIONS: [&str; 4] = ["lnk", "url", "pif", "appref-ms"];
+
+/// Whether `ext` (with or without a leading dot) is a shortcut extension.
+pub fn is_shortcut_ext(ext: &str) -> bool {
+    let ext = ext.strip_prefix('.').unwrap_or(ext);
+    SHORTCUT_EXTENSIONS.iter().any(|s| ext.eq_ignore_ascii_case(s))
+}
+
+/// Whether `name` ends in a shortcut extension (leading-dot-only names like `".lnk"` are false).
+pub fn has_shortcut_ext(name: &str) -> bool {
+    let (_, ext) = split_ext(name, false);
+    is_shortcut_ext(ext)
+}
+
 fn title_case(s: &str) -> String {
     crate::sort::title(s)
 }
 
 fn format_date(ms: i64) -> String {
     use chrono::{DateTime, Local};
+    // 0 is an unknown time (a creation time the system does not give), not 1 January 1970
+    if ms == 0 {
+        return String::new();
+    }
     DateTime::from_timestamp_millis(ms)
         .map(|d| d.with_timezone(&Local).format("%Y-%m-%d").to_string())
         .unwrap_or_default()
@@ -165,9 +184,12 @@ fn expand_pattern(pattern: &str, n: i64, stem: &str, ext: &str, dates: &Dates) -
     })
 }
 
-const RESERVED: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1",
-    "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+// CONIN$/CONOUT$ and COM/LPT with a superscript ¹, ² or ³ are device names too, as archive
+// extraction already treats them in rf-archive's windows_safe().
+const RESERVED: [&str; 30] = [
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹",
+    "LPT²", "LPT³",
 ];
 
 /// Validates a single file name against Windows rules.
@@ -503,6 +525,8 @@ mod tests {
         let day = 1_700_000_000_000; // 2023-11-14/15 depending on the zone
         assert!(fill_tokens("{date}", 1, day, 0).starts_with("2023-11-1"));
         assert_eq!(fill_tokens("{today}", 1, 0, 0), chrono::Local::now().format("%Y-%m-%d").to_string());
+        // 0 is an unknown time, not 1 January 1970
+        assert_eq!(fill_tokens("{created}_{date}_{n}", 1, 0, 0), "__1");
     }
 
     fn items(n: &[&str]) -> Vec<RenameItem> {
@@ -546,6 +570,9 @@ mod tests {
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         assert!(r[0].starts_with("2020-09-1"), "{r:?}");
         assert!(r[0].contains(&format!("_{today}")), "{r:?}");
+        // an unknown creation time leaves the token empty, not 1970-01-01
+        let it = vec![RenameItem::new("a.txt", false, 1_700_000_000_000)];
+        assert_eq!(ok(compute(&it, &pat("{created}{name}", 1, 1))), ["a.txt"]);
     }
 
     #[test]
@@ -610,6 +637,18 @@ mod tests {
         assert_eq!(compute(&items(&["a"]), &s)[0], Err(RenameError::Exists));
     }
 
+    /// CONIN$/CONOUT$ and COM/LPT with a superscript ¹, ² or ³ are reserved device names too,
+    /// the way archive extraction already treats them; near names stay allowed.
+    #[test]
+    fn reserved_device_names_beyond_the_usual_list_are_refused() {
+        for name in ["CONIN$", "conout$.txt", "COM¹", "lpt².log", "COM³.txt", "LPT¹"] {
+            assert_eq!(validate(name), Err(RenameError::Reserved), "{name}");
+        }
+        for name in ["COM10", "CONSOLE", "COM¹0"] {
+            assert_eq!(validate(name), Ok(()), "{name}");
+        }
+    }
+
     /// Windows limits a name to 255 UTF-16 units, not 255 characters: 128 emoji are 256 units and
     /// cannot be made, though they are only 128 characters. The organizer already counts units.
     #[test]
@@ -647,5 +686,20 @@ mod tests {
         let want: HashSet<String> = ["b", "c", "y", "same"].iter().map(|s| s.to_string()).collect();
         assert_eq!(fs, want);
         assert_eq!(plan(&[("a.txt".into(), "A.txt".into())], |i| format!("~t{i}")), vec![st("a.txt", "A.txt")]);
+    }
+
+    #[test]
+    fn shortcut_extensions_match_case_insensitively() {
+        for ext in ["lnk", ".lnk", "LNK", ".URL", "pif", ".PIF", "appref-ms", ".AppRef-MS"] {
+            assert!(is_shortcut_ext(ext), "{ext}");
+        }
+        for ext in ["", ".", "txt", ".exe", "lnkx", "my-lnk"] {
+            assert!(!is_shortcut_ext(ext), "{ext}");
+        }
+        assert!(has_shortcut_ext("4-Media.lnk"));
+        assert!(has_shortcut_ext("Site.URL"));
+        assert!(has_shortcut_ext("My.App.appref-ms"));
+        assert!(!has_shortcut_ext(".lnk"));
+        assert!(!has_shortcut_ext("report.pdf"));
     }
 }

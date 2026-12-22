@@ -34,6 +34,7 @@ pub enum Sub {
     GeneralStartup,
     GeneralOps,
     GeneralBackup,
+    GeneralSeasonal,
     AppearanceTheme,
     AppearanceWindow,
     AppearanceBars,
@@ -55,6 +56,7 @@ pub enum Sub {
     ContextMenu,
     Shortcuts,
     Scrolling,
+    HyperMouse,
     HyperSearch,
     FileSearch,
     DockGeneral,
@@ -105,16 +107,29 @@ pub struct SubInfo {
     pub ready: bool,
 }
 
+impl SubInfo {
+    /// The page's name as shown: the Dock's island pages are "top" and "bottom" with the Dock on the right edge of the screen
+    /// (discussion 1594: "Dock: left island" named the island at the top). Turkish source text, translated where it is drawn.
+    pub fn shown_name(&self) -> &'static str {
+        match (self.sub, crate::settings::dock_on_right()) {
+            (Sub::DockLeft, true) => "Dock: üst ada",
+            (Sub::DockRight, true) => "Dock: alt ada",
+            _ => self.name,
+        }
+    }
+}
+
 const fn s(sub: Sub, cat: Cat, icon: L, name: &'static str, blurb: &'static str, ready: bool) -> SubInfo {
     SubInfo { sub, cat, icon, name, blurb, ready }
 }
 
 /// Every sub-page, in the order of its category's cards.
-pub static SUBS: [SubInfo; 45] = [
+pub static SUBS: [SubInfo; 47] = [
     s(Sub::GeneralLanguage, Cat::General, L::Languages, "Dil ve bölge", "Arayüzün dili, tarih ve boyut biçimi", true),
     s(Sub::GeneralStartup, Cat::General, L::Power, "Başlangıç", "Açılışta ne açılır, Windows ile başlatma, arka planda çalışma", true),
     s(Sub::GeneralOps, Cat::General, L::ListChecks, "İşlemler ve bildirimler", "Kopyalama ilerlemesi, bitince bildirim ve ses", true),
     s(Sub::GeneralBackup, Cat::General, L::Archive, "Ayarları yedekle", "Ayarları dışa ve içe aktarma, ayar dosyası", true),
+    s(Sub::GeneralSeasonal, Cat::General, L::Snowflake, "Sezonsal", "Yılbaşı gibi dönemlerin süsleri", true),
     s(Sub::AppearanceTheme, Cat::Appearance, L::Palette, "Tema ve renkler", "Açık ve koyu tema, arka plan, simge teması, yazı tipi", true),
     s(Sub::AppearanceWindow, Cat::Appearance, L::AppWindow, "Pencere", "Animasyonlar, menüler, Dosya Gezgini görünümü, durum çubuğu", true),
     s(Sub::AppearanceBars, Cat::Appearance, L::PanelTop, "Araç ve adres çubuğu", "Araç çubuğunun düğmeleri ve sırası, adres çubuğu", true),
@@ -136,6 +151,9 @@ pub static SUBS: [SubInfo; 45] = [
     s(Sub::ContextMenu, Cat::ContextMenu, L::Menu, "Sağ tık menüsü", "Menüdeki komutlar ve menünün davranışı", true),
     s(Sub::Shortcuts, Cat::Input, L::Keyboard, "Kısayollar", "Klavye kısayolları, komut paleti", true),
     s(Sub::Scrolling, Cat::Input, L::Mouse, "Kaydırma ve fare", "Akıcı kaydırma", true),
+    // the pointer's motion blur and shake to find (cursor_blur): named in the family of HyperGlass, HyperTask, HyperSearch, on its
+    // own page, as the user and the main session agreed on 2026-12-13
+    s(Sub::HyperMouse, Cat::Input, L::MousePointer, "HyperMouse", "İmleç hareket bulanıklığı, sallayınca büyüyen imleç", true),
     s(Sub::HyperSearch, Cat::Search, L::Search, "HyperSearch", "Her yerden arama: kısayolu, web araması, yer imleri", true),
     s(Sub::FileSearch, Cat::Search, L::FileSearch, "Dosya arama ve dizin", "Klasörlerde arama, hızlı arama dizini", true),
     s(Sub::DockGeneral, Cat::Shell, L::PanelBottom, "Dock", "Dock'u açma, boyutu, konumu, gizlenmesi, görünüşü", true),
@@ -147,10 +165,10 @@ pub static SUBS: [SubInfo; 45] = [
     s(Sub::LookWindow, Cat::Look, L::Eye, "Pencere", "DirectLook'u açma, penceresi ve davranışı", true),
     s(Sub::LookContent, Cat::Look, L::FileText, "İçerik", "Resim zemini, videolar, metin", true),
     s(Sub::LookTypes, Cat::Look, L::FileType, "Önizlenecek dosyalar", "Hangi dosyaların önizleneceği", true),
-    s(Sub::Addons, Cat::Addons, L::Package, "Eklentiler", "Eklentileri kurma ve kaldırma", true),
+    s(Sub::Addons, Cat::Addons, L::Package, "Eklenti mağazası", "Eklentileri ve temaları kurma, kaldırma", true),
     s(Sub::Ferry, Cat::Addons, L::Send, "Ferry", "Yakındaki cihazlara dosya gönderme", true),
     s(Sub::Organizer, Cat::Addons, L::WandSparkles, "Dosya düzenleyici", "Klasörleri kurallarla düzenleme", true),
-    s(Sub::Performance, Cat::Advanced, L::Gauge, "Performans", "Çizim yöntemi, performans bilgisi", true),
+    s(Sub::Performance, Cat::Advanced, L::Gauge, "Performans", "Performans bilgisi", true),
     s(Sub::Admin, Cat::Advanced, L::ShieldCheck, "Yönetici izinleri", "Yönetici izni gereken özellikler", true),
     s(Sub::Developer, Cat::Advanced, L::Code, "Geliştirici", "Düzenleyici, Git durumu", true),
     s(Sub::Diagnostics, Cat::Advanced, L::FileText, "Tanılama", "Günlük dosyası, önbellek, betikler", true),
@@ -167,9 +185,15 @@ pub fn cat_of(sub: Sub) -> Cat {
     info(sub).cat
 }
 
+/// Whether a sub-page has something on this system. On Linux the Dock and the rustyfiles desktop do not exist yet (they are
+/// Windows' shell), and their pages were empty: they are left out of the list, the search and the links to them.
+pub fn on_this_system(sub: Sub) -> bool {
+    !(cfg!(target_os = "linux") && matches!(sub, Sub::DockGeneral | Sub::DockLeft | Sub::DockMiddle | Sub::DockRight | Sub::Desktop))
+}
+
 /// A category's sub-pages that are ready, in order.
 pub fn subs(cat: Cat) -> Vec<&'static SubInfo> {
-    SUBS.iter().filter(|i| i.cat == cat && i.ready).collect()
+    SUBS.iter().filter(|i| i.cat == cat && i.ready && on_this_system(i.sub)).collect()
 }
 
 /// Where Settings stands: a category, and in it a sub-page or (`None`) the category's list of cards.
@@ -270,6 +294,7 @@ pub fn arg_of(sub: Sub) -> &'static str {
         Sub::GeneralStartup => "startup",
         Sub::GeneralOps => "operations",
         Sub::GeneralBackup => "backup",
+        Sub::GeneralSeasonal => "seasonal",
         Sub::AppearanceTheme => "theme",
         Sub::AppearanceWindow => "window",
         Sub::AppearanceBars => "bars",
@@ -291,6 +316,7 @@ pub fn arg_of(sub: Sub) -> &'static str {
         Sub::ContextMenu => "contextmenu",
         Sub::Shortcuts => "shortcuts",
         Sub::Scrolling => "scrolling",
+        Sub::HyperMouse => "hypermouse",
         Sub::HyperSearch => "hypersearch",
         Sub::FileSearch => "files",
         Sub::DockGeneral => "dock",
@@ -334,6 +360,16 @@ mod tests {
     }
 
     #[test]
+    fn the_dock_and_desktop_pages_are_left_out_on_linux_only() {
+        let shell: Vec<Sub> = subs(Cat::Shell).iter().map(|i| i.sub).collect();
+        for sub in [Sub::DockGeneral, Sub::DockLeft, Sub::DockMiddle, Sub::DockRight, Sub::Desktop] {
+            assert_eq!(shell.contains(&sub), !cfg!(target_os = "linux"), "{sub:?}");
+        }
+        // (the category keeps its integration page: setting the default file manager works on Linux too)
+        assert!(shell.contains(&Sub::Integration));
+    }
+
+    #[test]
     fn going_up_from_a_sub_page_lands_on_its_category() {
         // a category of several sub-pages: from one of them up to the list of cards, and no further
         assert_eq!(up(Place::sub(Sub::FilesLayout)), Some(Place::cat(Cat::Files)));
@@ -366,6 +402,8 @@ mod tests {
         assert_eq!(place_from_arg("shell"), Place::cat(Cat::Shell));
         // DirectLook's own "Settings" (its tray menu) opens its page, as it always did (review)
         assert_eq!(place_from_arg("directlook"), Place::sub(Sub::LookWindow));
+        // Edit panel in the control centre opens the page that holds its card (issue 3067)
+        assert_eq!(place_from_arg("shell/dockright"), Place::sub(Sub::DockRight));
         // a sub-page of the old page's category holds what the old page had
         for page in [Page::General, Page::Appearance, Page::Advanced] {
             let old = from_old(page);

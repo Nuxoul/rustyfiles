@@ -140,7 +140,7 @@ pub fn paste_clipboard_as_file(view: WeakEntity<FolderView>, dir: PathBuf, windo
         let res = task.await;
         let _ = win_handle.update(cx, |_, window, cx| match res {
             Ok(Some(name)) => {
-                let _ = view.update(cx, |v, cx| v.expect_new_item(Some(name), cx));
+                let _ = view.update(cx, |v, cx| v.expect_new_item(Some(name), false, cx));
             }
             Ok(None) => {
                 prompt::notice(

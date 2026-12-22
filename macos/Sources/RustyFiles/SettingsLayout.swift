@@ -26,7 +26,12 @@ extension AppSettings {
     /// Folders that are mostly pictures and videos open as tiles.
     static var adaptiveLayout: Bool {
         get { d.bool(forKey: "adaptiveLayout") }
-        set { store(newValue, "adaptiveLayout") }
+        set {
+            // Turning Adaptive on hands the choice back to it: views picked by hand
+            // under an earlier Adaptive spell no longer hold their folders (#3689).
+            if newValue { AdaptiveManualViews.clear() }
+            store(newValue, "adaptiveLayout")
+        }
     }
 
     enum GroupBy: String, CaseIterable {
@@ -106,6 +111,28 @@ enum FolderLayouts {
         if all.count > 2000, let some = all.keys.first { all.removeValue(forKey: some) }
         UserDefaults.standard.set(all, forKey: key)
     }
+}
+
+/// Views picked by hand while Adaptive is on (#3689): Adaptive chooses a folder's view
+/// only until the user picks one there. Turning Adaptive on again clears these.
+@MainActor
+enum AdaptiveManualViews {
+    private static let key = "adaptiveManualViews"
+
+    static func get(_ url: URL) -> ViewMode? {
+        (UserDefaults.standard.dictionary(forKey: key)?[url.standardizedFileURL.path] as? String)
+            .flatMap(ViewMode.init(rawValue:))
+    }
+
+    static func set(_ url: URL, _ view: ViewMode) {
+        var all = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        all[url.standardizedFileURL.path] = view.rawValue
+        // kept to the last 2000 folders
+        if all.count > 2000, let some = all.keys.first { all.removeValue(forKey: some) }
+        UserDefaults.standard.set(all, forKey: key)
+    }
+
+    static func clear() { UserDefaults.standard.removeObject(forKey: key) }
 }
 
 extension SettingsContent {
@@ -212,17 +239,8 @@ enum GitStatus {
     /// nil when the folder is not in a Git work tree.
     static func read(_ dir: URL) -> [String: String]? {
         guard GitRepo.repoRoot(dir) != nil, FileManager.default.isExecutableFile(atPath: AppSettings.gitProgram) else { return nil }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: AppSettings.gitProgram)
-        p.arguments = ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--", "."]
-        p.currentDirectoryURL = dir
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return nil }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        guard p.terminationStatus == 0 else { return nil }
+        let (st, data, _) = GitRepo.runData(["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--", "."], in: dir)
+        guard st == 0 else { return nil }
         // paths are relative to the work tree's root; ask where we are in it
         let prefix = gitPrefix(dir)
         var result: [String: String] = [:]
@@ -247,17 +265,8 @@ enum GitStatus {
     }
 
     private static func gitPrefix(_ dir: URL) -> String {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: AppSettings.gitProgram)
-        p.arguments = ["rev-parse", "--show-prefix"]
-        p.currentDirectoryURL = dir
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return "" }
-        let s = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        p.waitUntilExit()
-        return s
+        let (st, out, _) = GitRepo.run(["rev-parse", "--show-prefix"], in: dir)
+        return st == 0 ? out.trimmingCharacters(in: .whitespacesAndNewlines) : ""
     }
 
     private static func describe(_ code: String) -> String {
