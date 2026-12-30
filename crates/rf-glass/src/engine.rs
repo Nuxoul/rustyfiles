@@ -1134,6 +1134,7 @@ struct Engine {
     /// How the windows are kept out of the capture. Chosen when the device is made (the first visible window), `Off` until then and again
     /// when the engine goes idle.
     mode: CaptureMode,
+    session_only: bool,
     /// The windows a capture session leaves out.
     excl: Exclusion,
     /// The glass windows of other processes of ours that this process leaves out too (`crossproc.rs`), and when they were last looked for.
@@ -1245,6 +1246,7 @@ impl Engine {
             last_activity: Instant::now(),
             zoom_hold: None,
             mode: CaptureMode::Off,
+            session_only: super::SESSION_ONLY.load(std::sync::atomic::Ordering::Acquire),
             excl: Exclusion::default(),
             foreign: Foreign::default(),
             last_scan: Instant::now(),
@@ -1958,6 +1960,9 @@ impl Engine {
             }
             if self.mode == CaptureMode::Off {
                 self.choose_backend(hmon, adapter);
+                if self.wins.is_empty() {
+                    return;
+                }
                 if self.mons.contains_key(&hmon) {
                     continue;
                 }
@@ -2028,6 +2033,16 @@ impl Engine {
     /// Desktop Duplication with the display-affinity exclusion from now on: the flag goes on every window of ours that must stay out of the
     /// picture BEFORE any capture is made, and the sessions (if there are any) are closed. `fell_back`: a session was in use and failed.
     fn use_affinity(&mut self, why: &str, fell_back: bool, failure: bool) {
+        // Without a per-session exclusion list, hiding the window from every capture can leave only its taskbar icon (#5901).
+        // Let the file manager draw Acrylic instead, both on first use and if a running session loses permission.
+        if self.session_only {
+            let windows: Vec<_> = self.wins.keys().copied().collect();
+            for hwnd in windows {
+                self.fail_window(hwnd, why);
+            }
+            self.release_gfx();
+            return;
+        }
         // at warn: it is the only trace in a normal rustyfiles.log of why the windows are missing from screenshots (#5901)
         if fell_back {
             log::warn!("glass: the capture session failed ({why}); falling back to Desktop Duplication, rustyfiles windows are hidden from screenshots and recordings");
@@ -2274,7 +2289,7 @@ impl Engine {
                 }
                 MonError::Monitor(why) => self.fail_on_monitor(hmon, &why),
                 MonError::Backend(why) => {
-                    // the windows are not failed: Desktop Duplication takes over for all of them (opened on the next turn)
+                    // Where allowed, Desktop Duplication takes over on the next turn.
                     self.use_affinity(&why, true, true);
                     return waited;
                 }
@@ -2746,6 +2761,19 @@ mod tests {
         e.last_activity = Instant::now().checked_sub(QUIET_AFTER * 2).unwrap_or_else(Instant::now);
         e.mode = mode;
         e
+    }
+
+    #[test]
+    fn file_windows_stay_visible_when_a_capture_session_cannot_start_or_stops() {
+        for mode in [CaptureMode::Off, CaptureMode::Session] {
+            let mut e = idle_engine(mode);
+            e.session_only = true;
+            e.wins.insert(0, Win::new(0, GlassOptions::window(false)));
+            e.use_affinity("capture session unavailable", mode == CaptureMode::Session, true);
+            assert_eq!(e.mode, CaptureMode::Off);
+            assert!(e.wins.is_empty());
+            assert!(e.session_retry.is_none());
+        }
     }
 
     /// A glass window at rest with a selection lens on it, as every glass window of the app is.

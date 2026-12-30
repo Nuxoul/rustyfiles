@@ -282,6 +282,13 @@ pub enum CaptureMode {
 
 static MODE: AtomicU8 = AtomicU8::new(0);
 
+static SESSION_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Call before starting the glass engine in a process whose windows must stay visible in screen captures (#5901).
+pub fn require_capture_session() {
+    SESSION_ONLY.store(true, Ordering::Release);
+}
+
 /// How the windows with glass are kept out of the capture right now. `Off` while no window has glass (the engine chooses each time it
 /// starts, and again after it was idle), so the answer for a window that has just been attached is only known once the engine has chosen.
 pub fn capture_mode() -> CaptureMode {

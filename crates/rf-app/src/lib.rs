@@ -1874,6 +1874,11 @@ pub fn main() {
     let no_window = std::env::args().nth(1).as_deref() == Some(search_pipe::START_ARG);
     // the start at sign-in: no window (see background::START_ARG)
     let background_start = std::env::args().nth(1).as_deref() == Some(background::START_ARG);
+    #[cfg(windows)]
+    if !dock && !bar_preview && !snip_only {
+        // A file manager excluded from all captures can disappear from the user's display too (#5901).
+        rf_win::glass::require_capture_session();
+    }
     if bar_preview || dock {
         quick_search::disable_hotkey();
     }
