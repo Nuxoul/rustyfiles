@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use futures::channel::oneshot;
-use gpui_kit::assets::IconName as L;
-use gpui_kit::*;
+use rf_ui::IconName as L;
+use gpui::*;
 use rf_core::{Location, SortDir, SortKey};
 use rf_win::ctxmenu::{MenuOutcome, ShellItem, ShellTarget};
 use rf_win::fileops::Transfer;
@@ -24,6 +24,8 @@ use crate::t;
 /// "Show more options" — the same idea as Files' filter list.
 const HIDDEN_VERBS: &[&str] = &[
     "open",
+    // (our own entry for Explorer's menu, `rf_win::default_fm::MENU_VERB`)
+    "rustyfiles.open",
     "opennewwindow",
     "opennewtab",
     "opennewprocess",
@@ -54,6 +56,118 @@ const HIDDEN_VERBS: &[&str] = &[
 
 type Me = WeakEntity<FolderView>;
 
+#[cfg(windows)]
+static BRIDGE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Bridge registers its versioned install folder in App Paths. Look it up once off the UI thread
+/// so opening the menu never waits for the registry or for the executable on disk.
+#[cfg(windows)]
+pub(crate) fn find_bridge() {
+    use rf_win::dock::pins::{Disk, RealDisk};
+    if let Some(exe) = RealDisk.registered("Adobe Bridge.exe")
+        && exe.is_absolute() && exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Adobe Bridge.exe")) && exe.is_file()
+    {
+        let _ = BRIDGE.set(exe);
+    }
+}
+
+/// The add-on RustyTree's id in `addons.json`, and the name of the key it writes for "Scan with RustyTree" in Windows' menu, which
+/// is that entry's verb (told by it: the entry's text is in RustyTree's language).
+const RUSTYTREE: &str = "rustytree";
+
+static HAS_RUSTYTREE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Looks whether RustyTree is installed: at the start and after an add-on came or went, so that a menu does not ask the disk for it
+/// while it opens. Reads a file: call it off the interface thread.
+pub(crate) fn find_rustytree() {
+    HAS_RUSTYTREE.store(crate::addons::installed(RUSTYTREE).is_some(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the menu of the folder or drive `dir` has our "Scan with RustyTree" row. (The caller knows about archives.)
+pub(crate) fn scans_with_rustytree(dir: &std::path::Path, cx: &App) -> bool {
+    rustytree_row_wanted(cx.global::<crate::settings::Settings>().menu.rustytree, HAS_RUSTYTREE.load(std::sync::atomic::Ordering::Relaxed), dir)
+}
+
+/// Not for a folder on an FTP site or a server's list of shares: neither is a folder RustyTree could read.
+fn rustytree_row_wanted(on: bool, installed: bool, dir: &std::path::Path) -> bool {
+    on && installed && !rf_win::ftp::is_remote(dir) && rf_win::network::server_root(dir).is_none()
+}
+
+/// "Scan with RustyTree": the add-on, started on `dir`.
+pub(crate) fn rustytree_row(dir: &std::path::Path) -> Item {
+    let dir = dir.to_path_buf();
+    Item::action(t!("RustyTree ile tara"), icon(L::LayoutPanelLeft), move |_, cx| {
+        let dir = dir.clone();
+        cx.spawn(async move |cx| {
+            // (asked now, not kept from before: an update of the add-on moves its program)
+            let Some(exe) = cx.background_spawn(async { crate::addons::program(RUSTYTREE) }).await else {
+                log::warn!("rustytree: no program to start");
+                return;
+            };
+            // the folder is an argument of its own, so a space in it or the backslash of `D:\` needs no care
+            let _ = cx.update(|cx| crate::addons_page::start_program_with(exe, vec![dir], cx));
+        })
+        .detach();
+    })
+}
+
+/// Whether `it` is the entry RustyTree itself puts in Windows' menu: left out of "Show more options" where our own row stands.
+fn is_rustytree_entry(it: &ShellItem) -> bool {
+    it.verb.eq_ignore_ascii_case(RUSTYTREE)
+}
+
+#[cfg(windows)]
+fn bridge_file(items: &[PathBuf], single_dir: bool, in_archive: bool) -> Option<&PathBuf> {
+    let [file] = items else { return None };
+    (!single_dir && !in_archive && file.is_absolute() && !rf_win::ftp::is_remote(file)).then_some(file)
+}
+
+// A search can have a root and a library a save folder. Neither is the folder on screen.
+// Use cached drive information and names only, even for a possible split archive.
+#[cfg(windows)]
+fn bridge_folder(location: &Location, local: impl FnOnce(char) -> bool) -> Option<&PathBuf> {
+    use std::path::{Component, Prefix};
+    let Location::Path(dir) = location else { return None };
+    let Some(Component::Prefix(prefix)) = dir.components().next() else { return None };
+    let Prefix::Disk(letter) = prefix.kind() else { return None };
+    (dir.is_absolute() && local(letter as char) && !dir.ancestors().any(crate::archive_view::may_be_archive_name)).then_some(dir)
+}
+
+#[cfg(windows)]
+fn bridge_row(me: &Me, exe: &'static PathBuf, path: PathBuf) -> Item {
+    Item::action(t!("Adobe Bridge'de aç"), icon(L::Images), act(me, move |_, _, cx| {
+        let path = path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { std::process::Command::new(exe).arg(path).spawn() }).await;
+            if let Err(e) = result {
+                let _ = this.update(cx, |v, cx| v.show_error(format!("Adobe Bridge: {e}"), cx));
+            }
+        })
+        .detach();
+    }))
+}
+
+/// "Pin to Start" for one shortcut, while the dock's own Start is in use (issue 4730). The dock does the pinning.
+#[cfg(windows)]
+fn pin_to_start_row(me: &Me, items: &[PathBuf], single_dir: bool, in_archive: bool, cx: &App) -> Option<Item> {
+    let s = cx.global::<crate::settings::Settings>();
+    let [link] = items else { return None };
+    if !(crate::dock::parts::dock_runs(s) && s.dock_own_start && rf_win::dock::startpins::takes(link, single_dir)) || in_archive || rf_win::ftp::is_remote(link) {
+        return None;
+    }
+    let link = link.clone();
+    Some(Item::action(t!("Başlat'a sabitle"), icon(L::Pin), act(me, move |_, w, cx| {
+        let link = link.clone();
+        cx.spawn_in(w, async move |this, cx| {
+            // (a notice: `show_error` puts its text in place of the folder's list)
+            if !cx.background_spawn(async move { crate::dock::control::send_pin_path(&link) }).await {
+                let _ = this.update_in(cx, |_, w, cx| crate::prompt::notice(t!("Başlat'a sabitle"), t!("Başlat'a sabitlenemedi.").into(), w, cx));
+            }
+        })
+        .detach();
+    })))
+}
+
 /// A menu action that runs on the folder view.
 fn act(me: &Me, f: impl Fn(&mut FolderView, &mut Window, &mut Context<FolderView>) + 'static) -> impl Fn(&mut Window, &mut App) + 'static {
     let me = me.clone();
@@ -73,19 +187,12 @@ const DEFERRED_KEYS: [&str; rf_win::ctxmenu::MAX_DEFERRED] = ["shell-later-0", "
 const PREPARE_AFTER: std::time::Duration = std::time::Duration::from_millis(350);
 /// How long a prepared menu is used for a right click; older, it is built again.
 const PREPARED_FOR: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// How long a right click waits for the shell's items before the menu opens without them (issues 4146, 4058), in steps of
-/// `SHELL_WAIT_STEP`: a slow extension must not hold the menu longer.
-const SHELL_WAIT: std::time::Duration = std::time::Duration::from_millis(120);
-const SHELL_WAIT_STEP: std::time::Duration = std::time::Duration::from_millis(8);
-const SHELL_WAIT_STEPS: u32 = (SHELL_WAIT.as_millis() / SHELL_WAIT_STEP.as_millis()) as u32;
-
-/// A receiver that already holds `v`: what the shell's worker sent, taken out to look at it and handed on to the code that fills the menu.
-fn ready_first(v: MenuFirst) -> oneshot::Receiver<MenuFirst> {
-    let (tx, rx) = oneshot::channel();
-    let _ = tx.send(v);
-    rx
-}
+/// When a prepared menu is built anew for a pointer that still rests there: before it is too old, so that a right click after a long
+/// rest finds one as well (issue 6605).
+const RENEW_AFTER: std::time::Duration = std::time::Duration::from_secs(25);
+const _: () = assert!(RENEW_AFTER.as_secs() < PREPARED_FOR.as_secs());
+/// How often that is done for one rest (five minutes): a pointer left on a file does not keep the shell's extensions busy for hours.
+const RENEWALS: u8 = 12;
 
 /// What the shell's worker gives for a menu: the classic menu (session, items), Windows 11's packaged commands.
 type MenuFirst = (Result<(u64, Vec<ShellItem>), String>, Vec<Packaged>);
@@ -161,6 +268,50 @@ fn cursor() -> (i32, i32) {
 impl FolderView {
     /// Opens our context menu for the selection (or the folder background) at the mouse.
     pub fn show_context_menu(&mut self, background: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.location().cloud_address().is_some() {
+            if self.loading || self.error.is_some() { return }
+            // Never ask a shell extension for verbs on a cloud address.
+            let me = cx.entity().downgrade();
+            let mut menu = Menu::default();
+            if background {
+                menu.items.extend([own_new_folder(&me), own_new_text(&me)]);
+            } else {
+                menu.items.push(Item::action(t!("Aç"), icon(L::FolderOpen), act(&me, |v, _, cx| v.open_from_menu(cx))).hint(crate::keymap_editor::menu_keys("Enter", cx)));
+                menu.items.push(Item::action(t!("Kes"), icon(L::Scissors), act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Move, w, cx))));
+                menu.items.push(Item::action(t!("Kopyala"), icon(L::Copy), act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))));
+                if self.selected.len() == 1 {
+                    menu.items.push(Item::action(t!("Yeniden adlandır"), icon(L::TextCursorInput), act(&me, |v, w, cx| v.begin_rename(w, cx))).hint("F2"));
+                }
+                // (Shift held at the click deletes for good, as Shift+Del does: Discord 2026-12-25)
+                menu.items.push(Item::action(t!("Sil"), icon(L::Trash), act(&me, |v, w, cx| v.delete_selected(w.modifiers().shift, w, cx))).hint("Del"));
+            }
+            if background || self.selected_is_single_dir() {
+                menu.items.push(Item::action(t!("Yapıştır"), icon(L::ClipboardPaste), act(&me, move |v, w, cx| {
+                    if background { v.paste(w, cx); } else { v.paste_into_selected(w, cx); }
+                })).enabled(crate::ops::cloud_clipboard() || crate::archive_view::can_paste_files()));
+            }
+            if background {
+                menu.items.push(Item::action(t!("Yenile"), icon(L::RotateCw), act(&me, |v, _, cx| v.refresh(cx))));
+            }
+            fluent_menu::show_context(menu, window.mouse_position(), window, cx);
+            return;
+        }
+        // Linux: a share of a server has no path before it is connected, so the menus below took a click on one for the background
+        #[cfg(target_os = "linux")]
+        if !background && !self.selected.is_empty() && self.location().path().is_some_and(|p| rf_win::network::server_root(p).is_some()) {
+            let me = cx.entity().downgrade();
+            let mut menu = Menu::default();
+            menu.items.push(Item::action(t!("Aç"), icon(L::FolderOpen), act(&me, |v, _, cx| v.open_from_menu(cx))).hint(crate::keymap_editor::menu_keys("Enter", cx)));
+            if !self.is_picking() && let Some(uri) = self.selected_network_place() {
+                let pin = rf_win::gvfs::folder_address(&uri).filter(|_| cx.global::<crate::settings::Settings>().menu.pin);
+                menu.items.extend(self.network_place_rows(uri, &me, cx));
+                if let Some(address) = pin {
+                    menu.items.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(&me, move |v, _, cx| v.pin(PathBuf::from(&address), cx))));
+                }
+            }
+            fluent_menu::show_context(menu, window.mouse_position(), window, cx);
+            return;
+        }
         if matches!(self.location(), rf_core::history::Location::Shell { .. }) {
             if shift_down() {
                 self.show_shell_folder_menu(background, cx);
@@ -187,55 +338,35 @@ impl FolderView {
         let Some(dir) = self.menu_dir(&items) else { return };
         let background = background || items.is_empty();
         let me = cx.entity().downgrade();
-        let menu = if background { self.background_menu(&me, &dir, cx) } else { self.items_menu(&me, &dir, &items, cx) };
+        let menu = if background { self.background_menu(&me, &dir, cx) } else { self.items_menu(&me, &dir, &items, crate::theme::Palette::for_window(window).text, cx) };
         // Shell items in the background: QueryContextMenu can take a second with slow extensions.
         let target = if background { ShellTarget::Background(dir.clone()) } else { ShellTarget::Items(items.clone()) };
-        // the shell items are asked for before the menu's window is made, so that the window can wait for them a moment
+        // Start the shell and Send to together. The popup waits for the merged rows (issue 1998).
         let pkg_items = if background { vec![dir.clone()] } else { items.clone() };
         let job = match self.prepared_menu.take() {
             Some(p) if !background && p.key == items && p.at.elapsed() < PREPARED_FOR => p.job,
             _ => start_menu_job(target, pkg_items, background),
         };
         let pos = window.mouse_position();
-        // The menu opens once, with the shell's items in it, when they come within `SHELL_WAIT` (issues 4146, 4058: it opened at
-        // once without them, "Show more options" showed for a moment and then went, or was replaced by the extensions' rows, and
-        // the window changed its size right after it opened). A slow extension does not hold it longer: past the limit it opens
-        // as before and the items join it when they come.
-        let MenuJob { mut first, later, open_with } = job;
-        match first.try_recv() {
-            Ok(None) => {
-                cx.spawn_in(window, async move |this, cx| {
-                    for _ in 0..SHELL_WAIT_STEPS {
-                        cx.background_executor().timer(SHELL_WAIT_STEP).await;
-                        match first.try_recv() {
-                            Ok(None) => continue,
-                            Ok(Some(v)) => first = ready_first(v),
-                            Err(_) => {}
-                        }
-                        break;
-                    }
-                    let job = MenuJob { first, later, open_with };
-                    let _ = this.update_in(cx, |v, window, cx| v.open_context_menu(menu, pos, background, dir, items, job, window, cx));
-                })
-                .detach();
-                return;
-            }
-            Ok(Some(v)) => first = ready_first(v),
-            Err(_) => {}
+        // With Windows' own rows under "Show more options" the menu opens at once: our rows are all there without them, those of the
+        // file's type (Install, Mount, Extract) too. The row is there from the start and stays, so nothing moves when they come
+        // (issues 368, 5948: it showed for a moment and went, or came late).
+        // Listed in the menu itself they change its height, so there the row is held back and the menu waits for them a moment
+        // (issues 1998, 4146, 4058). So it is where no rows can come: inside an archive, on an FTP or SFTP server,
+        // and on Linux.
+        let inline_more = cx.global::<crate::settings::Settings>().menu.effective_inline_more();
+        // (told by the names: a disk that sleeps or a share that is gone must not hold the menu. A folder named like an archive waits as
+        // well, no harm)
+        let by_name = crate::archive_view::is_browsable_path_by_name;
+        let in_archive = if background { by_name(&dir) } else { items.iter().any(|p| p.parent().is_some_and(by_name)) };
+        let menu_view = if inline_more || in_archive || rf_win::ftp::is_remote(&dir) || !cfg!(windows) {
+            fluent_menu::show_context_holding(menu, pos, "more", window, cx)
+        } else {
+            fluent_menu::show_context_at_once(menu, pos, act(&me, move |v, w, cx| v.show_native_menu(background, w, cx)), window, cx)
+        };
+        if !background {
+            self.prepare_again_after(&menu_view, items.clone(), cx);
         }
-        self.open_context_menu(menu, pos, background, dir, items, MenuJob { first, later, open_with }, window, cx);
-    }
-
-    /// The second half of [`Self::show_context_menu`]: opens `menu` at `pos` and fills it from `job` as the shell's parts come.
-    #[allow(clippy::too_many_arguments)]
-    fn open_context_menu(&mut self, menu: Menu, pos: Point<Pixels>, background: bool, dir: PathBuf, items: Vec<PathBuf>, job: MenuJob, window: &mut Window, cx: &mut Context<Self>) {
-        let me = cx.entity().downgrade();
-        // "Show more options" is held back until the shell's items have come, so that it does not show for a moment and go where
-        // there are none (issue 368), and is added (or, with the shell's items in the menu itself, replaced by them) when something
-        // comes after all. It is taken out before the menu's window is made: taken out after, the window opened with its height and
-        // then shrank (issues 4146, 4058: it was held back only where it had come back empty the last time for the same kind of
-        // item, so the first menu of each kind opened with it and changed size).
-        let menu_view = fluent_menu::show_context_holding(menu, pos, "more", window, cx);
         // The user's own programs for the first selected file's type (Settings > File types): read with their icons
         // on the Open with task below, never on the UI thread (a registry read here would stall the click).
         let send_to = !background && send_to_fits(&items, cx);
@@ -250,6 +381,8 @@ impl FolderView {
         // Our own "Set as desktop background" stands for one picture: Windows' row of the same name goes then (issue 2007: both were
         // listed). With several pictures it stays, since Windows makes a slideshow of them and ours does not.
         let own_wallpaper = !background && items.len() == 1 && rf_win::fileactions::is_image(&items[0]);
+        // (as `items_menu` decides it: the row and the entry it replaces go together)
+        let own_scan = !background && items.len() == 1 && self.selected_is_single_dir() && scans_with_rustytree(&items[0], cx);
         let MenuJob { first: rx, later: rx_later, open_with: rx_ow } = job;
         let menu_weak = menu_view.downgrade();
         // "Open with" on its own thread (issue 2115, 2756): it must not wait for the menu job above.
@@ -261,11 +394,12 @@ impl FolderView {
         // background task as the handlers: `programs_for` is a registry read, `get_image` a
         // shell call, and neither may run on the UI executor this coroutine runs on.
         let ow_first = if background { None } else { items.first().cloned() };
+        let ow_only = ow_ext.as_deref().is_some_and(|e| rf_core::openrules::only_these(&rf_win::openrules::rules(), e.trim_start_matches('.')));
         let others_ext = ow_ext.clone();
         cx.spawn(async move |_, cx| {
             let (apps, own, others) = cx
                 .background_spawn(async move {
-                    let apps = rx_ow.await.unwrap_or_default();
+                    let mut apps = rx_ow.await.unwrap_or_default();
                     let own: Vec<OwnProgram> = ow_first
                         .map(|f| rf_win::openrules::programs_for(&f))
                         .unwrap_or_default()
@@ -275,6 +409,10 @@ impl FolderView {
                             (program, icon)
                         })
                         .collect();
+                    // the user wants their own list alone for this type (issue 2970)
+                    if ow_only && !own.is_empty() {
+                        apps.clear();
+                    }
                     // Linux has no chooser to hand "Choose another app" to: its programs are a submenu, read here too
                     #[cfg(target_os = "linux")]
                     let others = others_ext.as_deref().map(rf_win::openwith::other_apps).unwrap_or_default();
@@ -341,6 +479,9 @@ impl FolderView {
                         if own_wallpaper {
                             shell.retain(|it| !it.verb.eq_ignore_ascii_case("setdesktopwallpaper"));
                         }
+                        if own_scan {
+                            shell.retain(|it| !is_rustytree_entry(it));
+                        }
                         split_shell_items(&me, session, shell, background, &send_names, cx)
                     }
                     Err(e) => {
@@ -349,8 +490,13 @@ impl FolderView {
                     }
                 };
                 let _ = _open_with;
+                // (inalterm as the terminal: Windows Terminal's packaged "Open in Terminal" goes; our row, named inalterm, stays)
+                let mut packaged = packaged;
+                if rf_win::shell::is_inalterm_selected() {
+                    packaged.retain(|p| !rf_win::pkgverbs::is_windows_terminal_family(&p.family));
+                }
                 let more = with_packaged(Some(&me), packaged, more, &cx.global::<crate::settings::Settings>().menu, &names);
-                let inline = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
+                let inline = cx.global::<crate::settings::Settings>().menu.effective_inline_more();
                 if let Some(m) = menu_weak.upgrade() {
                     m.update(cx, |m, cx| {
                         m.set_pending("more", more, cx);
@@ -420,35 +566,86 @@ impl FolderView {
         if items.is_empty() || self.menu_dir(&items).is_none() {
             return;
         }
-        if self.prepared_menu.as_ref().is_some_and(|p| p.key == items && p.at.elapsed() < PREPARED_FOR) {
+        if self.prepared_menu.as_ref().is_some_and(|p| p.key == items && p.at.elapsed() < RENEW_AFTER) {
             return;
         }
+        self.prepare_menu(items, RENEWALS, cx);
+    }
+
+    /// Builds the menu of `items` ahead, and builds it anew up to `renewals` times while the pointer rests and nothing used it.
+    fn prepare_menu(&mut self, items: Vec<PathBuf>, renewals: u8, cx: &mut Context<Self>) {
         let job = start_menu_job(ShellTarget::Items(items.clone()), items.clone(), false);
-        self.prepared_menu = Some(PreparedMenu { key: items, at: std::time::Instant::now(), job });
+        let at = std::time::Instant::now();
+        self.prepared_menu = Some(PreparedMenu { key: items.clone(), at, job });
+        if renewals == 0 {
+            return;
+        }
+        let serial = self.prefetch_serial;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RENEW_AFTER).await;
+            let _ = this.update(cx, |v, cx| {
+                let unused = v.prepared_menu.as_ref().is_some_and(|p| p.at == at);
+                if unused && v.prefetch_serial == serial && !fluent_menu::is_open(cx) && !v.native_menu && v.renaming.is_none() {
+                    v.prepare_menu(items, renewals - 1, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The menu `menu` of `items` took the prepared one with it. When it closes and the pointer is still where it was, the next one
+    /// is prepared: no hover comes for a pointer that did not move, and a second right click there waited for the shell (issue 6605).
+    fn prepare_again_after(&mut self, menu: &Entity<fluent_menu::MenuView>, items: Vec<PathBuf>, cx: &mut Context<Self>) {
+        // (where the pointer's place is not known, `cursor` says the same always)
+        if !cfg!(windows) || !cx.global::<crate::settings::Settings>().menu.prepare_on_hover {
+            return;
+        }
+        let at = cursor();
+        cx.observe_release(menu, move |v, _, cx| {
+            // (a command of the menu may have renamed the item, or taken it away)
+            let same = cursor() == at && v.selection_paths() == items;
+            if same && v.prepared_menu.is_none() && !fluent_menu::is_open(cx) && !v.native_menu && v.renaming.is_none() {
+                v.prepare_menu(items.clone(), RENEWALS, cx);
+            }
+        })
+        .detach();
+    }
+
+    /// Whether this is a server's list of shares (`\\server`), which is no folder: nothing can be made in it or pasted into it.
+    pub(crate) fn lists_shares(&self) -> bool {
+        self.location().path().is_some_and(|p| rf_win::network::server_root(p).is_some())
     }
 
     fn quick_clipboard(&self, me: &Me, with_items: bool) -> Vec<Quick> {
-        let paste_ok = rf_win::clipboard::can_paste();
+        #[cfg(target_os = "linux")]
+        if self.location().path().is_some_and(|p| rf_win::network::server_root(p).is_some()) {
+            return Vec::new();
+        }
+        let paste_ok = crate::ops::cloud_clipboard() || crate::archive_view::can_paste();
         if !with_items {
+            let paste_ok = paste_ok && !self.lists_shares();
             return vec![
-                Quick::new(L::ClipboardPaste, t!("Yapıştır  (Ctrl+V)"), paste_ok, act(me, |v, w, cx| v.paste(w, cx))).key('p'),
-                Quick::new(L::Wrench, t!("Özellikler  (Alt+Enter)"), true, act(me, |v, _, cx| v.folder_properties(cx))).key('r'),
+                Quick::new(L::ClipboardPaste, t!("Yapıştır  (Ctrl+V)"), paste_ok, act(me, |v, w, cx| v.paste(w, cx))).keys("Ctrl+V").key('p'),
+                Quick::new(L::Wrench, t!("Özellikler  (Alt+Enter)"), true, act(me, |v, _, cx| v.folder_properties(cx))).keys("Alt+Enter").key('r'),
             ];
         }
+        // (the shares of a server, as a drive in the sidebar's menu: Windows offers none of these for them either)
+        let root = crate::status_center::has_root(&self.selection_paths());
         let mut quick = vec![
-            Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), true, act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Move, w, cx))).key('t'),
-            Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))).key('c'),
+            Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), !root, act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Move, w, cx))).keys("Ctrl+X").key('t'),
+            Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))).keys("Ctrl+C").key('c'),
             Quick::new(
                 L::ClipboardPaste,
                 t!("Yapıştır  (Ctrl+V)"),
                 paste_ok,
                 act(me, |v, w, cx| if v.selected_is_single_dir() { v.paste_into_selected(w, cx) } else { v.paste(w, cx) }),
             )
+            .keys("Ctrl+V")
             .key('p'),
-            Quick::new(L::TextCursorInput, t!("Yeniden adlandır  (F2)"), true, act(me, |v, w, cx| v.rename_selection(w, cx))).key('m'),
+            Quick::new(L::TextCursorInput, t!("Yeniden adlandır  (F2)"), !root, act(me, |v, w, cx| v.rename_selection(w, cx))).keys("F2").key('m'),
             Quick::new(L::Share2, t!("Paylaş"), true, act(me, |v, w, cx| v.share(w, cx))),
-            Quick::new(L::Trash, t!("Sil  (Del)"), true, act(me, |v, w, cx| v.delete_selected(false, w, cx))).key('d'),
-            Quick::new(L::Wrench, t!("Özellikler  (Alt+Enter)"), true, act(me, |v, _, cx| v.properties(cx))).key('r'),
+            Quick::new(L::Trash, t!("Sil  (Del)"), !root, act(me, |v, w, cx| v.delete_selected(w.modifiers().shift, w, cx))).keys("Del").key('d'),
+            Quick::new(L::Wrench, t!("Özellikler  (Alt+Enter)"), true, act(me, |v, _, cx| v.properties(cx))).keys("Alt+Enter").key('r'),
         ];
         // (Share is Windows' share sheet: Linux has none, and the button did nothing there)
         if cfg!(target_os = "linux") {
@@ -457,7 +654,8 @@ impl FolderView {
         quick
     }
 
-    fn items_menu(&self, me: &Me, dir: &std::path::Path, items: &[PathBuf], cx: &mut Context<Self>) -> Menu {
+    /// `text` is the menu's text colour, for the line icon of "Open" in the Explorer look.
+    fn items_menu(&self, me: &Me, dir: &std::path::Path, items: &[PathBuf], text: gpui::Hsla, cx: &mut Context<Self>) -> Menu {
         let single_dir = items.len() == 1 && self.selected_is_single_dir();
         // Members of an archive (ZIP, 7z, RAR... opened like a folder) have no file of their own: the rows that need one are left out
         // (a shortcut, running as administrator, compressing, tags, the Shelf, the terminal...), and the few that make sense take an
@@ -468,7 +666,8 @@ impl FolderView {
         let single_archive = items.len() == 1
             && !single_dir
             && cx.global::<crate::settings::Settings>().browse_archives
-            && ((items[0].exists() && crate::archive_view::is_browsable(&items[0]))
+            // (the name first: the disk was asked about every file right-clicked, and a sleeping share held the window for that)
+            && ((crate::archive_view::may_be_archive_name(&items[0]) && items[0].exists() && crate::archive_view::is_browsable(&items[0]))
                 || (in_archive && crate::archive_view::is_browsable_by_name(&items[0])));
         let has_files = !self.selected_is_single_dir() || items.len() > 1;
         let target_dir = if single_dir { items[0].clone() } else { dir.to_path_buf() };
@@ -476,7 +675,11 @@ impl FolderView {
         let (mp, show_flatten, explorer_theme) = (prefs.menu.clone(), prefs.show_flatten, prefs.windows_file_explorer_theme);
         let mut v: Vec<Item> = Vec::new();
 
-        let open_icon = if explorer_theme {
+        // (Settings › "Plain icon beside Open" keeps the line icon in the Explorer look too, issue 6427; in the text's colour as the
+        // glyphs of the other rows, since this icon has no Windows glyph and would be drawn blue)
+        let open_icon = if explorer_theme && mp.open_plain_icon {
+            MenuIcon::Tinted(L::SquareArrowOutUpRight, text)
+        } else if explorer_theme {
             items
                 .first()
                 .and_then(|path| {
@@ -484,14 +687,15 @@ impl FolderView {
                     self.images.update(cx, |images, cx| images.shell_icon_ui(&parsing, 16, cx))
                 })
                 .map(MenuIcon::Image)
-                // Settings › "Windows' icons while pictures load": while that one is on its way, the icon its row shows (one per type,
-                // most often at hand already), or none; never ours
+                // while that one is on its way, the icon its row shows, which is most often at hand already (issues 3393, 3571: the
+                // menu is built once, so its first opening showed a plain outline); with Settings › "Windows' icons while pictures
+                // load", none rather than ours when the row has none either
                 .or_else(|| {
-                    let first_is_dir = single_dir || items.first().is_some_and(|p| p.is_dir());
-                    if !crate::settings::windows_placeholder_icons_for(first_is_dir) {
-                        return None;
+                    if let Some(img) = items.first().and_then(|p| self.row_icon_of(p, cx)) {
+                        return Some(MenuIcon::Image(img));
                     }
-                    Some(items.first().and_then(|p| self.row_icon_of(p, cx)).map(MenuIcon::Image).unwrap_or(MenuIcon::None))
+                    let first_is_dir = single_dir || items.first().is_some_and(|p| p.is_dir());
+                    crate::settings::windows_placeholder_icons_for(first_is_dir).then_some(MenuIcon::None)
                 })
                 .unwrap_or_else(|| {
                     if single_dir {
@@ -547,7 +751,7 @@ impl FolderView {
                     Some(ix) if !mp.open_in_background_tab => {
                         v[ix] = v[ix].clone().side(L::SquarePlus, t!("Yeni sekmede aç"), false, run)
                     }
-                    _ => v.push(Item::action(t!("Yeni sekmede aç"), icon(L::SquarePlus), run)),
+                    _ => v.push(Item::action(t!("Yeni sekmede aç"), icon(L::SquarePlus), run).hint(crate::keymap_editor::menu_keys("Shift+Enter", cx))),
                 }
             }
             if mp.open_in_background_tab {
@@ -570,7 +774,10 @@ impl FolderView {
                 })));
             }
         }
-        if has_files {
+        // (Settings › "Programs without Open with": for programs alone with Shift only, or with "Always show every command", as `full`
+        // below: issue 3017)
+        let (leave_out, all) = (cx.global::<crate::settings::Settings>().menu_programs_no_open_with, cx.global::<crate::settings::Settings>().menu_show_all);
+        if has_files && (!leave_out || all || shift_down() || open_with_fits(items, |p| !rf_win::openrules::programs_for(p).is_empty())) {
             let icon = icon(L::LayoutGrid);
             v.push(Item::Sub { hint: None,
                 mnemonic: None,
@@ -580,7 +787,13 @@ impl FolderView {
                 click: None,
             });
         }
-        if explorer_theme && rf_win::clipboard::can_paste() {
+        #[cfg(windows)]
+        if mp.open_in_bridge && let Some(exe) = BRIDGE.get()
+            && let Some(file) = bridge_file(items, single_dir, in_archive)
+        {
+            v.push(bridge_row(me, exe, file.clone()));
+        }
+        if explorer_theme && (crate::ops::cloud_clipboard() || crate::archive_view::can_paste()) {
             v.push(
                 Item::action(
                     t!("Yapıştır"),
@@ -610,11 +823,13 @@ impl FolderView {
                     // (its keys apart from its name: as a row of its own they go to the shortcut column, issue 1400)
                     .side_keys("Ctrl+Alt+C"),
             );
-            let mut row = Item::action(t!("Adı kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_names(false, cx)));
-            if has_files {
-                row = row.side(L::TextCursorInput, t!("Adı uzantısız kopyala"), false, act(me, |v, _, cx| v.copy_names(true, cx)));
+            if mp.copy_name {
+                let mut row = Item::action(t!("Adı kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_names(false, cx)));
+                if has_files {
+                    row = row.side(L::TextCursorInput, t!("Adı uzantısız kopyala"), false, act(me, |v, _, cx| v.copy_names(true, cx)));
+                }
+                v.push(row);
             }
-            v.push(row);
         }
         // The commands seldom needed come with Shift held (Shift+right-click, Shift+F10), as Explorer's extended commands do, or always
         // with Settings › General › "Always show every command" (the full menus are long).
@@ -625,11 +840,11 @@ impl FolderView {
             let held = items.to_vec();
             v.push(Item::action(t!("Kullanan programlar"), icon(L::Lock), act(me, move |v, w, cx| v.show_lockers(held.clone(), w, cx))));
             // past the Recycle Bin, as Shift+Delete (issue 458: it was only the shortcut)
-            v.push(Item::action(t!("Kalıcı olarak sil"), icon(L::TrashOff), act(me, |v, w, cx| v.delete_selected(true, w, cx))).hint(crate::keymap_editor::menu_keys("Shift+Del", cx)));
+            v.push(Item::action(t!("Kalıcı olarak sil"), icon(L::TrashOff), act(me, |v, w, cx| v.delete_selected(true, w, cx))).hint(crate::keymap_editor::menu_keys("Shift+Del", cx)).enabled(!crate::status_center::has_root(items)));
         }
         if full && mp.create_shortcut && !in_archive {
             let link_items = items.to_vec();
-            v.push(Item::action(t!("Kısayol oluştur"), icon(L::Link), move |_, _| create_shortcuts(link_items.clone())));
+            v.push(Item::action(t!("Kısayol oluştur"), icon(L::Link), move |_, cx| create_shortcuts(link_items.clone(), cx)));
         }
         // in the normal menu too when several items in a plain folder are selected (issue 3041: the website names this command
         // but only the full menu showed it and Show more options holds the shell rows only)
@@ -654,9 +869,15 @@ impl FolderView {
                 crate::file_tools::open_export_file_list(v, w, cx);
             })));
         }
+        // (in the short menu too: whoever installs the add-on wants it at hand, and its own entry was a submenu away)
+        if single_dir && !in_archive && scans_with_rustytree(&target_dir, cx) {
+            v.push(rustytree_row(&target_dir));
+        }
+        #[cfg(windows)]
+        v.extend(pin_to_start_row(me, items, single_dir, in_archive, cx));
         if single_dir {
             tools.push(Item::Separator);
-            if crate::archive_view::split(&target_dir).is_none() && !rf_win::ftp::is_remote(&target_dir) {
+            if mp.disk_usage && full && crate::archive_view::split(&target_dir).is_none() && !rf_win::ftp::is_remote(&target_dir) {
                 let d = target_dir.clone();
                 tools.push(Item::action(t!("Disk kullanımını göster"), icon(L::ChartPie), act(me, move |_, _, cx| {
                     cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
@@ -742,22 +963,7 @@ impl FolderView {
         if items.len() == 1 {
             let p = items[0].clone();
             if rf_win::fileactions::is_image(&p) {
-                v.push(Item::action(t!("Masaüstü arka planı yap"), icon(L::Monitor), move |_, _| {
-                    let p = p.clone();
-                    std::thread::spawn(move || {
-                        // A picture inside an archive has no file of its own: Windows was given the path inside the archive, could not
-                        // read it and left a plain colour (the background turned purple and pink). It is
-                        // extracted first, into the app's own folder (not the temp folder, which is cleaned after two days: the
-                        // background must still be there next week).
-                        let Some(real) = wallpaper_file(&p) else {
-                            log::warn!("wallpaper: the picture could not be extracted from its archive");
-                            return;
-                        };
-                        if let Err(e) = rf_win::fileactions::set_wallpaper(&real) {
-                            log::warn!("wallpaper: {e:#}");
-                        }
-                    });
-                }));
+                v.push(background_item(p));
             } else if rf_win::fileactions::is_msi(&p) && !in_archive {
                 // a Windows Installer package: the verbs Windows gives it (it has no "run as administrator"; the installer asks for it
                 // itself), as in Explorer's menu (issue 211)
@@ -792,7 +998,7 @@ impl FolderView {
                         }
                     });
                 }));
-            } else if rf_win::fileactions::is_runnable(&p) && !in_archive {
+            } else if !in_archive && (rf_win::fileactions::is_runnable(&p) || rf_win::fileactions::is_program_shortcut(&p)) {
                 let run = move |_: &mut Window, _: &mut App| {
                     let p = p.clone();
                     rf_win::sta::run(move |owner| {
@@ -812,26 +1018,34 @@ impl FolderView {
             v.push(Item::action(t!("Yazı tipini yükle"), icon(L::Type), move |w, cx| {
                 let fonts = fonts.clone();
                 let title = format!("{} {}", t!("Yazı tipi yükleniyor:"), crate::i18n::items(fonts.len()));
-                crate::status_center::start_with(cx, title, move |_| {
-                    for f in &fonts {
+                crate::status_center::start_with(cx, title, move |t| {
+                    let total = fonts.len() as u32;
+                    let installed = fonts.iter().enumerate().try_for_each(|(done, f)| {
+                        // Cancel stops between two fonts (issue 5672)
+                        if t.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        (t.on_progress)(total, done as u32, f.file_name().map(|n| n.to_string_lossy().into_owned()));
                         // (a font inside an archive is installed from a copy extracted first)
                         let real = if f.exists() { Some(f.clone()) } else { crate::archive_view::real_copy(f) };
                         let real = real.ok_or_else(|| anyhow::anyhow!("{}", t!("Arşivden çıkarılamadı")))?;
-                        rf_win::fileactions::install_font_for_user(&real)?;
-                    }
-                    Ok(true)
+                        rf_win::fileactions::install_font_for_user(&real).map(drop)
+                    });
+                    // (also after a failure: the fonts before it are installed)
+                    rf_win::fileactions::fonts_changed();
+                    installed.map(|()| !t.cancel.load(std::sync::atomic::Ordering::Relaxed))
                 }, None);
                 let _ = w;
             }));
         }
-        // Print, for files Windows has a print command for (issue 1125; a switch in Settings, off by default). Looked up for a short
-        // selection only: each file's type is asked.
-        if mp.print && !in_archive && !items.is_empty() && items.len() <= 32 && items.iter().all(|p| p.is_file() && rf_win::fileactions::has_verb(p, "print")) {
+        // Print, for files a program on this PC has a print command for (issue 1125; a switch in Settings, off by default). Looked up
+        // for a short selection only: each file's type is asked.
+        if mp.print && !in_archive && !items.is_empty() && items.len() <= 32 && items.iter().all(|p| p.is_file() && rf_win::fileactions::can_print(p)) {
             let files = items.to_vec();
             v.push(Item::action(t!("Yazdır"), icon(L::Printer), move |_, _| {
                 let files = files.clone();
                 rf_win::sta::run(move |owner| {
-                    if let Err(e) = rf_win::ctxmenu::invoke_verb(owner, &ShellTarget::Items(files), "print", cursor()) {
+                    if let Err(e) = rf_win::fileactions::print(owner, files, cursor()) {
                         log::warn!("print: {e:#}");
                     }
                 });
@@ -853,8 +1067,9 @@ impl FolderView {
             });
         }
         // the converter's rows (pictures, archives, text and documents, PDF pages, tables, audio, video): the same rows the convert
+        let folders = self.selected_are_dirs();
         // ring offers while dragging; fall back to our fork's converter for extra formats (subtitles, YAML/TOML/XML, etc.).
-        if mp.convert && !in_archive && !items.is_empty() {
+        if mp.convert && !in_archive && !folders && !items.is_empty() {
             if let Some(rows) = convert_rows(items) {
                 v.push(Item::sub(t!("Dönüştür"), icon(L::Replace), rows));
             } else {
@@ -864,6 +1079,10 @@ impl FolderView {
                 }
             }
         }
+        // every picture in a folder (issue 1151). In the full menu only: whether the folder has any is not known before it is read
+        if full && mp.convert && !in_archive && folders && let Some(rows) = folder_convert_rows(items) {
+            v.push(Item::sub(t!("Resimleri dönüştür"), icon(L::Replace), rows));
+        }
         // a .torrent file, with HyperDownload installed: downloaded next to it
         if items.len() == 1
             && items[0].extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent"))
@@ -871,31 +1090,17 @@ impl FolderView {
             && crate::addons::installed(crate::hyperdownload::ID).is_some()
         {
             let file = items[0].clone();
-            v.push(Item::action(t!("HyperDownload ile indir"), icon(L::Download), move |_, cx| {
+            v.push(Item::action(t!("hyperdownload ile indir"), icon(L::Download), move |_, cx| {
                 let dir = file.parent().map(|d| d.to_path_buf()).unwrap_or_default();
                 crate::hyperdownload::download_torrent(file.clone(), dir, cx)
             }));
         }
         let extract_from = v.len();
         if mp.compress && !items.is_empty() && items.iter().all(|p| rf_archive::is_supported(p)) {
-            use crate::status_center::ExtractTo;
-            let list = items.to_vec();
-            let sub_items = extract_menu(items);
-            // a click on "Çıkar" itself extracts at once, as a click on "Sıkıştır" compresses (Settings › Files and folders)
-            use crate::settings::QuickExtract as X;
-            let quick = match cx.global::<crate::settings::Settings>().quick_extract {
-                X::Menu => None,
-                X::Named => Some(ExtractTo::Named),
-                X::Smart => Some(ExtractTo::Smart),
-                X::Here => Some(ExtractTo::Here),
-            };
-            v.push(match quick {
-                Some(to) => {
-                    let list = list.clone();
-                    Item::sub_click(t!("Çıkar"), icon(L::FolderOutput), sub_items, move |_, cx| crate::status_center::extract_to(cx, list.clone(), to.clone()))
-                }
-                None => Item::sub(t!("Çıkar"), icon(L::FolderOutput), sub_items),
-            });
+            v.push(extract_item(items, cx));
+        } else if mp.compress && in_archive && let Some(archive) = crate::archive_view::archive_of_all(items) {
+            // files and folders inside an open archive: only what is selected comes out (issue 6925)
+            v.push(extract_members_item(items, &archive, cx));
         }
         raise(&mut v, extract_from, &mut type_at);
         // in a tag's view: take that tag off here, without going to the item's folder (issue 469)
@@ -911,6 +1116,16 @@ impl FolderView {
         }
         if mp.tags && !in_archive {
             v.push(Item::sub(t!("Etiketler"), icon(L::Tag), tag_items(me, items, cx)));
+            // outside a tag's view, where "Remove tag" already takes that one tag off (issue 4904)
+            if !matches!(self.location(), rf_core::history::Location::Tag(_))
+                && cx.global::<crate::tags::Tags>().0.any_tagged(items)
+            {
+                let paths = items.to_vec();
+                v.push(Item::action(t!("Tüm etiketleri kaldır"), icon(L::Tag), act(me, move |_, _, cx| {
+                    crate::tags::update(cx, |t| t.clear(&paths));
+                    cx.notify();
+                })));
+            }
         }
         if mp.select {
             v.push(Item::sub(t!("Seç"), icon(L::SquareCheck), select_items(me, true, self.is_compared(), cx)));
@@ -944,7 +1159,7 @@ impl FolderView {
             v.push(Item::Separator);
             let d = target_dir.clone();
             v.push(with_admin_terminal(
-                Item::action(t!("Terminalde aç"), icon(L::SquareTerminal), {
+                Item::action(terminal_labels().0, icon(L::SquareTerminal), {
                     let d = d.clone();
                     move |_, _| open_terminal(d.clone())
                 })
@@ -952,9 +1167,10 @@ impl FolderView {
                 &d,
             ));
         }
-        if single_dir && can_open_terminal(&target_dir) && crate::addons::installed(INALTERM).is_some() {
-            let d = target_dir.clone();
-            v.push(Item::action(t!("inalterm'de aç"), icon(L::SquareTerminal), move |_, _| open_in_inalterm(d.clone())));
+        if single_dir && can_open_terminal(&target_dir) {
+            if let Some(row) = inalterm_row(&target_dir) {
+                v.push(row);
+            }
         }
         if self.home_target().is_some() {
             // Home's recent items: take one off this list (issue 2360). The file stays, and Windows' own recent items are left
@@ -985,9 +1201,13 @@ impl FolderView {
             v.push(Item::action(t!("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.properties(cx))).hint(crate::keymap_editor::menu_keys("Alt+Enter", cx)));
         }
         let mut quick = self.quick_clipboard(me, true);
-        if explorer_theme {
-            quick.retain(|q| !matches!(q.icon, L::ClipboardPaste | L::Wrench));
-        }
+        // The Properties switch in Settings (issue 5140): the Explorer look has a row for it, the default look the wrench of the
+        // quick bar, which stayed there with the switch off.
+        quick.retain(|q| match q.icon {
+            L::Wrench => !explorer_theme && mp.properties,
+            L::ClipboardPaste => !explorer_theme,
+            _ => true,
+        });
         if in_archive {
             // (Windows' share sheet needs real files)
             quick.retain(|q| q.icon != L::Share2);
@@ -1024,11 +1244,32 @@ impl FolderView {
         let group = self.group;
         let mp = cx.global::<crate::settings::Settings>().menu.clone();
         let mut v: Vec<Item> = Vec::new();
-        v.push(Item::sub(t!("Sayfa düzeni"), icon(L::LayoutGrid), layout_items(me, mode, self.grid_style, cx)));
-        v.push(Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_items(me, sort, self.sort_offers(cx), self.property_sort_items(me, cx))));
-        let mut group_menu = group_items(me, group, self.items_have_paths());
-        group_menu.extend(self.property_group_items(me, cx));
-        v.push(Item::sub(t!("Gruplandır"), icon(L::ListTree), group_menu));
+        if mp.layout {
+            v.push(Item::sub(t!("Sayfa düzeni"), icon(L::LayoutGrid), layout_items(me, mode, self.grid_style, cx)));
+        }
+        if mp.sort {
+            let mut sort_menu = sort_items(me, sort, self.sort_offers(cx), self.property_sort_items(me, cx));
+            if self.can_pin_folder_layout(cx) {
+                sort_menu.push(Item::Separator);
+                sort_menu.push(
+                    Item::action(t!("Bu klasörün düzenini koru"), icon(L::Pin), act(me, |v, _, cx| v.toggle_pin_folder_layout(cx)))
+                        .checked(self.is_folder_layout_pinned(cx)),
+                );
+            }
+            v.push(Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_menu));
+        }
+        if mp.group_by {
+            let mut group_menu = group_items(me, group, self.items_have_paths());
+            group_menu.extend(self.property_group_items(me, cx));
+            if self.can_pin_folder_layout(cx) {
+                group_menu.push(Item::Separator);
+                group_menu.push(
+                    Item::action(t!("Bu klasörün düzenini koru"), icon(L::Pin), act(me, |v, _, cx| v.toggle_pin_folder_layout(cx)))
+                        .checked(self.is_folder_layout_pinned(cx)),
+                );
+            }
+            v.push(Item::sub(t!("Gruplandır"), icon(L::ListTree), group_menu));
+        }
         if mp.refresh {
             v.push(Item::action(t!("Yenile"), icon(L::RotateCw), act(me, |v, _, cx| v.refresh(cx))).hint(crate::keymap_editor::menu_keys("Ctrl+R", cx)));
         }
@@ -1044,11 +1285,14 @@ impl FolderView {
         if redo.is_some() {
             v.push(Item::action(redo_text(redo), icon(L::Redo2), |_, cx| crate::undo::redo(cx)).hint(crate::keymap_editor::menu_keys("Ctrl+Y", cx)));
         }
-        let fallback = Rc::new(own_new_items(me));
-        v.push(Item::Sub { hint: None, mnemonic: None, label: t!("Yeni").into(), icon: icon(L::CirclePlus), items: Sub::Pending { key: "new", fallback: Some(fallback) }, click: None });
+        let shares = self.lists_shares();
+        if !shares {
+            let fallback = Rc::new(own_new_items(me));
+            v.push(Item::Sub { hint: None, mnemonic: None, label: t!("Yeni").into(), icon: icon(L::CirclePlus), items: Sub::Pending { key: "new", fallback: Some(fallback) }, click: None });
+        }
         // (the archive's top level is the archive FILE, which exists: only a real folder is not inside one, issue 447)
         let in_archive = crate::archive_view::split(dir).is_some() && !dir.is_dir();
-        if !in_archive {
+        if !in_archive && !shares {
             v.push(Item::action(t!("Kısayol yapıştır"), icon(L::ClipboardPaste), act(me, |v, w, cx| v.paste_shortcuts(w, cx))).enabled(rf_win::clipboard::has_files()));
             if !rf_win::ftp::is_ftp(dir) && rf_win::clipboard::has_image_or_text() {
                 let d = dir.to_path_buf();
@@ -1062,21 +1306,38 @@ impl FolderView {
             }
         }
         // HyperDownload installed: a link downloaded into this folder (it was only in the command palette)
-        if !in_archive && !rf_win::ftp::is_remote(dir) && crate::addons::installed(crate::hyperdownload::ID).is_some() {
+        if !in_archive && !shares && !rf_win::ftp::is_remote(dir) && crate::addons::installed(crate::hyperdownload::ID).is_some() {
             v.push(Item::action(t!("Bağlantıdan indir…"), icon(L::Download), act(me, |v, w, cx| v.download_from_link(w, cx))));
         }
-        v.push(Item::action(t!("Yolu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx))));
-        let folder = dir.to_path_buf();
-        v.push(Item::action(t!("Adı kopyala"), icon(L::ClipboardCopy), move |_, cx| crate::ops::copy_folder_name(&folder, cx)));
+        // the other pane to this folder (issue 2881); a folder's own menu has "Open in other pane" for the folder clicked
+        if self.dual {
+            let here = self.location().clone();
+            v.push(Item::action(t!("Klasörü diğer panelde göster"), icon(L::Columns2), act(me, move |_, _, cx| cx.emit(FolderEvent::OpenInOtherPane(here.clone())))));
+        }
+        if mp.copy_path {
+            v.push(Item::action(t!("Yolu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx))));
+            if mp.copy_name {
+                let folder = dir.to_path_buf();
+                v.push(Item::action(t!("Adı kopyala"), icon(L::TextCursorInput), move |_, cx| crate::ops::copy_folder_name(&folder, cx)));
+            }
+        }
+        #[cfg(windows)]
+        if mp.open_in_bridge && let Some(exe) = BRIDGE.get()
+            && let Some(folder) = bridge_folder(self.location(), |letter| self.has_local_drive(letter, cx))
+        {
+            v.push(bridge_row(me, exe, folder.clone()));
+        }
         let mut tools: Vec<Item> = Vec::new();
         tools.push(Item::action(t!("Dosya listesini dışa aktar…"), icon(L::FileText), act(me, |v, w, cx| {
             crate::file_tools::open_export_file_list(v, w, cx);
         })));
-        if !self.is_search() && !crate::archive_view::is_browsable_path(dir) && !rf_win::ftp::is_remote(dir) {
-            let d = dir.to_path_buf();
-            tools.push(Item::action(t!("Disk kullanımını göster"), icon(L::ChartPie), act(me, move |_, _, cx| {
-                cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
-            })));
+        if !shares && !self.is_search() && !crate::archive_view::is_browsable_path(dir) && !rf_win::ftp::is_remote(dir) {
+            if mp.disk_usage {
+                let d = dir.to_path_buf();
+                tools.push(Item::action(t!("Disk kullanımını göster"), icon(L::ChartPie), act(me, move |_, _, cx| {
+                    cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
+                })));
+            }
             let fm = self.flat_mode;
             tools.push(Item::sub(
                 t!("Düz görünüm"),
@@ -1106,8 +1367,10 @@ impl FolderView {
             );
         }
         tools.push(Item::Separator);
-        let d = dir.to_path_buf();
-        tools.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(me, move |v, _, cx| v.pin(d.clone(), cx))));
+        if mp.pin {
+            let d = dir.to_path_buf();
+            tools.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(me, move |v, _, cx| v.pin(d.clone(), cx))));
+        }
         let d = dir.to_path_buf();
         tools.push(Item::action(t!("Bu klasörü çubuğa ekle"), icon(L::Bookmark), move |_, cx| {
             crate::bookmarks::add_paths([d.clone()], cx);
@@ -1115,6 +1378,9 @@ impl FolderView {
         v.push(Item::sub(t!("Araçlar"), icon(L::Wrench), tidy_menu_items(tools)));
         if crate::ferry::running(cx) {
             v.push(Item::sub(t!("Ferry ile mesaj gönder"), icon(L::MessageSquare), crate::ferry::message_menu_items(cx)));
+        }
+        if !in_archive && !shares && !self.is_search() && scans_with_rustytree(dir, cx) {
+            v.push(rustytree_row(dir));
         }
         let show_hidden = self.filter.show_hidden;
         if mp.show_hidden {
@@ -1128,16 +1394,15 @@ impl FolderView {
         if mp.terminal && can_open_terminal(dir) {
             let d = dir.to_path_buf();
             v.push(with_admin_terminal(
-                Item::action(t!("Terminalde aç"), icon(L::SquareTerminal), {
+                Item::action(terminal_labels().0, icon(L::SquareTerminal), {
                     let d = d.clone();
                     move |_, _| open_terminal(d.clone())
                 })
                 .hint(crate::keymap_editor::menu_keys("Ctrl+Shift+`", cx)),
                 &d,
             ));
-            if crate::addons::installed(INALTERM).is_some() {
-                let d = dir.to_path_buf();
-                v.push(Item::action(t!("inalterm'de aç"), icon(L::SquareTerminal), move |_, _| open_in_inalterm(d.clone())));
+            if let Some(row) = inalterm_row(dir) {
+                v.push(row);
             }
         }
         // the folder organizer: only where the folder has rules
@@ -1146,7 +1411,7 @@ impl FolderView {
             v.push(Item::action(t!("Klasörü düzenle"), icon(L::WandSparkles), move |w, cx| crate::organizer::organize_folder(d.clone(), w, cx)));
         }
         // Git (Files: initialize / clone from the folder background)
-        if !self.is_search() && !crate::archive_view::is_browsable_path(dir) && mp.git_menu {
+        if !self.is_search() && !shares && !crate::archive_view::is_browsable_path(dir) && mp.git_menu {
             let mut git_items = Vec::new();
             // (inside a repository there is nothing to start and nothing to clone into: issue 1923 found "Clone repository" offered
             // in a folder that is already one; the submenu then only shows when it has something to offer)
@@ -1163,7 +1428,10 @@ impl FolderView {
         v.push(Item::Separator);
         v.push(Item::Sub { hint: None, mnemonic: None, label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None });
         own_access_keys(&mut v);
-        Menu { quick: self.quick_clipboard(me, false), items: v }
+        let mut quick = self.quick_clipboard(me, false);
+        // (the same Properties switch as in the menu of an item, issue 5140)
+        quick.retain(|q| q.icon != L::Wrench || mp.properties);
+        Menu { quick, items: v }
     }
 
     /// F2 from the menu: bulk rename for several items, inline for one.
@@ -1188,14 +1456,53 @@ impl FolderView {
     }
 }
 
-/// The "Open in terminal" row with "as administrator" as its side button, not a row of its own. Linux has no administrator
+/// The "Open in Terminal" row with "as administrator" as its side button, not a row of its own. Linux has no administrator
 /// terminal to open (`rf_linux::shell::open_terminal_admin` fails), so there the row stands alone.
 fn with_admin_terminal(row: Item, dir: &std::path::Path) -> Item {
     if cfg!(target_os = "linux") {
         return row;
     }
     let d = dir.to_path_buf();
-    row.side(L::ShieldCheck, t!("Terminalde yönetici olarak aç"), true, move |_, _| open_terminal_admin(d.clone()))
+    row.side(L::ShieldCheck, terminal_labels().1, true, move |_, _| open_terminal_admin(d.clone()))
+}
+
+/// The terminal rows of a menu for `dir`: "Open in terminal" (named for the terminal chosen) with "as administrator" as its side
+/// button, and inalterm's own row where `inalterm_row` wants it. For the menus that are not the file list's (the sidebar), which
+/// had two rows of their own, always named for Windows Terminal (the user, 2026-12-23).
+pub(crate) fn terminal_rows(dir: &std::path::Path) -> Vec<Item> {
+    let d = dir.to_path_buf();
+    let mut rows = vec![with_admin_terminal(Item::action(terminal_labels().0, icon(L::SquareTerminal), move |_, _| open_terminal(d.clone())), dir)];
+    rows.extend(inalterm_row(dir));
+    rows
+}
+
+/// The "Open in inalterm" row beside the terminal's own, with its administrator button: only while inalterm is installed and is NOT
+/// the terminal chosen. When it is, the terminal row itself is inalterm's (`terminal_labels`) and a second one showed the same row
+/// twice (the user, 2026-12-23); and the row had no way to start inalterm as administrator.
+fn inalterm_row(dir: &std::path::Path) -> Option<Item> {
+    if !inalterm_row_wanted(crate::addons::installed(INALTERM).is_some(), rf_win::shell::is_inalterm_selected()) {
+        return None;
+    }
+    let (d, a) = (dir.to_path_buf(), dir.to_path_buf());
+    Some(
+        Item::action(t!("inalterm'de aç"), icon(L::SquareTerminal), move |_, _| open_in_inalterm(d.clone()))
+            .side(L::ShieldCheck, t!("inalterm'de yönetici olarak aç"), true, move |_, _| open_in_inalterm_admin(a.clone())),
+    )
+}
+
+/// Whether the menus get a row of inalterm's own next to the terminal row (see `inalterm_row`).
+fn inalterm_row_wanted(installed: bool, chosen_terminal: bool) -> bool {
+    installed && !chosen_terminal
+}
+
+/// The terminal rows' names: "Open in inalterm" while inalterm is rustyfiles' terminal (it replaces Windows Terminal's own row in
+/// the menus, user 2026-12-23), else "Open in terminal". (open, as administrator)
+pub(crate) fn terminal_labels() -> (&'static str, &'static str) {
+    #[cfg(windows)]
+    if rf_win::shell::is_inalterm_selected() {
+        return (t!("inalterm'de aç"), t!("inalterm'de yönetici olarak aç"));
+    }
+    (t!("Terminalde aç"), t!("Terminalde yönetici olarak aç"))
 }
 
 /// "Geri al: Silme", or plain "Geri al" when there is nothing to undo.
@@ -1349,8 +1656,8 @@ pub enum BarMenu {
     New,
     Sort,
     /// The "…" button: undo and redo, the selection commands, the folder's properties, Settings (issue 55: as Explorer's "See more"
-    /// menu has them).
-    More,
+    /// menu has them). First the commands the bar had no room for.
+    More(Vec<Item>),
     /// Layout + view toggles; the flags are workspace state shown as check marks.
     View { dual: bool, shelf: bool },
     /// The optional Compress button: the "Sıkıştır" submenu for the selection (discussion 677).
@@ -1369,8 +1676,9 @@ impl FolderView {
         let sort_menu = matches!(&which, BarMenu::Sort);
         let layout_menu = matches!(&which, BarMenu::View { .. });
         let original_icons = explorer_theme && (new_menu || sort_menu || layout_menu);
-        let context_style = matches!(&which, BarMenu::More) || original_icons;
+        let context_style = matches!(&which, BarMenu::More(_)) || original_icons;
         let items = match which {
+            BarMenu::New if self.location().cloud_address().is_some() => vec![own_new_folder(&me), own_new_text(&me)],
             BarMenu::New => {
                 let Some(dir) = self.current_dir() else { return };
                 let menu = Menu { quick: Vec::new(), items: own_new_items(&me) };
@@ -1425,7 +1733,7 @@ impl FolderView {
                 }
                 crate::ferry::menu_items(&sel, cx)
             }
-            BarMenu::More => {
+            BarMenu::More(no_room) => {
                 // (what it holds: `MORE_KEYS`, less what `more_left_out` takes away)
                 let (undo, redo) = crate::undo::next_labels();
                 let none = self.selected.is_empty();
@@ -1488,7 +1796,12 @@ impl FolderView {
                     // (closing the window leaves rustyfiles running with background mode or the Dock: issue 410)
                     (MORE_EXIT, Item::action(t!("Çıkış"), icon(L::LogOut), |_, cx| cx.defer(crate::background::quit_all))),
                 ];
-                crate::fluent_menu::without_stray_separators(keyed.into_iter().filter(|(k, _)| k.is_empty() || !left_out(k)).map(|(_, it)| it).collect())
+                // (the button switched off, or a page that is no folder: it stands there only for what the bar has no room for)
+                let own = self.location().path().is_some() && !st.toolbar_hidden.iter().any(|h| h == "more");
+                let mut v = no_room;
+                v.push(Item::Separator);
+                v.extend(keyed.into_iter().filter(|(k, _)| own && (k.is_empty() || !left_out(k))).map(|(_, it)| it));
+                crate::fluent_menu::without_stray_separators(v)
             }
             BarMenu::Sort => {
                 // Files' layout: Sort ▸ / Group ▸, then the folder/file order; these apply to
@@ -1514,6 +1827,20 @@ impl FolderView {
                 if !cx.global::<crate::settings::Settings>().sync_layout && matches!(self.location(), Location::Path(_) | Location::Shell { .. }) {
                     v.push(Item::Separator);
                     v.push(Item::action(t!("Tüm klasörler için varsayılan yap"), icon(L::CopyCheck), act(&me, |v, _, cx| v.make_layout_default(cx))));
+                    // this folder's layout and columns as the default its subfolders open with
+                    // (issue 3590); the remove is offered only where this folder has a default of its own
+                    v.push(Item::action(t!("Alt klasörler için varsayılan yap"), icon(L::FolderTree), act(&me, |v, _, cx| v.make_folder_default(cx))));
+                    if let Some(p) = self.location().path() {
+                        if crate::layouts::own_default(p, cx).is_some() {
+                            v.push(Item::action(t!("Klasör varsayılanını kaldır"), icon(L::FolderX), act(&me, |v, _, cx| v.remove_folder_default(cx))));
+                        }
+                    }
+                } else if self.can_pin_folder_layout(cx) {
+                    v.push(Item::Separator);
+                    v.push(
+                        Item::action(t!("Bu klasörün düzenini koru"), icon(L::Pin), act(&me, |v, _, cx| v.toggle_pin_folder_layout(cx)))
+                            .checked(self.is_folder_layout_pinned(cx)),
+                    );
                 }
                 v
             }
@@ -1666,6 +1993,10 @@ fn archive_stem(items: &[PathBuf]) -> Option<(PathBuf, String)> {
             first.file_stem().map(|s| s.to_string_lossy().into_owned())
         }
         .unwrap_or_else(|| t!("Arşiv").into())
+    } else if dir.file_name().is_none() {
+        // a drive or filesystem root has no folder name to borrow: "A:" is not a file name, and the
+        // archive came out as a bare ".zip" (issue 5380), so it takes the same fallback as one item
+        t!("Arşiv").into()
     } else {
         rf_core::history::display_name(&dir)
     };
@@ -1726,6 +2057,17 @@ fn convert_targets(items: &[PathBuf]) -> Vec<rf_convert::PictureFormat> {
     rf_convert::picture_targets(exts.iter().map(String::as_str))
 }
 
+/// The "Resimleri dönüştür" submenu's rows for `folders`: every picture format, since what is in them is read only when one is
+/// chosen. None for a folder that has no path of its own (on a phone, on an FTP server).
+fn folder_convert_rows(folders: &[PathBuf]) -> Option<Vec<Item>> {
+    if folders.is_empty() || !folders.iter().all(|p| p.is_absolute() && !rf_win::ftp::is_remote(p)) {
+        return None;
+    }
+    let mut rows = picture_format_rows(folders, &rf_convert::PictureFormat::ALL);
+    rows.extend(options_hint());
+    Some(rows)
+}
+
 /// The archive formats a selection of archives can be turned into: zip, 7z and tar.zst, less the one every item already is. Empty
 /// when an item is no archive rustyfiles reads (told by the name, as for pictures).
 fn archive_convert_targets(items: &[PathBuf]) -> Vec<rf_archive::Format> {
@@ -1742,6 +2084,29 @@ fn archive_convert_targets(items: &[PathBuf]) -> Vec<rf_archive::Format> {
 fn text_convert_targets(items: &[PathBuf]) -> Vec<rf_convert::TextFormat> {
     let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
     rf_convert::text_targets(exts.iter().map(String::as_str))
+}
+
+/// Whether "Open with" is in the first menu of `items` with Settings › "Programs without Open with": not when they are all programs
+/// (.exe, .com). A program is run, seldom opened with another one, and a wrong "Always" there is hard to undo (issue 3017). `own` says
+/// the user chose programs for a file's type (Settings > File types: a disassembler for .exe): that list is in this row, so the row
+/// stays. On Linux .exe files are opened with a program of course (Wine).
+fn open_with_fits(items: &[PathBuf], own: impl Fn(&std::path::Path) -> bool) -> bool {
+    cfg!(not(windows)) || items.iter().any(|p| !matches!(rf_convert::ext_of(p).as_str(), "exe" | "com") || own(p))
+}
+
+#[cfg(all(test, windows))]
+mod open_with_tests {
+    use super::open_with_fits;
+    use std::path::PathBuf;
+
+    #[test]
+    fn programs_alone_have_no_open_with() {
+        let fits = |names: &[&str], own: bool| open_with_fits(&names.iter().map(PathBuf::from).collect::<Vec<_>>(), |_| own);
+        assert!(!fits(&["setup.exe"], false) && !fits(&["A.EXE", "old.com"], false));
+        assert!(fits(&["notes.txt"], false) && fits(&["screen.scr"], false) && fits(&["run.bat"], false));
+        assert!(fits(&["setup.exe", "notes.txt"], false), "a mixed selection keeps it");
+        assert!(fits(&["setup.exe"], true), "the user's own programs for .exe are in it");
+    }
 }
 
 /// The audio formats the selection `items` can be converted to (`rf_convert::audio_targets`); empty when one of them is no audio
@@ -1769,6 +2134,12 @@ fn audio_convert_menu(items: &[PathBuf], targets: &[rf_convert::AudioFormat]) ->
             })
         })
         .collect();
+    // the format the files are in already, with its options first, as for pictures (issue 2847: an MP3 at a lower bitrate)
+    let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
+    if let Some(own) = rf_convert::audio_own_format(exts.iter().map(String::as_str)) {
+        let items = items.to_vec();
+        rows.push(Item::action(format!("{}…", own.label()), icon(L::FileMusic), move |window, cx| audio_options_dialog(items.clone(), own, window, cx)));
+    }
     rows.push(Item::Separator);
     rows.push(Item::action(t!("Shift+tık: seçenekler"), MenuIcon::None, |_, _| {}).enabled(false));
     rows
@@ -2011,10 +2382,10 @@ fn archive_convert_menu(items: &[PathBuf], targets: &[rf_archive::Format]) -> Ve
         .collect()
 }
 
-/// The "Dönüştür" submenu: one row a target format. A click converts every selected picture, next to its original, as the
-/// options last chosen say; a click with Shift held asks for the options first (quality, size). The last row says so.
-fn convert_menu(items: &[PathBuf], targets: &[rf_convert::PictureFormat]) -> Vec<Item> {
-    let mut rows: Vec<Item> = targets
+/// One row a target format. A click converts every picture of `items` (pictures, or folders of them), next to its original, as the
+/// options last chosen say; a click with Shift held asks for the options first (quality, size).
+fn picture_format_rows(items: &[PathBuf], targets: &[rf_convert::PictureFormat]) -> Vec<Item> {
+    targets
         .iter()
         .map(|&format| {
             let items = items.to_vec();
@@ -2029,9 +2400,25 @@ fn convert_menu(items: &[PathBuf], targets: &[rf_convert::PictureFormat]) -> Vec
                 }
             })
         })
-        .collect();
-    rows.push(Item::Separator);
-    rows.push(Item::action(t!("Shift+tık: seçenekler"), MenuIcon::None, |_, _| {}).enabled(false));
+        .collect()
+}
+
+/// The last row of the picture rows: that Shift+click asks for the options.
+fn options_hint() -> [Item; 2] {
+    [Item::Separator, Item::action(t!("Shift+tık: seçenekler"), MenuIcon::None, |_, _| {}).enabled(false)]
+}
+
+/// The "Dönüştür" submenu of pictures: the formats, then the one they are in already.
+fn convert_menu(items: &[PathBuf], targets: &[rf_convert::PictureFormat]) -> Vec<Item> {
+    let mut rows = picture_format_rows(items, targets);
+    // the format the files are in already (issue 2847: a smaller JPEG of a JPEG). It always asks for the options first, hence the "…":
+    // at the usual ones the copy would only be the same again, a little worse
+    let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
+    if let Some(own) = rf_convert::picture_own_format(exts.iter().map(String::as_str)) {
+        let items = items.to_vec();
+        rows.push(Item::action(format!("{}…", own.label()), icon(L::FileImage), move |window, cx| convert_options_dialog(items.clone(), own, window, cx)));
+    }
+    rows.extend(options_hint());
     rows
 }
 
@@ -2071,7 +2458,7 @@ fn convert_options(format: rf_convert::PictureFormat, quality: usize, side: usiz
 
 #[cfg(test)]
 mod convert_tests {
-    use super::{archive_convert_targets, convert_options, convert_sides};
+    use super::{archive_convert_targets, convert_options, convert_sides, folder_convert_rows};
 
     #[test]
     fn archives_are_offered_the_other_archive_formats() {
@@ -2083,6 +2470,16 @@ mod convert_tests {
         assert_eq!(archive_convert_targets(&[p("a.zip"), p("b.7z")]), [Format::Zip, Format::SevenZ, Format::TarZst], "a mixed selection");
         assert!(archive_convert_targets(&[p("a.zip"), p("b.txt")]).is_empty(), "not all archives");
         assert!(archive_convert_targets(&[]).is_empty());
+    }
+
+    /// Issue 1151: a folder is offered every format, and the hint; one that is not on a drive is offered nothing.
+    #[test]
+    fn a_folder_is_offered_every_picture_format() {
+        let here = std::env::temp_dir();
+        let rows = folder_convert_rows(&[here.join("a"), here.join("b.png")]).unwrap();
+        assert_eq!(rows.len(), rf_convert::PictureFormat::ALL.len() + 2);
+        assert!(folder_convert_rows(&[here, "ftp://nas/photos".into()]).is_none());
+        assert!(folder_convert_rows(&[]).is_none());
     }
 
     #[test]
@@ -2182,6 +2579,18 @@ pub(crate) fn compress_menu(items: &[PathBuf]) -> Vec<Item> {
     .collect()
 }
 
+/// Where a click on "Çıkar" extracts to: `None` when it only opens the submenu.
+pub(crate) fn quick_extract_to(q: crate::settings::QuickExtract) -> Option<crate::status_center::ExtractTo> {
+    use crate::settings::QuickExtract as X;
+    use crate::status_center::ExtractTo;
+    match q {
+        X::Menu => None,
+        X::Named => Some(ExtractTo::Named),
+        X::Smart => Some(ExtractTo::Smart),
+        X::Here => Some(ExtractTo::Here),
+    }
+}
+
 /// The "Çıkar" submenu for archives `items`: here, smartly, into a folder of its name, or to a folder chosen. Also the toolbar's
 /// Extract button's menu (discussion 677).
 fn extract_menu(items: &[PathBuf]) -> Vec<Item> {
@@ -2204,6 +2613,43 @@ fn extract_menu(items: &[PathBuf]) -> Vec<Item> {
         act(named, L::FolderInput, ExtractTo::Named),
         Item::action(t!("Şuraya çıkar…"), icon(L::FolderSearch), move |_, cx| crate::status_center::extract_pick(cx, pick.clone())),
     ]
+}
+
+/// The "Çıkar" row for archives `items`: the submenu above, and a click on the row itself extracts at once, as a click on "Sıkıştır"
+/// compresses (Settings › Files and folders). In a file window's menu and in the desktop's.
+pub(crate) fn extract_item(items: &[PathBuf], cx: &App) -> Item {
+    use crate::settings::QuickExtract as X;
+    use crate::status_center::ExtractTo;
+    let sub_items = extract_menu(items);
+    let to = match cx.global::<crate::settings::Settings>().quick_extract {
+        X::Menu => return Item::sub(t!("Çıkar"), icon(L::FolderOutput), sub_items),
+        X::Named => ExtractTo::Named,
+        X::Smart => ExtractTo::Smart,
+        X::Here => ExtractTo::Here,
+    };
+    let list = items.to_vec();
+    Item::sub_click(t!("Çıkar"), icon(L::FolderOutput), sub_items, move |_, cx| crate::status_center::extract_to(cx, list.clone(), to.clone()))
+}
+
+/// The "Çıkar" row for `items` inside `archive`, which is open like a folder: only they come out, beside the archive or into a folder
+/// chosen. They are copied out as F5 copies them, so names already there are asked about and a password is asked for.
+fn extract_members_item(items: &[PathBuf], archive: &std::path::Path, cx: &App) -> Item {
+    // (beside the archive, where "Buraya çıkar" puts the whole of it: the open place itself is inside the file)
+    let dir = archive.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    let list = items.to_vec();
+    let here = move |_: &mut Window, cx: &mut App| crate::status_center::transfer(cx, Transfer::Copy, list.clone(), dir.clone());
+    let pick = items.to_vec();
+    let sub_items = vec![
+        Item::action(t!("Buraya çıkar"), icon(L::FolderDown), here.clone()),
+        Item::action(t!("Şuraya çıkar…"), icon(L::FolderSearch), move |_, cx| {
+            crate::status_center::copy_pick_titled(cx, pick.clone(), t!("Çıkarılacak klasör").to_string())
+        }),
+    ];
+    // (a click on the row extracts at once only with "Buraya çıkar" chosen in Settings: the other ways make a folder for a whole archive)
+    match cx.global::<crate::settings::Settings>().quick_extract {
+        crate::settings::QuickExtract::Here => Item::sub_click(t!("Çıkar"), icon(L::FolderOutput), sub_items, here),
+        _ => Item::sub(t!("Çıkar"), icon(L::FolderOutput), sub_items),
+    }
 }
 
 /// What a click on "Sıkıştır" makes: `None` when it only opens the submenu (or RAR is chosen and WinRAR is gone).
@@ -2290,21 +2736,26 @@ pub(crate) fn open_in_inalterm(d: PathBuf) {
     });
 }
 
+/// "Open in inalterm as administrator" (Windows asks for permission). Off the UI thread, as [`open_in_inalterm`].
+pub(crate) fn open_in_inalterm_admin(d: PathBuf) {
+    let args: Vec<String> = inalterm_args(&d, crate::i18n::active().code(), crate::settings::theme_override()).iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    std::thread::spawn(move || {
+        if !can_open_terminal(&d) {
+            return;
+        }
+        let Some(exe) = crate::addons::program(INALTERM) else { return };
+        if let Err(e) = rf_win::shell::run_elevated(&exe, &args, &d) {
+            log::warn!("inalterm (admin): could not start {}: {e:#}", exe.display());
+        }
+    });
+}
+
 /// "Open in Terminal as administrator" (Windows asks for permission). Off the UI thread, as [`open_terminal`].
 pub(crate) fn open_terminal_admin(d: PathBuf) {
     // inalterm as the terminal chosen: it is the one that starts as administrator (the user, 2026-12-18: the row opened Windows
     // Terminal whatever was chosen)
     if rf_win::shell::is_inalterm_selected() && crate::addons::installed(INALTERM).is_some() {
-        let args: Vec<String> = inalterm_args(&d, crate::i18n::active().code(), crate::settings::theme_override()).iter().map(|a| a.to_string_lossy().into_owned()).collect();
-        std::thread::spawn(move || {
-            if !can_open_terminal(&d) {
-                return;
-            }
-            let Some(exe) = crate::addons::program(INALTERM) else { return };
-            if let Err(e) = rf_win::shell::run_elevated(&exe, &args, &d) {
-                log::warn!("inalterm (admin): could not start {}: {e:#}", exe.display());
-            }
-        });
+        open_in_inalterm_admin(d);
         return;
     }
     std::thread::spawn(move || {
@@ -2327,30 +2778,52 @@ pub(crate) fn open_terminal_on_click(d: PathBuf, m: &Modifiers) {
     if wants_admin_terminal(m) { open_terminal_admin(d) } else { open_terminal(d) }
 }
 
-/// "<name> - Kısayol.lnk" next to each item (unique name), like Explorer's "Create shortcut".
-fn create_shortcuts(items: Vec<PathBuf>) {
+/// "<name> - Kısayol.lnk" next to each item (unique name), like Explorer's "Create shortcut"; "<name>.lnk" with Settings › Short names
+/// for new shortcuts. The first one that could not be made is told, as for a new folder.
+fn create_shortcuts(items: Vec<PathBuf>, cx: &mut App) {
+    let (tx, rx) = oneshot::channel();
     std::thread::spawn(move || {
         rf_win::shell::ensure_com();
+        let end = crate::ops::SHORTCUT_END;
         let mut made = Vec::new();
+        let mut failed = None;
+        let mut refused: Vec<(PathBuf, PathBuf)> = Vec::new();
         for target in items {
             let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else { continue };
-            let base = format!("{} - {}", name.to_string_lossy(), t!("Kısayol"));
-            let mut link = parent.join(format!("{base}.lnk"));
+            let base = crate::ops::short_shortcut_name(&target).unwrap_or_else(|| format!("{} - {}", name.to_string_lossy(), t!("Kısayol")));
+            let mut link = parent.join(format!("{base}{end}"));
             let mut n = 2;
-            while link.exists() {
-                link = parent.join(format!("{base} ({n}).lnk"));
+            while link.exists() || refused.iter().any(|(l, _)| *l == link) {
+                link = parent.join(format!("{base} ({n}){end}"));
                 n += 1;
             }
             match rf_win::shortcut::create(&link, &target) {
                 Ok(()) => made.push(link),
-                Err(e) => log::warn!("shortcut: {e:#}"),
+                Err(e) if rf_win::shortcut::is_access_denied(&e) => refused.push((link, target)),
+                Err(e) => {
+                    log::warn!("shortcut {link:?}: {e:#}");
+                    failed.get_or_insert(e);
+                }
             }
+        }
+        // (a folder that only an administrator may write in: Windows asks, as for a copy into it, issue 7547)
+        if !refused.is_empty() {
+            let (more, e) = rf_win::shortcut::create_asking(&refused);
+            made.extend(more);
+            failed = failed.or(e);
         }
         // (Ctrl+Z takes them away, and does not undo the operation before them: see `paste_shortcuts`)
         if !made.is_empty() {
             crate::undo::push(crate::undo::UndoOp::CreatedAll { paths: made });
         }
+        let _ = tx.send(failed);
     });
+    cx.spawn(async move |cx| {
+        if let Ok(Some(e)) = rx.await {
+            crate::ops::tell_new_item_failed(e, cx);
+        }
+    })
+    .detach();
 }
 
 /// One of the user's own programs for a kind of file, and its icon when the shell gave one.
@@ -2364,6 +2837,8 @@ struct Packaged {
     icon: Option<rf_win::thumbs::Bgra>,
     enabled: bool,
     sub: Vec<Packaged>,
+    /// The package family it came from.
+    family: String,
 }
 
 /// The packaged commands with their icons (on the shell STA).
@@ -2380,6 +2855,7 @@ fn packaged_commands(shown: Vec<rf_win::pkgverbs::Shown>) -> Vec<Packaged> {
                 icon: s.icon.as_ref().and_then(|spec| rf_win::pkgverbs::load_icon(spec, 32)),
                 enabled: s.enabled,
                 sub: packaged_commands(s.sub),
+                family: s.family,
             }
         })
         .collect()
@@ -2421,7 +2897,7 @@ fn packaged_items(me: Option<&Me>, cmds: Vec<Packaged>) -> Vec<Item> {
 /// (`hidden_commands`); the commands of both are noted for that list ([`seen_commands`]).
 fn with_packaged(me: Option<&Me>, packaged: Vec<Packaged>, rest: Pending, prefs: &crate::settings::MenuPrefs, names: &[String]) -> Pending {
     use crate::settings::ProgramCommands;
-    let prefer_classic = prefs.prefer_classic_commands;
+    let prefer_classic = prefs.effective_prefer_classic();
     let ready = matches!(rest, Pending::Ready(_));
     let mut items = packaged_items(me, packaged);
     let mut classic: Vec<Item> = match &rest {
@@ -2430,14 +2906,13 @@ fn with_packaged(me: Option<&Me>, packaged: Vec<Packaged>, rest: Pending, prefs:
     };
     note_seen(&items, CommandOrigin::NewMenu, names);
     note_seen(&classic, CommandOrigin::Classic, names);
-    match prefs.program_commands {
+    match prefs.effective_program_commands() {
         ProgramCommands::Both => {}
         ProgramCommands::NewMenu => classic.clear(),
         ProgramCommands::Classic => items.clear(),
     }
-    let hidden = |it: &Item| item_title(it).is_some_and(|t| prefs.hidden_commands.contains(&command_key(&t, names).0));
-    items.retain(|it| !hidden(it));
-    classic.retain(|it| !hidden(it));
+    items.retain(|it| !is_hidden_command(it, prefs, names));
+    classic.retain(|it| !is_hidden_command(it, prefs, names));
     if items.is_empty() {
         // (what was not ready yet stays so: its rows come later)
         return if ready { Pending::Ready(Rc::new(tidy_separators(classic))) } else { rest };
@@ -2469,6 +2944,32 @@ fn with_packaged(me: Option<&Me>, packaged: Vec<Packaged>, rest: Pending, prefs:
         items.extend(classic);
     }
     Pending::Ready(Rc::new(items))
+}
+
+/// Whether the entry `saved` in `hidden_commands` hides the command listed as `key`. An entry saved while a damaged name was
+/// still shown as is ("�� emeditor ��", issue 5498) hides the command under its readable name too.
+pub(crate) fn hides(saved: &str, key: &str) -> bool {
+    let readable = rf_win::ctxmenu::readable_label(saved);
+    saved == key || (readable != saved && plain_title(readable) == key)
+}
+
+/// Whether `it` is one of the commands hidden one by one in Settings › Menu (`hidden_commands`).
+fn is_hidden_command(it: &Item, prefs: &crate::settings::MenuPrefs, names: &[String]) -> bool {
+    item_title(it).is_some_and(|t| {
+        let key = command_key(&t, names).0;
+        // (or by its whole name: a folder called "library" is not what "Include in library" names, and it showed the command again)
+        let whole = plain_title(&t);
+        prefs.hidden_commands.iter().any(|h| hides(h, &key) || hides(h, &whole))
+    })
+}
+
+/// The shell's rows of a sidebar entry's menu without the commands hidden one by one. WHY (Discord thread 1581357513176125450): a
+/// folder pinned in the sidebar listed the commands hidden in Settings › Menu, which its menu in the file list leaves out.
+pub(crate) fn without_hidden_commands(items: Vec<Item>, prefs: &crate::settings::MenuPrefs, names: &[String]) -> Vec<Item> {
+    if prefs.hidden_commands.is_empty() {
+        return items;
+    }
+    tidy_separators(items.into_iter().filter(|it| !is_hidden_command(it, prefs, names)).collect())
 }
 
 /// Explorer's access keys on our own rows (Discussion 721: "delete with D, new with W"), the letters of Windows' English menu, which
@@ -2568,22 +3069,41 @@ pub(crate) fn command_key(title: &str, names: &[String]) -> (String, String) {
     const MARK: char = '\u{1}';
     let mut t = title.replace('&', "");
     for n in names {
-        if t.contains(n.as_str()) {
-            t = t.replace(n.as_str(), &MARK.to_string());
+        if let Some(cut) = without_name(&t, n, MARK) {
+            t = cut;
             continue;
         }
         // a start of the name, of 6 characters or more, cut short with an ellipsis
         let cuts: Vec<usize> = n.char_indices().map(|(i, _)| i).filter(|&i| n[..i].chars().count() >= 6).collect();
         for &end in cuts.iter().rev() {
             let start = &n[..end];
-            if let Some(found) = ["...", "…"].iter().map(|e| format!("{start}{e}")).find(|cut| t.contains(cut.as_str())) {
-                t = t.replace(&found, &MARK.to_string());
+            if let Some(cut) = ["...", "…"].iter().find_map(|e| without_name(&t, &format!("{start}{e}"), MARK)) {
+                t = cut;
                 break;
             }
         }
     }
     let shown = t.replace(MARK, "…");
     (plain_title(&shown), shown)
+}
+
+/// `title` with `mark` in place of `name`, `None` where it does not have it. A name inside a longer word is not the item's: on a
+/// folder "version", "Restore previous versions" became "Restore previous …s", another command than the one hidden, and was back.
+fn without_name(title: &str, name: &str, mark: char) -> Option<String> {
+    // (only scripts that put spaces between words: a Chinese or Korean title writes its own letters right beside the name)
+    let in_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() && c < '\u{0E00}');
+    let (first, last) = (in_word(name.chars().next()), in_word(name.chars().next_back()));
+    let (mut out, mut from) = (String::new(), 0);
+    for (at, _) in title.match_indices(name) {
+        let end = at + name.len();
+        if (first && in_word(title[..at].chars().next_back())) || (last && in_word(title[end..].chars().next())) {
+            continue;
+        }
+        out.push_str(&title[from..at]);
+        out.push(mark);
+        from = end;
+    }
+    (from > 0).then(|| out + &title[from..])
 }
 
 /// The programs' commands seen in menus since rustyfiles started (Settings › Menu lists them to be hidden): (plain name, name as
@@ -2654,6 +3174,14 @@ fn pin_kind(items: &[PathBuf], single_dir: bool) -> Option<bool> {
     }
 }
 
+/// The path "Pin to sidebar" keeps for a selection in a shell folder: a single computer of the Network folder (`\\nas`), which opens as
+/// a path. A device there (a router) is no folder and has no such path, so it gets no row (issue 4348). Pure.
+fn computer_to_pin(items: &[rf_win::shellfolder::ShellChild]) -> Option<PathBuf> {
+    let [item] = items else { return None };
+    let path = PathBuf::from(&item.parsing);
+    (item.is_folder && rf_win::network::server_root(&path).is_some()).then_some(path)
+}
+
 /// A title without a one-letter access key in brackets at its end ("Bandizip (B)" -> "Bandizip"), with the `&` already gone. Pure.
 fn strip_bracket_key(title: &str) -> &str {
     let t = title.trim_end();
@@ -2661,7 +3189,7 @@ fn strip_bracket_key(title: &str) -> &str {
         let inner = t.strip_suffix(close)?;
         let at = inner.rfind(open)?;
         let key = &inner[at + open.len_utf8()..];
-        (key.chars().count() == 1 && key.chars().all(|c| c.is_alphanumeric())).then(|| t[..at].trim_end())
+        (key.chars().count() == 1 && key.chars().all(|c| c.is_alphanumeric() || c.is_ascii_punctuation())).then(|| t[..at].trim_end())
     };
     cut('(', ')').or_else(|| cut('（', '）')).unwrap_or(t)
 }
@@ -2679,6 +3207,38 @@ fn tidy_separators(items: Vec<Item>) -> Vec<Item> {
         out.pop();
     }
     out
+}
+
+#[cfg(all(test, windows))]
+mod bridge_tests {
+    use super::{Location, bridge_file, bridge_folder};
+    use std::path::PathBuf;
+
+    #[test]
+    fn bridge_background_only_offers_the_current_local_folder() {
+        let local = |letter: char| letter == 'D';
+        let folder = PathBuf::from(r"D:\照片 2026");
+        assert_eq!(bridge_folder(&Location::Path(folder.clone()), local), Some(&folder));
+        assert!(bridge_folder(&Location::Search { root: folder.clone(), query: "jpg".into() }, local).is_none());
+        assert!(bridge_folder(&Location::Library { file: folder, name: "Photos".into() }, local).is_none());
+        assert!(bridge_folder(&Location::Home, local).is_none());
+        for path in [r"D:relative", r"Z:\mapped", r"\\host\share", "ftp://host/a", "sftp://host/b",
+            r"D:\photos.ZIP", r"D:\photos.7z\inside", r"D:\photos.001\inside"] {
+            assert!(bridge_folder(&Location::Path(path.into()), local).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn bridge_only_takes_one_file_on_disk() {
+        let file = PathBuf::from(r"C:\Photos\测试 选中.avif");
+        let one = std::slice::from_ref(&file);
+        assert_eq!(bridge_file(one, false, false), Some(&file));
+        assert!(bridge_file(one, true, false).is_none());
+        assert!(bridge_file(one, false, true).is_none());
+        assert!(bridge_file(&[], false, false).is_none());
+        assert!(bridge_file(&[file.clone(), file], false, false).is_none());
+        assert!(bridge_file(&[PathBuf::from("sftp://host/a.nef")], false, false).is_none());
+    }
 }
 
 #[cfg(test)]
@@ -2714,7 +3274,7 @@ mod terminal_tests {
 
     #[test]
     fn only_ctrl_shift_click_opens_the_terminal_as_administrator() {
-        use gpui_kit::Modifiers;
+        use gpui::Modifiers;
         let held = |control, shift, alt| Modifiers { control, shift, alt, ..Default::default() };
         assert_eq!(super::wants_admin_terminal(&held(true, true, false)), !cfg!(target_os = "linux"));
         assert_eq!(super::wants_admin_terminal(&held(true, true, true)), !cfg!(target_os = "linux"));
@@ -2727,7 +3287,7 @@ mod terminal_tests {
 
 #[cfg(test)]
 mod program_commands_tests {
-    use super::{Packaged, item_title, plain_title, with_packaged};
+    use super::{Packaged, command_key, hides, item_title, plain_title, with_packaged, without_hidden_commands};
     use crate::fluent_menu::{Item, MenuIcon, Pending};
     use crate::settings::{MenuPrefs, ProgramCommands};
     use std::rc::Rc;
@@ -2740,8 +3300,22 @@ mod program_commands_tests {
     }
 
     #[test]
+    fn a_command_hidden_under_its_damaged_name_stays_hidden() {
+        // issue 5498: the menu listed "�� EmEditor... ��" and Settings saved that; the row now reads "EmEditor..."
+        let saved = command_key("\u{FFFD}\u{FFFD} EmEditor... \u{FFFD}\u{FFFD}", &[]).0;
+        let prefs = MenuPrefs { hidden_commands: vec![saved.clone()], ..Default::default() };
+        let rows = vec![Item::action("EmEditor...", MenuIcon::None, |_, _| {}), Item::action("Hashes", MenuIcon::None, |_, _| {})];
+        assert_eq!(titles(&Pending::Ready(Rc::new(without_hidden_commands(rows, &prefs, &[])))), ["Hashes"]);
+        // Settings tells it is the same command, so a click on it shows it again
+        assert!(hides(&saved, "emeditor"));
+        assert!(!hides(&saved, "hashes"));
+        // damage inside a name is part of it, as before
+        assert!(!hides("em\u{FFFD}editor", "emeditor"));
+    }
+
+    #[test]
     fn the_menu_lists_the_programs_commands_settings_asks_for() {
-        let new = || vec![Packaged { id: 0, title: "Bandizip".into(), mnemonic: None, icon: None, enabled: true, sub: Vec::new() }];
+        let new = || vec![Packaged { id: 0, title: "Bandizip".into(), mnemonic: None, icon: None, enabled: true, sub: Vec::new(), family: String::new() }];
         let classic = || Pending::Ready(Rc::new(vec![Item::action("&Hashes", MenuIcon::None, |_, _| {}), Item::action("Extract here...", MenuIcon::None, |_, _| {})]));
         let mut prefs = MenuPrefs::default();
         assert_eq!(titles(&with_packaged(None, new(), classic(), &prefs, &[])), ["Bandizip", "-", "&Hashes", "Extract here..."]);
@@ -2754,6 +3328,9 @@ mod program_commands_tests {
         prefs.hidden_commands = vec![plain_title("Hashes"), plain_title("bandizip")];
         assert_eq!(titles(&with_packaged(None, new(), classic(), &prefs, &[])), ["Extract here..."]);
         assert_eq!(plain_title("E&xtract here…"), "extract here");
+        // the sidebar's menu leaves them out too, and no separator is left hanging where one was
+        let rows = vec![Item::action("&Hashes", MenuIcon::None, |_, _| {}), Item::Separator, Item::action("Extract here...", MenuIcon::None, |_, _| {})];
+        assert_eq!(titles(&Pending::Ready(Rc::new(without_hidden_commands(rows, &prefs, &[])))), ["Extract here..."]);
     }
 
     #[test]
@@ -2771,6 +3348,31 @@ mod program_commands_tests {
         assert_eq!(command_key("Extraer en strata-engine-0.1.58-win...\\", &long).1, "Extraer en …\\");
         // a command without the item's name is left as it is
         assert_eq!(command_key("&Hashes", &song), ("hashes".to_string(), "Hashes".to_string()));
+    }
+
+    #[test]
+    fn a_hidden_command_stays_hidden_whatever_the_folder_is_called() {
+        use super::{command_key, variable_names};
+        use std::path::{Path, PathBuf};
+        let folder = |name: &str| variable_names(&[Path::new("C:/Demo").join(name)], Path::new("C:/Demo"));
+        let left = |title: &str, saved: &str, name: &str| {
+            let prefs = MenuPrefs { hidden_commands: vec![saved.to_string()], ..Default::default() };
+            let row = vec![Item::action(title.to_string(), MenuIcon::None, |_, _| {})];
+            titles(&Pending::Ready(Rc::new(without_hidden_commands(row, &prefs, &folder(name))))).len()
+        };
+        // the name is a piece of a word of the command
+        assert_eq!(left("Restore previous &versions", "restore previous versions", "version"), 0);
+        assert_eq!(command_key("Restore previous versions", &folder("version")).1, "Restore previous versions");
+        // the name is a whole word of it
+        assert_eq!(left("Include in library", "include in library", "library"), 0);
+        // a command that does name its item, hidden on one item, stays hidden on the others
+        let saved = command_key("Compress to \"version.zip\"", &folder("version")).0;
+        assert_eq!(left("Compress to \"version.zip\"", &saved, "version"), 0);
+        assert_eq!(left("Compress to \"reports.zip\"", &saved, "reports"), 0);
+        assert_eq!(left("Compress to \"reports.7z\"", &saved, "reports"), 1);
+        // a language that writes no space beside the name
+        let song = variable_names(&[PathBuf::from("C:/Demo/song.txt")], Path::new("C:/Demo"));
+        assert_eq!(command_key("压缩到song.zip", &song).1, "压缩到….zip");
     }
 }
 
@@ -2797,6 +3399,7 @@ mod twin_tests {
         // issue 902: an East Asian menu writes the access key after the title
         assert_eq!(twins(&t(&["Bandizip"]), &t(&["Bandizip(&B)"]), false), (vec![true], vec![false]));
         assert_eq!(twins(&t(&["Bandizip"]), &t(&["Bandizip (&B)"]), false), (vec![true], vec![false]));
+        assert_eq!(twins(&t(&["Tool"]), &t(&["Tool(&`)"]), false), (vec![true], vec![false]));
         // (a real word in brackets is no access key)
         assert_eq!(twins(&t(&["Open"]), &t(&["Open (new)"]), false), (vec![true], vec![true]));
     }
@@ -2968,7 +3571,7 @@ mod send_to_tests {
     use super::{ShellItem, is_shells_send_to};
 
     fn item(label: &str, verb: &str, children: Vec<ShellItem>) -> ShellItem {
-        ShellItem { id: 0, label: label.into(), hint: None, mnemonic: None, verb: verb.into(), icon: None, enabled: true, separator: false, children, deferred: None }
+        ShellItem { id: 0, label: label.into(), hint: None, mnemonic: None, verb: verb.into(), icon: None, enabled: true, checked: false, separator: false, children, deferred: None }
     }
 
     #[test]
@@ -3128,9 +3731,24 @@ fn fork_convert_menu(me: &Me, items: &[PathBuf], targets: Vec<crate::converter::
     tidy_menu_items(out)
 }
 
+/// The item's own names, which programs write into their commands, as the file list's menu takes them out (`variable_names`).
+pub(crate) fn names_of_target(target: &ShellTarget) -> Vec<String> {
+    match target {
+        ShellTarget::One(p) | ShellTarget::Background(p) | ShellTarget::Desktop(p) => variable_names(std::slice::from_ref(p), p.parent().unwrap_or(p)),
+        ShellTarget::Items(list) => variable_names(list, list.first().and_then(|p| p.parent()).unwrap_or(std::path::Path::new(""))),
+    }
+}
+
 /// Fills the "more" submenu of an open menu with the shell's items for `target` (sidebar,
-/// drives…); `me` receives "Rename" if the shell asks for it.
-pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTarget, me: Me, cx: &mut App) {
+/// drives…); `me` receives "Rename" if the shell asks for it. `own_scan`: the menu has our "Scan with RustyTree" row.
+pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTarget, own_scan: bool, me: Me, cx: &mut App) {
+    let inline = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
+    // When shell extensions are listed inline, hold "more" back before `present_menu` runs (the popup waits up to
+    // `SHELL_WAIT` whenever a "more" row is present), so a slow shell never flashes "Show more options" first.
+    if inline && let Some(m) = menu.upgrade() {
+        m.update(cx, |m, _| m.hold_back("more"));
+    }
+    let names = names_of_target(&target);
     let (tx, rx) = oneshot::channel();
     rf_win::sta::run_menu(move |owner| {
         let _ = tx.send(rf_win::ctxmenu::build(owner, &target, false).map_err(|e| format!("{e:#}")));
@@ -3141,16 +3759,24 @@ pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTar
             let pending = match r {
                 Ok((session, shell)) => {
                     let is_hidden = |it: &ShellItem| !it.verb.is_empty() && HIDDEN_VERBS.contains(&it.verb.to_ascii_lowercase().as_str());
-                    let keep: Vec<ShellItem> = shell.into_iter().filter(|it| !is_hidden(it)).collect();
-                    Pending::Ready(Rc::new(to_items(&me, session, &tidy(keep), cx)))
+                    let keep: Vec<ShellItem> = shell.into_iter().filter(|it| !is_hidden(it) && !(own_scan && is_rustytree_entry(it))).collect();
+                    let items = to_items(&me, session, &tidy(keep), cx);
+                    Pending::Ready(Rc::new(without_hidden_commands(items, &cx.global::<crate::settings::Settings>().menu, &names)))
                 }
                 Err(e) => {
                     log::warn!("shell menu: {e}");
                     Pending::Failed
                 }
             };
+            let has_items = matches!(&pending, Pending::Ready(v) if !v.is_empty());
             if let Some(m) = menu.upgrade() {
-                m.update(cx, |m, cx| m.set_pending("more", pending, cx));
+                m.update(cx, |m, cx| {
+                    m.set_pending("more", pending, cx);
+                    // Settings: shell extensions listed in the menu itself, not in a submenu
+                    if inline && has_items {
+                        m.inline_pending("more", cx);
+                    }
+                });
             }
         });
     })
@@ -3173,7 +3799,7 @@ fn to_items(me: &Me, session: u64, items: &[ShellItem], cx: &mut App) -> Vec<Ite
                 return Item::Sub { hint: None, mnemonic: it.mnemonic, label: it.label.clone().into(), icon, items: Sub::Items(Rc::new(to_items(me, session, &tidy(it.children.clone()), cx))), click: None };
             }
             let (id, me) = (it.id, me.clone());
-            let mut item = Item::action(it.label.clone(), icon, move |_, cx| invoke_shell(&me, session, id, cx)).enabled(it.enabled).mnemonic(it.mnemonic);
+            let mut item = Item::action(it.label.clone(), icon, move |_, cx| invoke_shell(&me, session, id, cx)).enabled(it.enabled).checked(it.checked).mnemonic(it.mnemonic);
             if let Some(h) = &it.hint {
                 item = item.hint(h.clone());
             }
@@ -3256,6 +3882,30 @@ pub(crate) fn shift_down() -> bool {
 }
 
 impl FolderView {
+    /// Linux: the rows that open the network place `uri` elsewhere than here; it is connected first.
+    #[cfg(target_os = "linux")]
+    fn network_place_rows(&self, uri: String, me: &WeakEntity<FolderView>, cx: &App) -> Vec<Item> {
+        let mut rows = Vec::new();
+        let mp = cx.global::<crate::settings::Settings>().menu.clone();
+        let open = |event: fn(Location) -> FolderEvent| {
+            let uri = uri.clone();
+            act(me, move |_, _, cx| cx.emit(FolderEvent::ConnectNetwork(uri.clone(), Some(event))))
+        };
+        if mp.open_in_new_tab {
+            rows.push(Item::action(t!("Yeni sekmede aç"), icon(L::SquarePlus), open(FolderEvent::OpenInNewTab)).hint(crate::keymap_editor::menu_keys("Shift+Enter", cx)));
+        }
+        if mp.open_in_background_tab {
+            rows.push(Item::action(t!("Yeni sekmede arka planda aç"), icon(L::SquarePlus), open(FolderEvent::OpenInBackgroundTab)));
+        }
+        if mp.open_in_new_window {
+            rows.push(Item::action(t!("Yeni pencerede aç"), icon(L::AppWindow), open(FolderEvent::OpenInNewWindow)));
+        }
+        if self.dual {
+            rows.push(Item::action(t!("Diğer panelde aç"), icon(L::Columns2), open(FolderEvent::OpenInOtherPane)));
+        }
+        rows
+    }
+
     /// Right-click in a shell folder (a phone, Libraries…): our menu, filled with the shell's
     /// own commands for the selection or the folder (found by parsing names, as they have no
     /// path). Shift gives the classic menu instead, like elsewhere.
@@ -3268,15 +3918,39 @@ impl FolderView {
         let me = cx.entity().downgrade();
         let mut menu = Menu::default();
         if !background {
-            menu.quick.push(Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))));
+            menu.quick.push(Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))).keys("Ctrl+C"));
+            // a computer of the Linux Network view: the rows a folder has for opening elsewhere (no shell adds them there)
+            #[cfg(target_os = "linux")]
+            if let Some(uri) = self.selected_network_place() {
+                menu.items.extend(self.network_place_rows(uri, &me, cx));
+            }
+            // (Windows' own "Pin to quick access" pins into File Explorer, not into our sidebar: issue 4348)
+            if cx.global::<crate::settings::Settings>().menu.pin && let Some(computer) = computer_to_pin(&self.selection_shell()) {
+                menu.items.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(&me, move |v, _, cx| v.pin(computer.clone(), cx))));
+            }
             menu.items.push(Item::Sub { hint: None, mnemonic: None, label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None });
         } else {
             // view, sort and group on the folder background, as in a disk folder (issue 1084: a phone's folder had no way to sort)
             let mp = cx.global::<crate::settings::Settings>().menu.clone();
             menu.items.push(Item::sub(t!("Sayfa düzeni"), icon(L::LayoutGrid), layout_items(&me, self.view_mode, self.grid_style, cx)));
-            menu.items.push(Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_items(&me, self.sort, self.sort_offers(cx), self.property_sort_items(&me, cx))));
+            let mut sort_menu = sort_items(&me, self.sort, self.sort_offers(cx), self.property_sort_items(&me, cx));
+            if self.can_pin_folder_layout(cx) {
+                sort_menu.push(Item::Separator);
+                sort_menu.push(
+                    Item::action(t!("Bu klasörün düzenini koru"), icon(L::Pin), act(&me, |v, _, cx| v.toggle_pin_folder_layout(cx)))
+                        .checked(self.is_folder_layout_pinned(cx)),
+                );
+            }
+            menu.items.push(Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_menu));
             let mut group_menu = group_items(&me, self.group, self.items_have_paths());
             group_menu.extend(self.property_group_items(&me, cx));
+            if self.can_pin_folder_layout(cx) {
+                group_menu.push(Item::Separator);
+                group_menu.push(
+                    Item::action(t!("Bu klasörün düzenini koru"), icon(L::Pin), act(&me, |v, _, cx| v.toggle_pin_folder_layout(cx)))
+                        .checked(self.is_folder_layout_pinned(cx)),
+                );
+            }
             menu.items.push(Item::sub(t!("Gruplandır"), icon(L::ListTree), group_menu));
             if mp.refresh {
                 menu.items.push(Item::action(t!("Yenile"), icon(L::RotateCw), act(&me, |v, _, cx| v.refresh(cx))).hint(crate::keymap_editor::menu_keys("Ctrl+R", cx)));
@@ -3332,6 +4006,26 @@ impl FolderView {
         })
         .detach();
     }
+}
+
+/// "Set as desktop background" for the picture `p`: a file window's row and the desktop's own.
+pub(crate) fn background_item(p: PathBuf) -> Item {
+    Item::action(t!("Masaüstü arka planı yap"), MenuIcon::Lucide(L::Monitor), move |_, _| {
+        let p = p.clone();
+        std::thread::spawn(move || {
+            // A picture inside an archive has no file of its own: Windows was given the path inside the archive, could not
+            // read it and left a plain colour (the background turned purple and pink). It is
+            // extracted first, into the app's own folder (not the temp folder, which is cleaned after two days: the
+            // background must still be there next week).
+            let Some(real) = wallpaper_file(&p) else {
+                log::warn!("wallpaper: the picture could not be extracted from its archive");
+                return;
+            };
+            if let Err(e) = rf_win::fileactions::set_wallpaper(&real) {
+                log::warn!("wallpaper: {e:#}");
+            }
+        });
+    })
 }
 
 /// The file to make the desktop background of `p`: `p` itself, or for a picture inside an archive a copy of it in the app's
@@ -3397,6 +4091,7 @@ pub(crate) fn pair_fits(left: &str, right: &str) -> bool {
     width(left) <= 11 && width(right) <= 11
 }
 
+#[cfg(test)]
 pub fn more_is_empty(st: &crate::settings::Settings) -> bool {
     MORE_KEYS.iter().all(|k| more_left_out(st, k))
 }
@@ -3541,6 +4236,32 @@ mod pin_tests {
         assert_eq!(pin_kind(&p(r"C:\Users\me\Desktop\notes.txt"), false), None);
         assert_eq!(pin_kind(&[PathBuf::from("a.lnk"), PathBuf::from("b.lnk")], false), None);
     }
+
+    /// Issue 4348: a computer in the Network folder had no "Pin to sidebar". One computer gets it; a router, a share and several
+    /// computers do not.
+    #[cfg(windows)]
+    #[test]
+    fn a_single_network_computer_can_be_pinned() {
+        use super::computer_to_pin;
+        use rf_win::shellfolder::ShellChild;
+        let item = |parsing: &str, is_folder: bool| ShellChild {
+            name: String::new(),
+            parsing: parsing.into(),
+            is_folder,
+            fs_path: None,
+            size: None,
+            modified_ms: None,
+            created_ms: None,
+        };
+        let pc = item(r"\\tsclient", true);
+        let router = item(r"::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}\Provider\Microsoft.Networking.SSDP//uuid:0", false);
+        assert_eq!(computer_to_pin(std::slice::from_ref(&pc)), Some(PathBuf::from(r"\\tsclient")));
+        assert_eq!(computer_to_pin(&[router]), None);
+        assert_eq!(computer_to_pin(&[item(r"\\nas", false)]), None, "not a folder");
+        assert_eq!(computer_to_pin(&[item(r"\\nas\media", true)]), None, "a share is not a computer");
+        assert_eq!(computer_to_pin(&[pc.clone(), pc]), None);
+        assert_eq!(computer_to_pin(&[]), None);
+    }
 }
 
 #[cfg(test)]
@@ -3572,34 +4293,45 @@ mod move_to_tests {
 }
 
 #[cfg(test)]
-mod first_wait_tests {
-    use super::{ready_first, MenuFirst, SHELL_WAIT_STEP, SHELL_WAIT_STEPS};
-    use futures::channel::oneshot;
-
-    /// Issues 4146, 4058: the menu waits for the shell's answer at most `SHELL_WAIT`, and what it took out to look at is still there for
-    /// the code that fills the menu.
-    #[test]
-    fn the_shell_answer_taken_out_is_handed_on() {
-        let mut rx = ready_first((Err("none".into()), Vec::new()));
-        let got = rx.try_recv().expect("open").expect("sent");
-        assert!(got.0.is_err());
-        let mut again = ready_first(got);
-        assert!(matches!(again.try_recv(), Ok(Some(_))));
-        let (tx, mut waiting) = oneshot::channel::<MenuFirst>();
-        assert!(matches!(waiting.try_recv(), Ok(None)));
-        drop(tx);
-        assert!(waiting.try_recv().is_err());
-    }
-
-    #[test]
-    fn the_wait_is_bounded() {
-        assert!(SHELL_WAIT_STEPS >= 10);
-        assert!(SHELL_WAIT_STEP * SHELL_WAIT_STEPS <= std::time::Duration::from_millis(150));
-    }
-}
-
-#[cfg(test)]
 mod shell_group_menu_tests {
+    #[test]
+    fn rustytree_gets_a_row_for_folders_it_can_read() {
+        let wanted = |on, installed, dir: &str| super::rustytree_row_wanted(on, installed, std::path::Path::new(dir));
+        assert!(wanted(true, true, r"C:\Demo\my folder"));
+        assert!(wanted(true, true, "D:\\"));
+        assert!(!wanted(false, true, r"C:\Demo"), "switched off in Settings");
+        assert!(!wanted(true, false, r"C:\Demo"), "not installed");
+        assert!(!wanted(true, true, "ftp://host/folder"));
+        assert!(!wanted(true, true, "sftp://host/folder"));
+    }
+
+    #[test]
+    fn rustytrees_own_entry_is_told_by_its_key_not_by_its_text() {
+        let item = |label: &str, verb: &str| super::ShellItem { id: 0, label: label.into(), hint: None, mnemonic: None, verb: verb.into(), icon: None, enabled: true, checked: false, separator: false, children: vec![], deferred: None };
+        assert!(super::is_rustytree_entry(&item("Przeskanuj w RustyTree", "RustyTree")));
+        assert!(!super::is_rustytree_entry(&item("Scan with RustyTree", "")));
+        assert!(!super::is_rustytree_entry(&item("Scan with RustyTree", "another")));
+    }
+
+    #[test]
+    fn inalterm_gets_a_row_of_its_own_only_when_it_is_not_the_terminal() {
+        // (when it is the terminal chosen, the terminal row already is inalterm's: a second one doubled it, the user 2026-12-23)
+        assert!(super::inalterm_row_wanted(true, false));
+        assert!(!super::inalterm_row_wanted(true, true));
+        assert!(!super::inalterm_row_wanted(false, false));
+    }
+
+    #[test]
+    fn several_items_at_a_root_get_a_real_archive_name() {
+        // issue 5380: the root has no folder name, so the stem must not be the root itself
+        let items = [std::path::PathBuf::from("/1"), std::path::PathBuf::from("/2.txt")];
+        let (dir, stem) = super::archive_stem(&items).unwrap();
+        assert_eq!(dir, std::path::PathBuf::from("/"));
+        assert!(!stem.is_empty() && !stem.contains(['\\', '/', ':']), "{stem}");
+        let items = [std::path::PathBuf::from("/x/1"), std::path::PathBuf::from("/x/2.txt")];
+        assert_eq!(super::archive_stem(&items).unwrap().1, "x");
+    }
+
     use super::group_keys;
     use crate::folder_view::GroupBy;
 

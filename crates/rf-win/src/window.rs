@@ -103,6 +103,29 @@ pub fn restore(hwnd: isize) {
     }
 }
 
+// The Dock is another process. The program name alone would let a File Explorer click restore
+// an Open/Save dialog or a download window. This property goes away with the window (6700).
+const FILE_MANAGER: windows::core::PCWSTR = windows::core::w!("rustyfiles.FileManager");
+
+pub fn mark_file_manager(hwnd: isize) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::UI::WindowsAndMessaging::SetPropW;
+    if let Err(e) = unsafe { SetPropW(HWND(hwnd as *mut _), FILE_MANAGER, Some(HANDLE(std::ptr::dangling_mut()))) } {
+        log::warn!("could not mark the file manager window for the Dock: {e}");
+    }
+}
+
+pub fn is_file_manager(hwnd: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetPropW;
+    hwnd != 0 && !unsafe { GetPropW(HWND(hwnd as *mut _), FILE_MANAGER) }.is_invalid()
+}
+
+/// The pointer's current screen coordinates in physical pixels (`None` when the desktop cannot be queried).
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.ok().map(|()| (pt.x, pt.y))
+}
+
 pub fn maximize(hwnd: isize) {
     use windows::Win32::UI::WindowsAndMessaging::{SW_MAXIMIZE, ShowWindow};
     unsafe {
@@ -141,6 +164,16 @@ pub fn set_app_id(id: &str) {
     }
 }
 
+/// Shows and hides this one window without DWM's fade.
+pub fn set_no_transitions(hwnd: isize) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+    // (a four-byte BOOL)
+    let off = 1u32;
+    unsafe {
+        let _ = DwmSetWindowAttribute(HWND(hwnd as *mut _), DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as _, std::mem::size_of::<u32>() as u32);
+    }
+}
+
 /// Windows 11 rounds this window's corners itself, with no border of its own: for an opaque popup, whose corners can't be cleared
 /// to transparent (an opaque window is what lets GPUI draw ClearType text).
 pub fn set_rounded_no_border(hwnd: isize) {
@@ -152,6 +185,20 @@ pub fn set_rounded_no_border(hwnd: isize) {
         let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &corners as *const _ as _, std::mem::size_of_val(&corners) as u32);
         let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &border as *const _ as _, std::mem::size_of::<u32>() as u32);
     }
+}
+
+/// Windows draws nothing of its own around this window (no border, no rounding, no shadow): for a transparent window whose content is
+/// a card with edges of its own. Without it the frame's top line showed above the card. Unlike `dock::island::make_popup` the window
+/// still takes the keyboard.
+pub fn set_no_system_frame(hwnd: isize) {
+    use windows::Win32::Graphics::Dwm::{DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute};
+    let h = HWND(hwnd as *mut _);
+    let set = |attr, value: u32| unsafe {
+        let _ = DwmSetWindowAttribute(h, attr, &value as *const u32 as _, std::mem::size_of::<u32>() as u32);
+    };
+    set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0 as u32);
+    set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
+    set(DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED.0 as u32);
 }
 
 /// The colour of the thin border Windows 11 draws around this window, as a COLORREF (0x00BBGGRR).
@@ -242,6 +289,15 @@ pub fn look_active(hwnd: isize) {
     }
 }
 
+/// Draws a window as the inactive one it is, after [`look_active`] or a pop-up of the app kept its active look.
+pub fn look_inactive(hwnd: isize) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_NCACTIVATE};
+    unsafe {
+        SendMessageW(HWND(hwnd as *mut _), WM_NCACTIVATE, Some(WPARAM(0)), Some(LPARAM(0)));
+    }
+}
+
 /// A cloaked window counts as visible to its app (it is drawn and laid out) but DWM does not put it on screen.
 pub fn set_cloaked(hwnd: isize, cloaked: bool) {
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
@@ -249,6 +305,40 @@ pub fn set_cloaked(hwnd: isize, cloaked: bool) {
     unsafe {
         let _ = DwmSetWindowAttribute(HWND(hwnd as *mut _), DWMWA_CLOAK, &v as *const _ as _, std::mem::size_of::<i32>() as u32);
     }
+}
+
+/// Has a window of this thread drawn now, inside this call, so not while the app is borrowed. WHY: Windows hands out `WM_PAINT` last of
+/// all and to the topmost waiting window first, so a window low in the pile waits for as long as one above it wants every frame.
+pub fn draw_now(hwnd: isize) {
+    use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
+    // (no window means the whole screen to Windows)
+    if hwnd != 0 {
+        let _ = unsafe { RedrawWindow(Some(HWND(hwnd as *mut _)), None, None, RDW_INVALIDATE | RDW_UPDATENOW) };
+    }
+}
+
+/// Shows a panel that has something new to show at `r`, cloaked, and has it drawn at once, so that what it showed last time never comes
+/// up: a hidden window is not drawn. The caller waits for [`wait_until_composed`] and takes the cloak off ([`set_cloaked`]). A
+/// click-through panel (`WS_EX_TRANSPARENT`) is not one while it draws. WHY: Windows sends such a window no `WM_PAINT`, not even for
+/// `RDW_UPDATENOW`, as long as a window of this thread under it waits to be drawn, and the window a tab is dragged in always does.
+/// The window draws inside this call, so not while the app is borrowed.
+pub fn draw_cloaked_at(hwnd: isize, r: crate::dock::layout::Rect) {
+    use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowLongPtrW, WS_EX_TRANSPARENT};
+    set_cloaked(hwnd, true);
+    crate::dock::panel::show_at(hwnd, r);
+    let h = HWND(hwnd as *mut _);
+    unsafe {
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        SetWindowLongPtrW(h, GWL_EXSTYLE, ex & !(WS_EX_TRANSPARENT.0 as isize));
+        let _ = RedrawWindow(Some(h), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+        SetWindowLongPtrW(h, GWL_EXSTYLE, ex);
+    }
+}
+
+/// Waits until DWM has put the screen together with everything drawn before the call: at most about a refresh. Not on the interface thread.
+pub fn wait_until_composed() {
+    crate::dock::band_backdrop::wait_vsync();
 }
 
 /// Gives a window the system's own corners back (`DWMWCP_DEFAULT`: what Windows rounds every window to). The Acrylic material asks
@@ -279,6 +369,31 @@ pub fn set_round_corners(hwnd: isize) {
     let v = DWMWCP_ROUND;
     unsafe {
         let _ = DwmSetWindowAttribute(HWND(hwnd as *mut _), DWMWA_WINDOW_CORNER_PREFERENCE, &v as *const _ as _, std::mem::size_of_val(&v) as u32);
+    }
+}
+
+/// Asks the system for the corners nearest to `radius` logical px: it knows square, 4 and 8, and halfway takes the rounder one.
+/// Ignored before Windows 11.
+pub fn set_corners_near(hwnd: isize, radius: f32) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWCP_ROUNDSMALL, DwmSetWindowAttribute};
+    let v = match nearest_corner(radius) {
+        0 => DWMWCP_DONOTROUND,
+        4 => DWMWCP_ROUNDSMALL,
+        _ => DWMWCP_ROUND,
+    };
+    unsafe {
+        let _ = DwmSetWindowAttribute(HWND(hwnd as *mut _), DWMWA_WINDOW_CORNER_PREFERENCE, &v as *const _ as _, std::mem::size_of_val(&v) as u32);
+    }
+}
+
+/// Which of the system's corner radii (0, 4 or 8 px) is nearest to this one.
+fn nearest_corner(radius: f32) -> u8 {
+    if radius < 2.0 {
+        0
+    } else if radius < 6.0 {
+        4
+    } else {
+        8
     }
 }
 
@@ -417,6 +532,8 @@ fn bring_to_front_inner(hwnd: isize, alt_tap: bool) {
         let cmd = if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW };
         let _ = ShowWindow(h, cmd);
         if SetForegroundWindow(h).as_bool() && GetForegroundWindow() == h {
+            // Windows can give a restored window the foreground and leave it under the other windows (issue 3446)
+            let _ = BringWindowToTop(h);
             return;
         }
         let front = GetForegroundWindow();
@@ -609,6 +726,72 @@ pub fn scale_at_screen(x: i32, y: i32) -> f32 {
     }
 }
 
+/// `MA_NOACTIVATE`: the reply to `WM_MOUSEACTIVATE` that delivers the click without activating the window.
+const MA_NOACTIVATE: isize = 3;
+
+/// The reply a no-activate window gives to a message itself, before its own procedure sees it. GPUI answers
+/// `WM_MOUSEACTIVATE` with `MA_ACTIVATE` for every window, so a click on such a window would take the foreground
+/// from the program behind the overlay (a full-screen game, when the switcher is hooked) at the press itself.
+pub fn no_activate_reply(msg: u32) -> Option<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEACTIVATE;
+    (msg == WM_MOUSEACTIVATE).then_some(MA_NOACTIVATE)
+}
+
+/// The procedures the no-activate windows had before [`answer_no_activate`] put its own in front.
+static NOACTIVATE_PREVIOUS: std::sync::Mutex<Vec<(isize, isize)>> = std::sync::Mutex::new(Vec::new());
+
+fn no_activate_previous(hwnd: isize) -> Option<isize> {
+    NOACTIVATE_PREVIOUS.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(h, _)| *h == hwnd).map(|(_, p)| *p)
+}
+
+unsafe extern "system" fn no_activate_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: windows::Win32::Foundation::WPARAM,
+    lp: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::UI::WindowsAndMessaging::{CallWindowProcW, DefWindowProcW, WM_NCDESTROY, WNDPROC};
+    let key = hwnd.0 as isize;
+    let Some(prev) = no_activate_previous(key) else { return unsafe { DefWindowProcW(hwnd, msg, wp, lp) } };
+    if let Some(reply) = no_activate_reply(msg) {
+        return LRESULT(reply);
+    }
+    if msg == WM_NCDESTROY {
+        // the window is going: forget it (a handle may be reused by another window later)
+        NOACTIVATE_PREVIOUS.lock().unwrap_or_else(|p| p.into_inner()).retain(|(h, _)| *h != key);
+    }
+    // SAFETY: `prev` is the procedure `SetWindowLongPtrW(GWLP_WNDPROC)` returned for this very window
+    unsafe { CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(prev), hwnd, msg, wp, lp) }
+}
+
+/// Puts a procedure in front of the window's own that refuses activation by a click (once per window; the click
+/// itself is still delivered). Must run on the thread that owns the window, after the window exists. A failure is
+/// logged and otherwise quiet, like the dock island's own mouse-activation answer.
+pub fn answer_no_activate(hwnd: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GWLP_WNDPROC, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE};
+    if hwnd == 0 || no_activate_previous(hwnd).is_some() {
+        return;
+    }
+    let h = HWND(hwnd as *mut _);
+    // The style first: answering MA_NOACTIVATE alone is not enough over a borderless full-screen
+    // game — the press still takes the foreground away and the game minimizes (seen live). With
+    // WS_EX_NOACTIVATE Windows delivers the click without any activation attempt at all.
+    let ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) };
+    if ex & WS_EX_NOACTIVATE.0 as isize == 0 {
+        unsafe {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE.0 as isize);
+            let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+        }
+    }
+    let old = unsafe { SetWindowLongPtrW(h, GWLP_WNDPROC, no_activate_proc as *const () as usize as isize) };
+    if old == 0 {
+        log::warn!("window: the clicks on {hwnd:#x} could not be kept from activating it");
+        return;
+    }
+    NOACTIVATE_PREVIOUS.lock().unwrap_or_else(|p| p.into_inner()).push((hwnd, old));
+}
+
 /// Raises `hwnd` to the top of the Z-order without activating it or stealing keyboard/mouse capture.
 pub fn raise_no_activate(hwnd: isize) {
     use windows::Win32::UI::WindowsAndMessaging::{HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos};
@@ -619,6 +802,7 @@ pub fn raise_no_activate(hwnd: isize) {
 
 /// Topmost visible, non-cloaked root window containing screen point `(x, y)` (device px), skipping `skip` (`0` when none).
 /// Walks Z-order without sending `WM_NCHITTEST` so it is safe while another window is dragging.
+/// A window that lets the pointer through there ([`lets_pointer_through`]) does not count, though its rectangle holds the point.
 pub fn root_window_at_screen_excluding(x: i32, y: i32, skip: isize) -> isize {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -636,7 +820,7 @@ pub fn root_window_at_screen_excluding(x: i32, y: i32, skip: isize) -> isize {
                     let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), std::mem::size_of::<u32>() as u32);
                     if cloaked == 0 {
                         let mut r = RECT::default();
-                        if GetWindowRect(h, &mut r).is_ok() && x >= r.left && x < r.right && y >= r.top && y < r.bottom {
+                        if GetWindowRect(h, &mut r).is_ok() && x >= r.left && x < r.right && y >= r.top && y < r.bottom && !lets_pointer_through(h, x, y) {
                             return raw;
                         }
                     }
@@ -646,6 +830,23 @@ pub fn root_window_at_screen_excluding(x: i32, y: i32, skip: isize) -> isize {
         }
     }
     0
+}
+
+/// Whether `h` is see-through for the pointer at the screen point: fully transparent there, or a hole in its shape, like an invisible
+/// overlay another program keeps over the whole screen. Windows answers for this one window and sends it no message, so a program
+/// that hangs holds nothing up. Only the client area can be asked about; the frame and the title bar always count as solid.
+fn lets_pointer_through(h: HWND, x: i32, y: i32) -> bool {
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::{CWP_ALL, ChildWindowFromPointEx, GetClientRect};
+    let mut p = POINT { x, y };
+    let mut r = RECT::default();
+    unsafe {
+        ScreenToClient(h, &mut p).as_bool()
+            && GetClientRect(h, &mut r).is_ok()
+            && p.x >= 0 && p.x < r.right && p.y >= 0 && p.y < r.bottom
+            && ChildWindowFromPointEx(h, p, CWP_ALL).0.is_null()
+    }
 }
 
 /// Takes a window off the screen at once; it stays alive. For a window that is closing: what is still done before it is destroyed
@@ -780,5 +981,155 @@ mod hide_tests {
             assert!(!visible, "window must be hidden immediately");
             assert_eq!((moves, sizes), (0, 0), "hide must not synchronously dispatch WM_MOVE or WM_SIZE");
         }
+    }
+}
+
+#[cfg(test)]
+mod draw_cloaked_tests {
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW, RegisterClassW, SW_SHOWNOACTIVATE, ShowWindow, WINDOW_EX_STYLE,
+        WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    };
+    use windows::core::w;
+
+    static PAINTED: AtomicIsize = AtomicIsize::new(0);
+
+    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if msg == WM_PAINT {
+            PAINTED.store(hwnd.0 as isize, Ordering::SeqCst);
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
+    /// The label of a dragged tab: click-through, over a window that waits to be drawn the whole time.
+    #[test]
+    fn a_click_through_panel_is_drawn_at_once_while_the_window_under_it_waits() {
+        let inst = unsafe { GetModuleHandleW(None) }.unwrap();
+        let class = w!("rustyfiles-draw-cloaked-test");
+        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst.into(), lpszClassName: class, ..Default::default() };
+        // (off every screen: nobody sees them)
+        let window = |more: WINDOW_EX_STYLE| unsafe {
+            let ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | more;
+            CreateWindowExW(ex, class, w!(""), WS_POPUP, -30000, -30000, 60, 40, None, None, Some(inst.into()), None).unwrap()
+        };
+        unsafe { RegisterClassW(&wc) };
+        let under = window(WINDOW_EX_STYLE(0));
+        let label = window(WS_EX_TRANSPARENT);
+        unsafe {
+            let _ = ShowWindow(under, SW_SHOWNOACTIVATE);
+            let _ = ValidateRect(Some(under), None);
+            let _ = InvalidateRect(Some(under), None, false);
+        }
+        PAINTED.store(0, Ordering::SeqCst);
+        super::draw_cloaked_at(label.0 as isize, crate::dock::layout::Rect::new(-30000, -30000, -29940, -29960));
+        let painted = PAINTED.load(Ordering::SeqCst);
+        let ex = unsafe { GetWindowLongPtrW(label, GWL_EXSTYLE) } as u32;
+        unsafe {
+            let _ = DestroyWindow(label);
+            let _ = DestroyWindow(under);
+        }
+        assert_eq!(painted, label.0 as isize, "the label was drawn inside the call");
+        assert_ne!(ex & WS_EX_TRANSPARENT.0, 0, "clicks still go through it afterwards");
+    }
+}
+
+#[cfg(test)]
+mod window_at_point_tests {
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, LWA_ALPHA, RegisterClassW, SW_SHOWNOACTIVATE, SetLayeredWindowAttributes, ShowWindow,
+        WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    };
+    use windows::core::w;
+
+    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
+    /// A tiny window on top of all, `seen` or fully see-through.
+    fn small_window(seen: bool) -> HWND {
+        let inst = unsafe { GetModuleHandleW(None) }.unwrap();
+        let class = w!("rustyfiles-window-at-point-test");
+        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst.into(), lpszClassName: class, ..Default::default() };
+        unsafe {
+            RegisterClassW(&wc);
+            let ex = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+            let h = CreateWindowExW(ex, class, w!(""), WS_POPUP, 40, 40, 8, 8, None, None, Some(inst.into()), None).unwrap();
+            SetLayeredWindowAttributes(h, COLORREF(0), if seen { 255 } else { 0 }, LWA_ALPHA).unwrap();
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            h
+        }
+    }
+
+    #[test]
+    fn a_see_through_window_on_top_covers_nothing_and_a_solid_one_does() {
+        let below = small_window(true).0 as isize;
+        let overlay = small_window(false).0 as isize;
+        let mut ours = vec![below, overlay];
+        // (a window of another program that comes up over ours for a moment is not what is asked about)
+        let at = |ours: &[isize], skip| {
+            let mut found = 0;
+            for _ in 0..20 {
+                found = super::root_window_at_screen_excluding(43, 43, skip);
+                if ours.contains(&found) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            found
+        };
+        let alone = [below, overlay].map(|h| super::lets_pointer_through(HWND(h as *mut _), 43, 43));
+        let through = at(&ours, 0);
+        let above = small_window(true).0 as isize;
+        ours.push(above);
+        let covered = at(&ours, 0);
+        let skipped = at(&ours, above);
+        for h in [above, overlay, below] {
+            let _ = unsafe { DestroyWindow(HWND(h as *mut _)) };
+        }
+        let all = format!("below {below}, overlay {overlay}, above {above}");
+        assert_eq!(alone, [false, true], "only the overlay is see-through ({all})");
+        assert_eq!(through, below, "the overlay lets the pointer through ({all})");
+        assert_eq!(covered, above, "a window that takes the pointer covers the others ({all})");
+        assert_eq!(skipped, below, "the window left out is never the answer, nor the overlay under it ({all})");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEACTIVATE;
+
+    #[test]
+    fn only_the_marked_file_manager_window_is_a_restore_target() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_POPUP};
+        let h = unsafe { CreateWindowExW(WS_EX_NOACTIVATE, windows::core::w!("STATIC"), None, WS_POPUP, 0, 0, 10, 10, None, None, None, None) }.unwrap();
+        let id = h.0 as isize;
+        assert!(!is_file_manager(id));
+        mark_file_manager(id);
+        assert!(is_file_manager(id));
+        unsafe { DestroyWindow(h) }.unwrap();
+        assert!(!is_file_manager(id));
+    }
+
+    #[test]
+    fn a_radius_gets_the_nearest_corner_the_system_has() {
+        for (radius, corner) in [(0.0, 0), (1.9, 0), (2.0, 4), (4.0, 4), (5.9, 4), (6.0, 8), (8.0, 8), (24.0, 8)] {
+            assert_eq!(nearest_corner(radius), corner, "{radius}");
+        }
+    }
+
+    #[test]
+    fn only_mouse_activation_is_refused_and_everything_else_goes_to_the_window() {
+        assert_eq!(no_activate_reply(WM_MOUSEACTIVATE), Some(3));
+        assert_eq!(no_activate_reply(0x0200 /* WM_MOUSEMOVE */), None);
+        assert_eq!(no_activate_reply(0x0201 /* WM_LBUTTONDOWN */), None);
+        assert_eq!(no_activate_reply(0x0204 /* WM_RBUTTONDOWN */), None);
+        assert_eq!(no_activate_reply(0), None);
     }
 }

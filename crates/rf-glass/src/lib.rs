@@ -180,12 +180,19 @@ pub struct GlassOptions {
     pub shape: Option<[f32; 4]>,
     /// A soft shadow outside the shape, drawn in the same pass (`None`: none, and no cost). Only meaningful with a `shape`.
     pub shadow: Option<Shadow>,
+    /// Two concave-shouldered "ears" hanging from the top corners of the shape, as a notch island's silhouette has: `[size, top]`,
+    /// both DEVICE px. `size` is the ear's width and height; `top` is the y of the visible top edge the ears hang from, from the
+    /// client area's top (the shape itself may reach higher, e.g. a notch's square-top trick extends it upward). Each ear is a
+    /// `size` square outside its side of the shape's top, minus a quarter disk bite centred on the square's bottom outer corner —
+    /// the same curve a window region's ear cut makes. `None` (or a size under ~1 device px): no ears. Only meaningful with a
+    /// `shape` whose top is square.
+    pub notch_ear: Option<[f32; 2]>,
 }
 
 impl GlassOptions {
     /// An ordinary window: exactly what `attach(hwnd, dark)` does.
     pub const fn window(dark: bool) -> GlassOptions {
-        GlassOptions { dark, radius_px: None, cut_corners: false, shape: None, shadow: None }
+        GlassOptions { dark, radius_px: None, cut_corners: false, shape: None, shadow: None, notch_ear: None }
     }
 
     /// The same options with a radius that cannot hurt: not a number is "what the system does", a negative one is a square corner. A
@@ -198,7 +205,10 @@ impl GlassOptions {
         };
         let shape = self.shape.map(|s| if s.iter().all(|v| v.is_finite()) { [s[0], s[1], s[2].max(0.0), s[3].max(0.0)] } else { [0.0; 4] });
         let shadow = self.shadow.and_then(Shadow::sanitized);
-        GlassOptions { radius_px, shape, shadow, ..self }
+        let notch_ear = self.notch_ear.and_then(|e| {
+            if e[0].is_finite() && e[1].is_finite() && e[0] > 1.0 { Some([e[0], e[1]]) } else { None }
+        });
+        GlassOptions { radius_px, shape, shadow, notch_ear, ..self }
     }
 
     /// Whether going from `self` to `new` changes only what the engine can draw again from the backdrop it already has (the shape, the
@@ -362,6 +372,8 @@ pub(crate) enum Cmd {
     /// The process-wide look changed (`set_look`): every window draws again.
     LookChanged,
     Shown { hwnd: isize },
+    /// A window with glass is about to open: the graphics device is made ready ([`warm`]).
+    Warm,
     /// A window's glass may (or may not) freeze while the window is not in front, see [`set_freezable`].
     Freezable { hwnd: isize, on: bool },
     /// Something that decides what a window is owed changed (the setting [`set_freeze_when_behind`], the foreground window, the pointer
@@ -389,6 +401,7 @@ impl Cmd {
             Cmd::SetLens { .. } => "set_lens",
             Cmd::LookChanged => "look",
             Cmd::Shown { .. } => "shown",
+            Cmd::Warm => "warm",
             Cmd::Freezable { .. } => "freezable",
             Cmd::CareChanged => "care",
             Cmd::ScanNow => "scan",
@@ -415,6 +428,23 @@ pub fn set_opening(hwnd: isize, on: bool) {
     } else {
         s.remove(&hwnd);
     }
+}
+
+/// Says that a window with glass is about to open: the engine makes its graphics device now, on its own thread, beside the making of the
+/// window, and not only when the window is attached. The device is most of what a first glass waits for (40 to 130 ms, measured
+/// 2026-12-29), and it goes away with the last glass window, so every window that opens alone needs a new one. When no window comes it
+/// is let go again a few seconds later. Costs nothing while some glass is on.
+pub fn warm() {
+    if !any_active() {
+        send(Cmd::Warm);
+    }
+}
+
+/// Whether a window whose `DWMWA_CLOAKED` is `value` is off the screen for another reason than waiting for its first glass
+/// ([`set_opening`]). For code that waits for a window to be seen: one that is opening with the glass uncloaks by itself, and only once
+/// the interface thread is free to do it.
+pub fn is_hidden_by_cloak(hwnd: isize, value: u32) -> bool {
+    engine::counts_as_cloaked(value, is_opening(hwnd))
 }
 
 pub(crate) fn is_opening(hwnd: isize) -> bool {

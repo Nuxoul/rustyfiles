@@ -86,18 +86,43 @@ fn joined_target(dir: &Path, target: std::path::PathBuf) -> std::path::PathBuf {
 /// While it lives, this thread is shown Cloud Files placeholders as they are. Windows hides their reparse point and its tag from a
 /// program that does not ask, so a file of a connected OneDrive read as an ordinary one and the sync status column went away.
 /// For the listing only: everything else keeps seeing plain files.
+///
+/// The call is asked for by name while the program runs and is not linked into it. It arrived with Windows 10 1709. A linked name
+/// that an older Windows does not have stops the whole program before it opens (issue 7089: Windows 10 LTSB 1607). Such a Windows
+/// has no Cloud Files placeholders either. There is nothing to expose there and the listing goes on as it is.
 struct SeePlaceholders(i8);
 
-#[link(name = "ntdll")]
+type SetPlaceholderMode = unsafe extern "system" fn(i8) -> i8;
+
+#[link(name = "kernel32")]
 unsafe extern "system" {
-    fn RtlSetThreadPlaceholderCompatibilityMode(mode: i8) -> i8;
+    fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+    fn GetProcAddress(module: *mut std::ffi::c_void, name: *const u8) -> Option<SetPlaceholderMode>;
+}
+
+/// The placeholder mode call of this Windows. Nothing on a Windows too old to have it. Asked once.
+fn set_placeholder_mode() -> Option<SetPlaceholderMode> {
+    static SET: std::sync::OnceLock<Option<SetPlaceholderMode>> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        let ntdll = crate::wide::wide("ntdll.dll");
+        // SAFETY: ntdll stands in every process and both names end with a NUL. The call found this way takes and returns a mode
+        // by value for the calling thread only.
+        unsafe {
+            let module = GetModuleHandleW(ntdll.as_ptr());
+            if module.is_null() {
+                None
+            } else {
+                GetProcAddress(module, c"RtlSetThreadPlaceholderCompatibilityMode".as_ptr().cast())
+            }
+        }
+    })
 }
 
 impl SeePlaceholders {
     fn new() -> Self {
         const PHCM_EXPOSE_PLACEHOLDERS: i8 = 2;
-        // SAFETY: takes and returns a mode by value, for the calling thread only
-        Self(unsafe { RtlSetThreadPlaceholderCompatibilityMode(PHCM_EXPOSE_PLACEHOLDERS) })
+        // (nothing found means no earlier mode to go back to, as a negative answer from the call itself does)
+        Self(set_placeholder_mode().map_or(-1, |set| unsafe { set(PHCM_EXPOSE_PLACEHOLDERS) }))
     }
 }
 
@@ -105,8 +130,10 @@ impl Drop for SeePlaceholders {
     fn drop(&mut self) {
         // (a negative answer is an error: there is no earlier mode to go back to)
         if self.0 >= 0 {
-            // SAFETY: as above
-            unsafe { RtlSetThreadPlaceholderCompatibilityMode(self.0) };
+            if let Some(set) = set_placeholder_mode() {
+                // SAFETY: as above
+                unsafe { set(self.0) };
+            }
         }
     }
 }
@@ -117,10 +144,50 @@ fn list_dir_here(
     cancelled: &dyn Fn() -> bool,
     on_batch: &mut dyn FnMut(Vec<Entry>),
 ) -> Result<usize, ListError> {
+    let network = crate::localized::is_network(dir);
     // a sleeping or switched-off server: said in two seconds, not after Windows' own SMB timeout (21 s and more)
-    if crate::localized::is_network(dir) && crate::netprobe::server_of(dir).is_some_and(|s| !crate::netprobe::answers(&s)) {
+    if network && crate::netprobe::server_of(dir).is_some_and(|s| !crate::netprobe::answers(&s)) {
         return Err(ListError::ServerSilent);
     }
+    if !network {
+        return look_through(dir, batch_size, cancelled, on_batch, true);
+    }
+    // A Synology NAS answered the first look at a folder with "invalid name", "invalid handle" or "nothing here", and the same folder
+    // opened when it was asked for again (issue 7641). So a network folder is asked twice before such an answer is shown.
+    let mut given = false;
+    let first = look_through(dir, batch_size, cancelled, &mut |b| { given = true; on_batch(b) }, false);
+    if given || cancelled() || !asks_the_share_again(&first) {
+        return first;
+    }
+    if first.is_err() {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    let second = look_through(dir, batch_size, cancelled, on_batch, true);
+    if let (Err(e), Ok(_)) = (&first, &second) {
+        log::warn!("listing: a network folder answered \"{e}\" first and opened at the second look");
+    }
+    second
+}
+
+/// Whether what a share said about a folder is asked for once more: an answer that can be a passing one, or nothing in it.
+fn asks_the_share_again(first: &Result<usize, ListError>) -> bool {
+    matches!(first, Ok(0) | Err(ListError::NotFound | ListError::InvalidName | ListError::Os(_)))
+}
+
+/// The Win32 code of a failed call. Taken from the error itself: making it asks COM for details, and `GetLastError` after that can
+/// be another call's.
+fn win32_code(e: &windows::core::Error) -> u32 {
+    e.code().0 as u32 & 0xFFFF
+}
+
+/// One look through `dir`. `last`: no other look follows, so what was read before a failure is handed over.
+fn look_through(
+    dir: &Path,
+    batch_size: usize,
+    cancelled: &dyn Fn() -> bool,
+    on_batch: &mut dyn FnMut(Vec<Entry>),
+    last: bool,
+) -> Result<usize, ListError> {
     let _see = SeePlaceholders::new();
     let mut pattern = long_path(dir);
     pattern.pop(); // NUL
@@ -143,21 +210,18 @@ fn list_dir_here(
     };
     let handle = match handle {
         Ok(h) => h,
-        Err(_) => {
-            let err = unsafe { GetLastError() };
+        Err(e) => {
+            let err = win32_code(&e);
             // Some volumes do not answer the quick form of this call (basic records, large fetch) and say "no more files" or "bad
             // parameter" for a root that does hold files: the roots of E: and F: on a Windows 10 PC opened as "Listing error code
             // 18" while their folders opened by path (issue 3729). Asked once more the plain way before anything is concluded.
-            if !asks_again_plainly(err.0) {
-                return classify_find_failure(dir, err.0);
+            if !asks_again_plainly(err) {
+                return classify_find_failure(dir, err);
             }
             let again = unsafe { FindFirstFileExW(PCWSTR(pattern.as_ptr()), FindExInfoStandard, &mut data as *mut _ as *mut _, FindExSearchNameMatch, None, FIND_FIRST_EX_FLAGS(0)) };
             match again {
                 Ok(h) => h,
-                Err(_) => {
-                    let err = unsafe { GetLastError() };
-                    return classify_find_failure(dir, err.0);
-                }
+                Err(e) => return classify_find_failure(dir, win32_code(&e)),
             }
         }
     };
@@ -169,10 +233,11 @@ fn list_dir_here(
     // (issue 4222: a folder that is on this device loses the Cloud Files tag its files keep, so
     // items listed inside a registered sync root count as synced by where they stand)
     let roots = sync_root_paths();
-    let in_sync = inside_sync_root(dir, &roots);
+    let folded_roots = folded_paths(&roots);
+    let in_sync = inside_folded_sync_root(dir, &folded_roots);
     let result = loop {
         if let Some(mut e) = to_entry(&data) {
-            if in_sync || (e.is_dir() && roots.iter().any(|r| same_path(&dir.join(&*e.name), r))) {
+            if in_sync || (e.is_dir() && child_is_sync_root(dir, &e.name, &folded_roots)) {
                 e.cloud = true;
             }
             // Explorer's localized folder names (only read-only / system folders can have one)
@@ -188,18 +253,20 @@ fn list_dir_here(
                 }
             }
         }
-        if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
-            let err = unsafe { GetLastError() };
-            if err == ERROR_NO_MORE_FILES {
+        if let Err(e) = unsafe { FindNextFileW(handle, &mut data) } {
+            let err = win32_code(&e);
+            if err == ERROR_NO_MORE_FILES.0 {
                 break Ok(());
             }
-            break Err(ListError::Os(err.0));
+            break Err(ListError::Os(err));
         }
     };
     unsafe {
         let _ = FindClose(handle);
     }
-    if !batch.is_empty() {
+    // (nothing handed over yet and another look to come: that one starts from the beginning)
+    let again = !last && total == 0 && result.is_err();
+    if !batch.is_empty() && !again {
         total += batch.len();
         on_batch(batch);
     }
@@ -271,7 +338,8 @@ pub fn stat_entry(dir: &Path, name: &str) -> Result<Option<Entry>, ListError> {
     let Some(mut e) = to_entry(&data) else { return Ok(None) };
     // (issue 4222: as in `list_dir`, where the item stands can make it a synced one)
     let roots = sync_root_paths();
-    if inside_sync_root(dir, &roots) || roots.iter().any(|r| same_path(&dir.join(&*e.name), r)) {
+    let folded_roots = folded_paths(&roots);
+    if inside_folded_sync_root(dir, &folded_roots) || child_is_sync_root(dir, &e.name, &folded_roots) {
         e.cloud = true;
     }
     if e.is_dir() && e.attrs & (attrs::READONLY | attrs::SYSTEM) != 0 && !crate::localized::is_network(dir) {
@@ -281,7 +349,22 @@ pub fn stat_entry(dir: &Path, name: &str) -> Result<Option<Entry>, ListError> {
 }
 
 pub(crate) fn to_entry(d: &WIN32_FIND_DATAW) -> Option<Entry> {
-    let name = from_wide(&d.cFileName);
+    // The shared entry name owns its bytes. For ASCII, avoid first allocating a UTF-16
+    // conversion String. Stop at the first NUL or non-ASCII unit; all other names use the
+    // original lossy decoder (including malformed UTF-16).
+    let len = d.cFileName.iter().position(|&u| u == 0 || u > 0x7f).unwrap_or(d.cFileName.len());
+    let mut ascii;
+    let decoded;
+    let name = if d.cFileName.get(len).is_none_or(|&u| u == 0) {
+        ascii = [0u8; 260];
+        for (src, dst) in d.cFileName[..len].iter().zip(&mut ascii[..len]) {
+            *dst = *src as u8;
+        }
+        std::str::from_utf8(&ascii[..len]).expect("ASCII file name")
+    } else {
+        decoded = from_wide(&d.cFileName);
+        &decoded
+    };
     if name == "." || name == ".." {
         return None;
     }
@@ -290,7 +373,7 @@ pub(crate) fn to_entry(d: &WIN32_FIND_DATAW) -> Option<Entry> {
     let size = ((d.nFileSizeHigh as u64) << 32) | d.nFileSizeLow as u64;
     let ft = |f: windows::Win32::Foundation::FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
     let mut e = Entry::new(
-        &name,
+        name,
         kind,
         if kind == EntryKind::Dir { 0 } else { size },
         filetime_to_unix_ms(ft(d.ftLastWriteTime)),
@@ -403,18 +486,35 @@ fn folded_path(p: &Path) -> String {
     s.trim_end_matches('\\').to_lowercase()
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
-    folded_path(a) == folded_path(b)
+fn folded_paths(roots: &[std::path::PathBuf]) -> Vec<String> {
+    roots.iter().map(|r| folded_path(r)).collect()
+}
+
+/// Whether the entry `name` in `dir` is itself a registered sync root (the root folder listed
+/// inside its parent). The roots are folded once for the whole listing.
+fn child_is_sync_root(dir: &Path, name: &str, folded_roots: &[String]) -> bool {
+    if folded_roots.is_empty() {
+        return false;
+    }
+    let child = folded_path(&dir.join(name));
+    folded_roots.iter().any(|root| *root == child)
+}
+
+/// [`inside_folded_sync_root`] from the roots' paths, for a single lookup (a listing folds them
+/// once with [`folded_paths`]).
+#[cfg(test)]
+fn inside_sync_root(dir: &Path, roots: &[std::path::PathBuf]) -> bool {
+    inside_folded_sync_root(dir, &folded_paths(roots))
 }
 
 /// Whether `dir` is a registered sync root or stands inside one. Only then do its items count as
 /// synced by where they stand: a plain folder beside a sync root does not (issue 2613) and an old
-/// pinned attribute outside one does not either (issue 3437).
-fn inside_sync_root(dir: &Path, roots: &[std::path::PathBuf]) -> bool {
+/// pinned attribute outside one does not either (issue 3437). The roots are already folded: a
+/// listing asks this of every entry and does not rewrite the drive's roots for each one.
+fn inside_folded_sync_root(dir: &Path, folded_roots: &[String]) -> bool {
     let dir = folded_path(dir);
-    roots.iter().any(|r| {
-        let root = folded_path(r);
-        dir == root || dir.strip_prefix(&root).is_some_and(|rest| rest.starts_with('\\'))
+    folded_roots.iter().any(|root| {
+        dir == *root || dir.strip_prefix(root.as_str()).is_some_and(|rest| rest.starts_with('\\'))
     })
 }
 
@@ -428,6 +528,75 @@ fn is_link_tag(tag: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_record_name_conversion_preserves_names_and_metadata() {
+        let names = ["Normal.TXT", "x", ".gitignore", "folder.", "Şarkı.mp3", "file-é.pdf", "文件📷.pdf", "cafe\u{0301}.png"];
+        for name in names {
+            let mut d = WIN32_FIND_DATAW::default();
+            let units: Vec<_> = name.encode_utf16().collect();
+            d.cFileName[..units.len()].copy_from_slice(&units);
+            // Data after the first NUL is not part of the name.
+            d.cFileName[units.len() + 1] = 0xd800;
+            d.nFileSizeHigh = 1;
+            d.nFileSizeLow = 123;
+            d.ftCreationTime.dwHighDateTime = 0x01dc9360;
+            d.ftLastWriteTime.dwHighDateTime = 0x01dc9361;
+            let expected = Entry::new(
+                &from_wide(&d.cFileName), EntryKind::File, (1u64 << 32) + 123,
+                filetime_to_unix_ms(0x01dc9361u64 << 32), filetime_to_unix_ms(0x01dc9360u64 << 32), 0,
+            );
+            let entry = to_entry(&d).unwrap();
+            assert_eq!(entry.name, expected.name);
+            assert_eq!(entry.ext, expected.ext);
+            assert_eq!(entry.kind, expected.kind);
+            assert_eq!(entry.size, expected.size);
+            assert_eq!(entry.modified_ms, expected.modified_ms);
+            assert_eq!(entry.created_ms, expected.created_ms);
+            assert_eq!(entry.attrs, expected.attrs);
+            assert_eq!(entry.label, expected.label);
+            assert!(!entry.cloud && !entry.link);
+            d.dwFileAttributes = attrs::DIRECTORY | attrs::REPARSE_POINT;
+            d.dwReserved0 = 0xa000000c;
+            let entry = to_entry(&d).unwrap();
+            assert_eq!(entry.name, expected.name);
+            assert!(entry.is_dir() && entry.link && !entry.cloud);
+            assert!(entry.ext.is_empty());
+            assert_eq!(entry.size, 0);
+            assert_eq!(entry.attrs, d.dwFileAttributes);
+            d.dwReserved0 = 0x9000601a;
+            let entry = to_entry(&d).unwrap();
+            assert!(entry.is_dir() && !entry.link && entry.cloud);
+            assert_eq!(entry.attrs, attrs::DIRECTORY);
+        }
+        let mut broken = WIN32_FIND_DATAW::default();
+        broken.cFileName[..5].copy_from_slice(&[b'x' as u16, 0xd800, b'.' as u16, b't' as u16, b'x' as u16]);
+        assert_eq!(to_entry(&broken).unwrap().name.as_ref(), from_wide(&broken.cFileName));
+        let mut full = WIN32_FIND_DATAW::default();
+        full.cFileName.fill(b'a' as u16);
+        assert_eq!(to_entry(&full).unwrap().name.as_ref(), from_wide(&full.cFileName));
+        for name in [".", ".."] {
+            let mut d = WIN32_FIND_DATAW::default();
+            let units: Vec<_> = name.encode_utf16().collect();
+            d.cFileName[..units.len()].copy_from_slice(&units);
+            assert!(to_entry(&d).is_none());
+        }
+    }
+
+    /// Issue 7641: a passing answer of a share is asked for again, a plain one is not; the code is the failed call's own.
+    #[test]
+    fn a_share_is_asked_again_only_after_an_answer_that_can_pass() {
+        use super::{asks_the_share_again, win32_code};
+        for again in [Ok(0), Err(ListError::NotFound), Err(ListError::InvalidName), Err(ListError::Os(6))] {
+            assert!(asks_the_share_again(&again), "{again:?}");
+        }
+        for plain in [Ok(3), Err(ListError::AccessDenied), Err(ListError::NetworkPath), Err(ListError::ServerSilent), Err(ListError::Cancelled)] {
+            assert!(!asks_the_share_again(&plain), "{plain:?}");
+        }
+        for code in [2, 6, 18, 123, 267] {
+            assert_eq!(win32_code(&windows::core::Error::from(windows::core::HRESULT::from_win32(code))), code);
+        }
+    }
 
     /// Issue 1834: a blank disc's root lists as empty, not as "List error (code 1)"; only a drive's root, since the same code
     /// elsewhere is a real error.
@@ -493,7 +662,14 @@ mod tests {
         assert!(!inside_sync_root(Path::new(r"C:\Users\me"), &roots));
         assert!(!inside_sync_root(Path::new(r"C:\Users\me\OneDrive old"), &roots));
         assert!(!inside_sync_root(Path::new(r"D:\OneDrive\Photos"), &roots));
-        assert!(same_path(Path::new(r"C:\Users\me\OneDrive\"), &roots[0]));
+        let folded = folded_paths(&roots);
+        assert!(inside_folded_sync_root(Path::new(r"c:\users\me\onedrive\Photos"), &folded));
+        assert!(!inside_folded_sync_root(Path::new(r"C:\Users\me\OneDrive old"), &folded));
+        // the root folder listed inside its parent is recognized as the root itself
+        assert!(child_is_sync_root(Path::new(r"C:\Users\me"), "OneDrive", &folded));
+        assert!(child_is_sync_root(Path::new(r"C:\Users\me"), "onedrive", &folded));
+        assert!(!child_is_sync_root(Path::new(r"C:\Users\me"), "OneDrive old", &folded));
+        assert!(!child_is_sync_root(Path::new(r"C:\Users\me"), "OneDrive", &[]));
     }
 
     #[test]
@@ -603,6 +779,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(listed.ok(), Some(1));
         assert!(seen.iter().any(|e| &*e.name == "inside.txt"));
+    }
+
+    /// Issue 7089: the placeholder mode call is found by name while the program runs and is not linked into it. A Windows too old
+    /// to have the call must still start. This Windows has it so the lookup finds it and the guard can be made and dropped.
+    #[test]
+    fn the_placeholder_mode_call_is_found_by_name() {
+        assert!(set_placeholder_mode().is_some());
+        let _see = SeePlaceholders::new();
     }
 
     #[test]

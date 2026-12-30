@@ -6,11 +6,11 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
-use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use rf_ui::{Icon, IconName, tokens::icon};
+use gpui::*;
+use rf_ui::look::Popup;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::theme::{self, Palette};
 
@@ -81,7 +81,7 @@ pub struct DialogView {
     error: Option<SharedString>,
     input: Option<Entity<InputState>>,
     /// The multiline text box (a list of addresses, one per line); `input` is then empty.
-    textarea: Option<Entity<TextareaState>>,
+    textarea: Option<Entity<InputState>>,
     /// The text box hides what is typed (a password): it has an eye button that shows it, and while shown it can be copied (issue
     /// 204: "A button to see what is being typed when extracting or creating a password protected compressed file").
     masked: bool,
@@ -99,7 +99,7 @@ pub struct DialogView {
     /// The default button (the one Enter presses) and where it was drawn last: Windows' "Snap To" puts the pointer on it (issue 148).
     snap_ix: Option<usize>,
     snap_at: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// The layout around a big symbol (see [`Rich`]); `None`: the plain one.
+    /// The layout with a symbol by the title (see [`Rich`]); `None`: the plain one.
     rich: Option<Rich>,
     /// The window the dialog belongs to, when it is a window of its own on HyperGlass (see [`show_windowed`]); `None`: it is drawn
     /// inside that window. The buttons' work runs in the owner either way.
@@ -110,19 +110,17 @@ pub struct DialogView {
     card_h: Rc<Cell<f32>>,
     glass: Option<crate::glass_watch::PopupGlass>,
     _glass_watch: Option<Task<()>>,
-    /// A window of its own on a chosen popup material that is neither glass nor opaque (Mica, Acrylic): paint the popups'
-    /// wash over the backdrop instead of the plain card colour (issue 3660).
-    wash: bool,
+    surface: Popup,
     _sub: Option<Subscription>,
 }
 
-/// A dialog laid out around a big symbol, as Windows' own "File In Use" is: the symbol on the left; on the right the title, the item
-/// it is about (its icon, its name, the folder it is in), the message and a list (the programs that hold it).
+/// A dialog that shows what it is about: a symbol in the title's line, and under it the item (its icon, its name, the folder it is
+/// in), the message and a list (the programs that hold it).
 pub struct Rich {
     pub symbol: IconName,
     /// The item: its icon, its name, and where it is.
     pub item: (IconName, SharedString, Option<SharedString>),
-    /// The list's heading and its rows (an icon, a text, a small text at the end).
+    /// The list's heading and its rows (an icon, a text, a small text after it).
     pub list: Option<(SharedString, Vec<(IconName, SharedString, SharedString)>)>,
 }
 
@@ -157,6 +155,7 @@ pub fn show_with(
 
 /// Like [`show`], with a multiline text box instead of a single-line one (several addresses, one per line). Enter adds a line; the
 /// main button saves.
+#[cfg(windows)]
 pub fn show_multiline(title: impl Into<SharedString>, message: Option<String>, input: Option<(String, String)>, buttons: Vec<Button>, window: &mut Window, cx: &mut App) {
     show_inner(title, message, input, false, true, Vec::new(), Vec::new(), buttons, None, None, None, None, window, cx)
 }
@@ -180,6 +179,22 @@ pub fn show_with_checks(
 /// A dialog whose controls under the message are a view of the caller's ([`Body`]); its buttons read what they need from it.
 pub fn show_form(title: impl Into<SharedString>, message: Option<String>, body: MakeBody, buttons: Vec<Button>, window: &mut Window, cx: &mut App) {
     show_inner(title, message, None, false, false, Vec::new(), Vec::new(), buttons, None, None, Some(body), None, window, cx)
+}
+
+/// Whether a dialog is up. Showing another one would put it away, unanswered.
+pub fn is_open(cx: &App) -> bool {
+    cx.try_global::<Host>().is_some_and(|h| h.0.is_some())
+}
+
+/// Whether the dialog on show was asked from `window`.
+pub(crate) fn is_open_over(window: &Window, cx: &App) -> bool {
+    cx.try_global::<Host>().and_then(|h| h.0.as_ref()).is_some_and(|h| h.0 == window.window_handle())
+}
+
+/// Where the keyboard goes when a new dialog closes: to what has it now, or, when the dialog takes the place of another one of the
+/// same window (`waiting`), to what that one was going to give it back to. The first dialog is gone by then, and the keyboard with it.
+fn gives_back<T>(waiting: Option<Option<T>>, now: Option<T>) -> Option<T> {
+    waiting.unwrap_or(now)
 }
 
 /// A plain notice with one button.
@@ -212,7 +227,7 @@ pub fn ask(title: impl Into<SharedString>, message: String, window: &mut Window,
 
 /// A question with buttons of its own: the receiver gets the index of the button pressed. Escape, or a dialog put away some other
 /// way, drops the sender (the waiting side reads it as the last button, Cancel by custom).
-/// Laid out around a big symbol when `rich` is given ([`Rich`]).
+/// Laid out with a symbol by the title when `rich` is given ([`Rich`]).
 pub fn pick_rich(
     title: impl Into<SharedString>,
     message: String,
@@ -290,16 +305,18 @@ fn show_inner(
     cx: &mut App,
 ) {
     crate::hover_tip::dismiss(cx);
-    let restore = window.focused(cx);
+    let waiting = is_open_over(window, cx).then(|| cx.global::<Host>().0.as_ref().and_then(|h| h.2.clone()));
+    let restore = gives_back(waiting, window.focused(cx));
     let parts = Parts { title: title.into(), message, input, masked, multiline, choices, checks, buttons, rich, side, body, default };
     // on HyperGlass the dialog is a window of its own on the same glass: a dialog drawn inside the window can
     // only be a plain card over it. The same when the window could not hold a card above other programs' windows:
     // the desktop's cover window is below every one of them, so a delete asked there would sink under whatever
     // was opened over the desktop (issue 1026); and a card over a window that is itself always-on-top would go
-    // under a normal window brought forward. Both ask as a window of their own, topmost while it is up.
+    // under a normal window brought forward. Both ask as a window of their own, topmost while it is up. A window whose
+    // middle is past the screen's edge or behind the taskbar asks that way too (see `card_out_of_sight`).
     let owner_hwnd = crate::look::window::hwnd_of(window);
     let buried = rf_win::desktop::cover::is_cover(owner_hwnd) || rf_win::window::is_topmost(owner_hwnd);
-    if (crate::settings::glass_available() && crate::glass::shown(owner_hwnd)) || buried {
+    if (crate::settings::glass_available() && crate::glass::shown(owner_hwnd)) || buried || card_out_of_sight(RICH_W, window, cx) {
         show_windowed(parts, restore, owner_hwnd, buried, window, cx);
         return;
     }
@@ -308,6 +325,45 @@ fn show_inner(
     focus_view(&view, window, cx);
     cx.set_global(Host(Some((window.window_handle(), view, restore, None))));
     window.refresh();
+}
+
+/// What stays free above and below the tallest card, together. A maximized window's frame lies past the screen's edges by less.
+const CARD_MARGIN: f32 = 24.;
+
+/// Whether a card `width` wide in the middle of `window` could lie past the edge of the screen's free area. WHY: a window dragged mostly below
+/// the taskbar showed its dialog down there, out of sight, while the dialog's layer took every click, the title bar's too: neither
+/// the buttons nor the window could be reached, and only Esc helped. How tall the card gets is known only once it is laid out (a list,
+/// a long message), so it is taken to be as tall as a dialog gets in this window.
+pub(crate) fn card_out_of_sight(width: f32, window: &Window, cx: &App) -> bool {
+    // (Wayland does not say where a window is)
+    if !cfg!(windows) {
+        return false;
+    }
+    let win = window.bounds();
+    window.display(cx).is_some_and(|d| !card_fits(win, size(px(width), win.size.height - px(CARD_MARGIN)), d.visible_bounds()))
+}
+
+/// Whether a card of `card` size in the middle of a window at `win` (cut to the window when that is smaller) is all inside `area`.
+fn card_fits(win: Bounds<Pixels>, card: Size<Pixels>, area: Bounds<Pixels>) -> bool {
+    let card = size(card.width.min(win.size.width), card.height.min(win.size.height));
+    let at = Bounds::new(win.center() - point(card.width / 2., card.height / 2.), card);
+    at.left() >= area.left() && at.top() >= area.top() && at.right() <= area.right() && at.bottom() <= area.bottom()
+}
+
+/// `start` moved so that `len` from there stays between `lo` and `hi`; at `lo` when it is longer than that.
+fn kept_in(start: f32, len: f32, lo: f32, hi: f32) -> f32 {
+    start.min(hi - len).max(lo)
+}
+
+/// Where a dialog's own window of this size goes: over the middle of `window`, but never past the edge of the screen's free area.
+pub(crate) fn origin_in_sight(width: f32, height: f32, window: &Window, cx: &App) -> Point<Pixels> {
+    let ob = window.bounds();
+    let mut origin = point(ob.origin.x + (ob.size.width - px(width)) / 2., ob.origin.y + (ob.size.height - px(height)) / 2.);
+    if let Some(area) = window.display(cx).map(|d| d.visible_bounds()).filter(|_| cfg!(windows)) {
+        origin.x = px(kept_in(origin.x.into(), width, area.left().into(), area.right().into()));
+        origin.y = px(kept_in(origin.y.into(), height, area.top().into(), area.bottom().into()));
+    }
+    origin
 }
 
 /// What a dialog is made of (see [`show_inner`]).
@@ -326,14 +382,8 @@ struct Parts {
     default: Option<usize>,
 }
 
-/// What a dialog window of its own is made of: (glass, backdrop, opaque card). Automatic keeps the glass it always had.
-/// A chosen popup material wins over the glass of the window it was asked from (issue 3660: the Recycle Bin confirmation
-/// stayed HyperGlass while the menus were Solid or Mica).
-fn dialog_material(material: crate::settings::MenuMaterial, materials: bool, glass: bool) -> (bool, WindowBackgroundAppearance, bool) {
-    material.for_panel(true, false, materials, glass).unwrap_or((true, theme::popup_material(true), false))
-}
-
-/// The dialog as a window of its own over `window` (its owner: it stays above it and minimizes with it), centred on it, on
+/// The dialog as a window of its own over `window` (its owner: it stays above it and minimizes with it), centred on it but never past
+/// the edge of the screen's free area, on
 /// the popup material chosen in Settings (issue 3660), as tall as its content. The owner shows a dim veil that takes the clicks meanwhile (`current`). `topmost` keeps the
 /// window above every other program's window until the question is answered, for an owner that could not hold a card above them
 /// (the desktop's cover window, or a window that is itself always-on-top, issue 1026).
@@ -341,12 +391,13 @@ fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, 
     let owner = window.window_handle();
     let width = if parts.rich.is_some() { RICH_W } else { PLAIN_W };
     let height = 220.;
-    let ob = window.bounds();
-    let origin = point(ob.origin.x + (ob.size.width - px(width)) / 2., ob.origin.y + (ob.size.height - px(height)) / 2.);
+    let origin = origin_in_sight(width, height, window, cx);
     let dark = Palette::for_window(window).dark;
-    let material = cx.global::<crate::settings::Settings>().menu_material;
-    let (liquid, backdrop, opaque) = dialog_material(material, crate::settings::materials_available(), crate::settings::glass_available());
-    let wash = !liquid && !opaque;
+    // Automatic keeps the dialog's glass. A chosen menu material takes precedence (issue 3660). A window without glass that asks this
+    // way only because it is partly off the screen keeps the plain card its dialogs are at any other place (issue 7494).
+    // One asked from the desktop is on glass when the desktop's menus are, and not with "No glass" chosen (issue 7733).
+    let glass = (topmost && crate::fluent_menu::desktop_has_glass()) || (crate::settings::glass_available() && crate::glass::shown(owner_hwnd));
+    let surface = theme::popup(cx, glass, !glass);
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size(px(width), px(height))))),
         display_id: window.display(cx).map(|d| d.id()),
@@ -357,7 +408,7 @@ fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, 
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
-        window_background: backdrop,
+        window_background: surface.background(false),
         ..Default::default()
     };
     let made: Rc<std::cell::RefCell<Option<Entity<DialogView>>>> = Rc::default();
@@ -368,8 +419,8 @@ fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, 
         crate::glass::keep_out_of_capture(hwnd);
         let view = make_view(parts, Some(owner), w, cx);
         view.update(cx, |v, cx| {
-            v.wash = wash;
-            if liquid {
+            v.surface = surface;
+            if surface.glass() {
                 v.glass = Some(crate::glass_watch::PopupGlass::start_panel(hwnd, dark));
                 v._glass_watch = Some(crate::glass_watch::watch(cx, |t: &mut DialogView| t.glass.as_mut()));
             }
@@ -432,7 +483,7 @@ fn focus_view(view: &Entity<DialogView>, window: &mut Window, cx: &mut App) {
     }
 }
 
-/// The dialog's width: the plain one, and the one around a big symbol.
+/// The dialog's width: the plain one, and the one with a symbol by its title.
 const PLAIN_W: f32 = 440.;
 const RICH_W: f32 = 520.;
 
@@ -452,11 +503,7 @@ fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, window: &mut Window, 
         });
         let (input, textarea) = if multiline {
             let textarea = input.map(|(initial, placeholder)| {
-                cx.new(|cx| {
-                    let mut s = TextareaState::new(window, cx).auto_grow(2, 8).soft_wrap(true).placeholder(placeholder);
-                    s.set_value(initial, window, cx);
-                    s
-                })
+                cx.new(|cx| InputState::new(window, cx).auto_grow(2, 8).placeholder(placeholder).default_value(initial))
             });
             (None, textarea)
         } else {
@@ -517,7 +564,7 @@ fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, window: &mut Window, 
             card_h: Rc::new(Cell::new(0.)),
             glass: None,
             _glass_watch: None,
-            wash: false,
+            surface: Popup::Card,
             _sub: sub,
         }
     })
@@ -540,21 +587,29 @@ pub fn current(window: &Window, cx: &App) -> Option<AnyElement> {
     }
     Some(match popup {
         None => view.clone().into_any_element(),
-        Some(popup) => {
-            let popup = *popup;
-            div()
-                .id("dialog-veil")
-                .absolute()
-                .inset_0()
-                .bg(hsla(0., 0., 0., 0.25))
-                .occlude()
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    cx.stop_propagation();
-                    let _ = popup.update(cx, |_, w, _| w.activate_window());
-                })
-                .into_any_element()
-        }
+        Some(popup) => veil(*popup),
     })
+}
+
+/// The dim veil over a window whose dialog is the window `popup`: it takes the clicks, and a click on it brings the dialog forward.
+pub(crate) fn veil(popup: AnyWindowHandle) -> AnyElement {
+    div()
+        .id("dialog-veil")
+        .absolute()
+        .inset_0()
+        .bg(hsla(0., 0., 0., 0.25))
+        .occlude()
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            cx.stop_propagation();
+            let _ = popup.update(cx, |_, w, _| w.activate_window());
+        })
+        .into_any_element()
+}
+
+/// A provider can ask its next question after another window has opened a dialog.
+#[cfg(windows)]
+pub(crate) fn active_id(cx: &App) -> Option<EntityId> {
+    Some(cx.try_global::<Host>()?.0.as_ref()?.1.entity_id())
 }
 
 pub fn close(window: &mut Window, cx: &mut App) {
@@ -602,8 +657,8 @@ impl DialogView {
             .text_color(p.text)
             .hover(|s| s.opacity(0.9))
             .active(|s| s.opacity(0.8))
-            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
-            .child(Icon::new(side.icon).size(px(16.)))
+            .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
+            .child(Icon::new(side.icon).size(icon::MD))
             .on_click(cx.listener(|this, _, _, cx| {
                 let Some(run) = this.side.as_ref().map(|s| s.run.clone()) else { return };
                 if !run(cx) {
@@ -621,6 +676,17 @@ impl DialogView {
         self.input.as_ref().map(|i| i.read(cx).value().to_string())
     }
 
+    /// Closes this dialog. `close` closes the one [`Host`] remembers, the last one asked. An earlier one that is a window of its own
+    /// is still up beside it, and its buttons closed the other dialog, or nothing once that was gone (issue 5371).
+    fn put_away(&self, window: &mut Window, cx: &mut App) {
+        let last = cx.try_global::<Host>().and_then(|h| h.0.as_ref()).and_then(|h| h.3);
+        if self.owner.is_some() && last != Some(window.window_handle()) {
+            window.remove_window();
+        } else {
+            close(window, cx);
+        }
+    }
+
     fn press(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(b) = self.buttons.get(ix) else { return };
         let (run, value) = (b.run.clone(), self.value(cx));
@@ -630,7 +696,7 @@ impl DialogView {
             None => run(value, window, cx),
         };
         match r {
-            Ok(()) => close(window, cx),
+            Ok(()) => self.put_away(window, cx),
             Err(e) => {
                 self.error = (!e.is_empty()).then(|| e.into());
                 cx.notify();
@@ -682,7 +748,7 @@ impl DialogView {
                 .rounded(px(4.))
                 .border_1()
                 .border_color(if on { p.accent } else { p.border })
-                .when(on, |d| d.bg(p.accent).flex().items_center().justify_center().child(gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Check).size(px(12.)).text_color(p.accent_text)));
+                .when(on, |d| d.bg(p.accent).flex().items_center().justify_center().child(Icon::new(IconName::Check).size(icon::XS).text_color(p.accent_text)));
             list = list.child(
                 h_flex()
                     .id(("dlg-check", i))
@@ -795,7 +861,13 @@ impl Render for DialogView {
             .absolute()
             .size_full()
         });
+        let room = if windowed && cfg!(windows) { window.display(cx).map(|d| d.visible_bounds().size.height) } else { None };
         let (settled, keep_top) = (self.anchor.clone(), self.body.is_some());
+        // What is between the title and the buttons scrolls when the dialog would be taller than its window, or than the screen for a
+        // window of its own: a list of thirty errors pushed the title and OK out of sight.
+        let limited = !windowed || room.is_some();
+        let title_only = self.message.is_none() && self.input.is_none() && self.textarea.is_none() && self.body.is_none()
+            && self.error.is_none() && choice_rows.is_empty() && self.checks.is_empty();
         div()
             .id("dialog-layer")
             .absolute()
@@ -804,6 +876,8 @@ impl Render for DialogView {
             .items_center()
             .justify_center()
             .occlude()
+            // (in the window of its own; the main window has the layer already)
+            .children(if windowed { rf_ui::wheel_pan::in_window(window, cx) } else { None })
             .when(!windowed, |d| d.bg(hsla(0., 0., 0., 0.35)))
             .when(windowed, |d| d.items_start())
             .when_some(top, |d, t| d.items_start().pt(px(t)))
@@ -817,9 +891,9 @@ impl Render for DialogView {
                 let in_box = this.input.as_ref().is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window))
                     || this.textarea.as_ref().is_some_and(|t| t.read(cx).focus_handle(cx).is_focused(window))
                     || this.body.as_ref().is_some_and(|b| (b.has_keys)(window, cx));
-                match ev.keystroke.key.as_str() {
+                match crate::rtl::key_along_reading(&ev.keystroke.key, window.is_layout_rtl()) {
                     "escape" => {
-                        close(window, cx);
+                        this.put_away(window, cx);
                         cx.stop_propagation();
                     }
                     "left" | "up" if !in_box => {
@@ -846,36 +920,46 @@ impl Render for DialogView {
                 v_flex()
                     .relative()
                     .w(px(if self.rich.is_some() { RICH_W } else { PLAIN_W }))
-                    // in a small window the body scrolls and the buttons stay in sight
-                    .when(held, |d| d.max_h(window.viewport_size().height - px(24.)))
-                    .when(!windowed, |d| d.rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(p.border).shadow_lg())
+                    .when(!windowed, |d| d.max_h(window.viewport_size().height - px(CARD_MARGIN)))
+                    .when_some(room, |d, h| d.max_h(h))
+                    .bg(p.popup_fill(self.surface, self.glass.as_ref()))
+                    .when(!windowed, |d| rf_ui::tokens::raised(d).border_color(p.border))
                     // a window of its own: its material is its surface (glass or a chosen Mica or Acrylic, each with the
                     // popups' wash over it; Solid as the plain card), and it is as tall as this card (issue 3660)
                     .when(windowed, |d| {
-                        let fill = self.glass.as_ref().map(|g| crate::glass_watch::panel_fill(p.dark, g.fallback())).unwrap_or_else(|| {
-                            if self.wash { theme::popup_fill(&p).unwrap_or(p.card_bg) } else { p.card_bg }
-                        });
                         let fit = move |b: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
                             if fit_window(b, keep_top && settled.get().is_some(), window, cx) {
                                 settled.set(Some(0.));
                             }
                         };
-                        d.bg(fill).child(canvas(fit, |_, _, _, _| {}).absolute().size_full())
+                        d.child(canvas(fit, |_, _, _, _| {}).absolute().size_full())
                     })
                     .children(measure)
                     .overflow_hidden()
                     .text_color(p.text)
-                    .children(self.rich.as_ref().map(|r| rich_body(&self.title, self.message.clone(), r, &p)))
+                    .children(self.rich.as_ref().map(|r| {
+                        div()
+                            .id("dlg-rich")
+                            .when(limited, |d| d.min_h_0().overflow_y_scroll())
+                            .child(rich_body(&self.title, self.message.clone(), r, &p))
+                    }))
                     .when(self.rich.is_none(), |d| d.child(
+                        div().flex_shrink_0().px_6().pt_6().map(|d| if title_only { d.pb_6() } else { d.pb_3() })
+                            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.title.clone())),
+                    ))
+                    .when(self.rich.is_none() && !title_only, |d| d.child(
                         v_flex()
                             .id("dlg-content")
-                            .when(held, |d| d.min_h_0().overflow_y_scroll())
-                            .p_6()
+                            .when(limited, |d| d.min_h_0().overflow_y_scroll())
+                            .px_6()
+                            .pb_6()
                             .gap_3()
-                            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
                             .children(self.message.clone().map(|m| div().text_sm().text_color(p.text_secondary).child(m)))
                             .children(self.input.as_ref().map(|i| text_box(i, self.masked, None, if self.error.is_some() { p.danger } else { p.accent }, &p)))
-                            .children(self.textarea.as_ref().map(|t| textarea_box(t, if self.error.is_some() { p.danger } else { p.accent }, &p)))
+                            .children(self.textarea.as_ref().map(|t| {
+                                let border = if self.error.is_some() { p.danger } else { p.accent };
+                                crate::text_menu::textarea(t, &p, Some(border))
+                            }))
                             .children(self.body.as_ref().map(|b| b.view.clone()))
                             .children(self.error.clone().map(|e| div().text_xs().text_color(p.danger).child(e)))
                             .children(choice_rows)
@@ -919,19 +1003,25 @@ pub(crate) fn segmented(id: impl Into<SharedString>, options: &[SharedString], s
     seg
 }
 
-/// The colour of the big symbol: Windows' warning amber.
-const LOCK_AMBER: Hsla = Hsla { h: 38. / 360., s: 0.95, l: 0.52, a: 1. };
+/// The colour of the symbol by a dialog's title: Windows' warning amber, and on a light card the Dock's darker one, as the first has a
+/// contrast of only 1.9 to 1 there.
+fn symbol_color(dark: bool) -> Hsla {
+    if dark { Hsla { h: 38. / 360., s: 0.95, l: 0.52, a: 1. } } else { rgb(0xD97706).into() }
+}
 
 /// A dialog in a window of its own: the window is made as tall as the dialog, keeping its middle where it was (or its top, with
-/// `keep_top`), after this paint. Whether the window had the dialog's height already.
-fn fit_window(card: Bounds<Pixels>, keep_top: bool, window: &mut Window, cx: &mut App) -> bool {
+/// `keep_top`) unless that would put a part of it past the screen's free area, after this paint. Whether the window had the dialog's height already.
+pub(crate) fn fit_window(card: Bounds<Pixels>, keep_top: bool, window: &mut Window, cx: &mut App) -> bool {
     let hwnd = crate::look::window::hwnd_of(window);
     let k = window.scale_factor();
     let want = (f32::from(card.size.height) * k).round() as i32;
     let Some((r, _)) = rf_win::window::rect(hwnd) else { return false };
     let have = r[3] - r[1];
     if want > 0 && (want - have).abs() > 1 {
-        let top = if keep_top { r[1] } else { r[1] + (have - want) / 2 };
+        let mut top = if keep_top { r[1] } else { r[1] + (have - want) / 2 };
+        if let Some(area) = window.display(cx).map(|d| d.visible_bounds()).filter(|_| cfg!(windows)) {
+            top = kept_in(top as f32, want as f32, f32::from(area.top()) * k, f32::from(area.bottom()) * k).round() as i32;
+        }
         // from a task, as `toggle_compact` does: GPUI drops a new size that comes while the app is borrowed, as it still is in a
         // deferred call
         cx.spawn(async move |_| rf_win::window::place_quietly(hwnd, [r[0], top, r[2], top + want])).detach();
@@ -942,103 +1032,64 @@ fn fit_window(card: Bounds<Pixels>, keep_top: bool, window: &mut Window, cx: &mu
 
 /// A text box as dialogs draw it, with `suffix` at its end. A masked one has the eye button and can't be copied or cut while
 /// hidden (issue 204).
-pub(crate) fn text_box(i: &Entity<InputState>, masked: bool, suffix: Option<AnyElement>, border: Hsla, p: &Palette) -> Div {
-    let hidden = |i: &Entity<InputState>, cx: &App| i.read(cx).presentation().is_masked();
-    let (ic, ix) = (i.clone(), i.clone());
-    div()
-        .when(masked, |d| {
-            d.capture_action(move |_: &gpui_kit::component::input::Copy, _, cx| {
-                if hidden(&ic, cx) {
-                    cx.stop_propagation();
-                }
-            })
-            .capture_action(move |_: &gpui_kit::component::input::Cut, _, cx| {
-                if hidden(&ix, cx) {
-                    cx.stop_propagation();
-                }
-            })
-        })
-        .h(px(34.))
-        .px_2()
-        .flex()
-        .items_center()
-        .rounded(theme::RADIUS_SM)
-        .bg(p.content_bg)
-        .border_1()
-        .border_color(border)
-        .child(crate::text_menu::input(i).appearance(false).when(masked, |d| d.mask_toggle()).when_some(suffix, |d, s| d.suffix(s)))
+pub(crate) fn text_box(i: &Entity<InputState>, masked: bool, suffix: Option<AnyElement>, border: Hsla, p: &Palette) -> rf_ui::input::Input {
+    crate::text_menu::input(i).dialog(p.content_bg, border)
+        .when(masked, |d| d.mask_toggle(crate::t!("Parolayı göster"), crate::t!("Parolayı gizle")))
+        .when_some(suffix, |d, s| d.suffix(s))
 }
 
-/// A multiline text box as dialogs draw it (a list of addresses, one per line): it grows with its lines up to a limit.
-pub(crate) fn textarea_box(i: &Entity<TextareaState>, border: Hsla, p: &Palette) -> Div {
-    div()
-        .px_2()
-        .py_2()
-        .rounded(theme::RADIUS_SM)
-        .bg(p.content_bg)
-        .border_1()
-        .border_color(border)
-        .child(crate::text_menu::textarea(i).appearance(false).w_full())
-}
-
-/// The top of a [`Rich`] dialog: the big symbol in a tinted square on the left; the title, the item, the message and the list on
-/// the right.
+/// The top of a [`Rich`] dialog: the symbol, small, in the title's line; under it, all from the same edge, the item, the message and
+/// the list. The gaps are 12 between these and 8 or 4 inside them. (The symbol stood in a 64 px tile beside the whole text: higher
+/// than the title, on the middle of nothing, and with an empty column under it.)
 fn rich_body(title: &SharedString, message: Option<SharedString>, r: &Rich, p: &Palette) -> impl IntoElement {
     let (icon, name, place) = r.item.clone();
-    h_flex()
+    v_flex()
         .p_6()
-        .gap_5()
-        .items_start()
+        .gap_3()
         .child(
-            div()
-                .size(px(64.))
-                .flex_shrink_0()
-                .flex()
+            h_flex()
+                .gap_2()
                 .items_center()
-                .justify_center()
-                .rounded(px(16.))
-                .bg(Hsla { a: 0.14, ..LOCK_AMBER })
-                .child(Icon::new(r.symbol).size(px(34.)).text_color(LOCK_AMBER)),
+                .child(Icon::new(r.symbol).size(icon::XL).text_color(symbol_color(p.dark)))
+                .child(div().flex_1().min_w_0().text_lg().font_weight(FontWeight::SEMIBOLD).child(title.clone())),
         )
         .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
+            h_flex()
                 .gap_3()
-                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title.clone()))
+                .items_center()
+                .px_3()
+                .py_2()
+                .rounded(theme::RADIUS_SM)
+                .bg(p.hover)
+                .child(Icon::new(icon).size(px(28.)).text_color(p.accent))
                 .child(
-                    h_flex()
-                        .gap_3()
-                        .items_center()
-                        .px_3()
-                        .py_2()
-                        .rounded(theme::RADIUS_SM)
-                        .bg(p.hover)
-                        .child(Icon::new(icon).size(px(28.)).flex_shrink_0().text_color(p.accent))
-                        .child(
-                            v_flex()
-                                .min_w_0()
-                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_ellipsis().overflow_hidden().whitespace_nowrap().child(name))
-                                .children(place.map(|pl| div().text_xs().text_color(p.text_secondary).text_ellipsis().overflow_hidden().whitespace_nowrap().child(pl))),
-                        ),
-                )
-                .children(message.map(|m| div().text_sm().text_color(p.text_secondary).child(m)))
-                .children(r.list.clone().map(|(heading, rows)| {
                     v_flex()
-                        .gap_1()
-                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child(heading))
-                        // (a list that scrolls past ten rows: a long one pushed the buttons off the screen, Discord 2026-12-14)
-                        .child(v_flex().id("dlg-rich-list").max_h(px(300.)).overflow_y_scroll().children(rows.into_iter().map(|(ic, text, end)| {
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .py_1()
-                                .child(Icon::new(ic).size(px(16.)).flex_shrink_0().text_color(p.text_secondary))
-                                .child(div().flex_1().min_w_0().text_sm().text_ellipsis().overflow_hidden().whitespace_nowrap().child(text))
-                                .child(div().flex_shrink_0().text_xs().text_color(p.text_tertiary).child(end))
-                        })))
-                })),
+                        .min_w_0()
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_ellipsis().overflow_hidden().whitespace_nowrap().child(name))
+                        .children(place.map(|pl| div().text_xs().text_color(p.text_secondary).text_ellipsis().overflow_hidden().whitespace_nowrap().child(pl))),
+                ),
         )
+        // (its paragraphs a small gap apart, not a whole empty line)
+        .children(message.map(|m| {
+            v_flex().gap_2().text_sm().text_color(p.text_secondary).children(m.split("\n\n").map(|part| div().child(part.to_owned())))
+        }))
+        .children(r.list.clone().map(|(heading, rows)| {
+            v_flex()
+                .gap_1()
+                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child(heading))
+                // (a list that scrolls past ten rows: a long one pushed the buttons off the screen, Discord 2026-12-14)
+                .child(v_flex().id("dlg-rich-list").max_h(px(300.)).overflow_y_scroll().children(rows.into_iter().map(|(ic, text, end)| {
+                    // (what belongs to a row's text stands right after it, not at the far edge)
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .py_1()
+                        .child(Icon::new(ic).size(icon::MD).text_color(p.text_secondary))
+                        .child(div().min_w_0().text_sm().text_ellipsis().overflow_hidden().whitespace_nowrap().child(text))
+                        // (several programs named for one file must leave room for the file's name)
+                        .child(div().flex_shrink_0().max_w(relative(0.6)).text_xs().text_ellipsis().overflow_hidden().whitespace_nowrap().text_color(p.text_tertiary).child(end))
+                })))
+        }))
 }
 
 /// The button after `from` going `step` (round); from none: the first going forward, the last going back.
@@ -1066,6 +1117,16 @@ mod main_button_tests {
         assert_eq!((next_button(Some(0), -1, 2), next_button(None, 1, 3), next_button(None, -1, 3)), (1, 0, 2));
     }
 
+    /// Tab, then two names whose files are both in use: the second question takes the first one's place, and the keyboard still goes
+    /// back to the name being typed.
+    #[test]
+    fn a_dialog_in_place_of_another_gives_the_keyboard_back_to_what_had_it_first() {
+        use super::gives_back;
+        assert_eq!(gives_back(None, Some("name box")), Some("name box"));
+        assert_eq!(gives_back(Some(Some("name box")), Some("first dialog")), Some("name box"));
+        assert_eq!(gives_back(Some(None), Some("first dialog")), None, "nothing had it: not the dialog that is gone");
+    }
+
     #[test]
     fn enter_presses_the_primary_button_else_the_danger_one() {
         assert_eq!(main_button(&[Kind::Normal, Kind::Primary]), Some(1));
@@ -1076,13 +1137,44 @@ mod main_button_tests {
 }
 
 #[cfg(test)]
+mod placement_tests {
+    use super::{CARD_MARGIN, RICH_W, card_fits, kept_in};
+    use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn a_card_past_the_screens_free_area_does_not_fit() {
+        // (a 1920 x 1080 screen with a 48 px taskbar)
+        let area = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1032.)));
+        let fits = |x, y, w, h| card_fits(Bounds::new(point(px(x), px(y)), size(px(w), px(h))), size(px(RICH_W), px(h - CARD_MARGIN)), area);
+        assert!(fits(300., 100., 1280., 800.));
+        assert!(fits(-8., -8., 1936., 1048.), "maximized: the frame lies past the edges, the card does not");
+        assert!(!fits(300., 300., 1280., 800.), "the window's foot is behind the taskbar: a tall card's buttons would be too");
+        assert!(!fits(300., 750., 1280., 800.), "only the top of the window is above the taskbar");
+        assert!(!fits(-900., 100., 1280., 800.) && !fits(1500., 100., 1280., 800.), "past the left and the right edge");
+        assert!(fits(1500., 780., 400., 250.), "a small window in the corner cuts the card, the screen does not");
+    }
+
+    #[test]
+    fn a_dialogs_window_is_moved_into_the_free_area() {
+        assert_eq!(kept_in(400., 220., 0., 1032.), 400.);
+        assert_eq!(kept_in(1040., 220., 0., 1032.), 812.);
+        assert_eq!(kept_in(-300., 440., -200., 1720.), -200.);
+        assert_eq!(kept_in(500., 1200., 0., 1032.), 0., "taller than the screen: its top stays in sight");
+    }
+}
+
+#[cfg(test)]
 mod dialog_material_tests {
-    use super::dialog_material;
     use crate::settings::MenuMaterial::{Acrylic, Automatic, Glass, Mica, Solid};
-    use gpui_kit::WindowBackgroundAppearance::{Blurred, MicaBackdrop, Opaque, Transparent};
+    use gpui::WindowBackgroundAppearance::{Blurred, MicaBackdrop, Opaque, Transparent};
+    use rf_ui::look::Popup;
 
     #[test]
     fn a_chosen_popup_material_wins_over_the_glass_behind_the_dialog() {
+        let dialog_material = |choice, materials, glass| {
+            let surface = crate::settings::popup_material(choice).resolve(true, false, materials, glass);
+            (surface.glass(), surface.background(false), surface == Popup::Card)
+        };
         assert_eq!(dialog_material(Automatic, true, true), (true, Transparent, false), "Automatic keeps the glass");
         assert_eq!(dialog_material(Solid, true, true), (false, Opaque, true), "issue 3660: Solid, not HyperGlass");
         assert_eq!(dialog_material(Mica, true, true), (false, MicaBackdrop, false), "issue 3660: Mica, not HyperGlass");

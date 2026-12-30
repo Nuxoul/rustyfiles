@@ -103,9 +103,9 @@ fn a_changed_build_runs_the_self_test_first() {
 #[test]
 fn a_pending_restore_is_undone_before_anything_else() {
     let (_, a) = boot(Facts { pending_restore: true, ..facts() }, 0);
-    assert_eq!(kinds(&a), vec![ActionKind::RestoreWorkAreas, ActionKind::ShowTaskbar, ActionKind::ClaimIdentity, ActionKind::StartHost]);
+    assert_eq!(kinds(&a), vec![ActionKind::ShowTaskbar, ActionKind::RestoreWorkAreas, ActionKind::ClaimIdentity, ActionKind::StartHost]);
     let (_, a) = boot(Facts { pending_restore: true, build_changed: true, ..facts() }, 0);
-    assert_eq!(kinds(&a), vec![ActionKind::RestoreWorkAreas, ActionKind::ShowTaskbar, ActionKind::SelfTest]);
+    assert_eq!(kinds(&a), vec![ActionKind::ShowTaskbar, ActionKind::RestoreWorkAreas, ActionKind::SelfTest]);
 }
 
 #[test]
@@ -169,8 +169,8 @@ fn the_way_back_has_the_planned_order_and_clears_the_value_before_explorer_start
             ActionKind::ReleaseIdentity,
             ActionKind::ClearShellValue,
             ActionKind::KillHost,
-            ActionKind::RestoreWorkAreas,
             ActionKind::ShowTaskbar,
+            ActionKind::RestoreWorkAreas,
             ActionKind::ProbeExplorer,
             ActionKind::StartExplorer,
             ActionKind::WaitExplorerUp,
@@ -471,13 +471,13 @@ fn backoff_is_zero_then_one_then_three_seconds() {
     assert_eq!([backoff_for(1), backoff_for(2), backoff_for(3), backoff_for(4), backoff_for(5)], [0, 1000, 3000, 3000, 3000]);
     // First crash: relaunched at once.
     let (st, a) = step(running_state(7, 0, vec![]), Event::HostExited { pid: 7, code: 1 }, 20 * S);
-    assert_eq!(kinds(&a), vec![ActionKind::WriteState, ActionKind::RestoreWorkAreas, ActionKind::ShowTaskbar, ActionKind::ClaimIdentity, ActionKind::StartHost]);
+    assert_eq!(kinds(&a), vec![ActionKind::WriteState, ActionKind::ShowTaskbar, ActionKind::RestoreWorkAreas, ActionKind::ClaimIdentity, ActionKind::StartHost]);
     assert_eq!(st.phase, Phase::Launching);
     // Second crash, a minute and a half later (not fast, not within the window): one second.
     let st = running_state(7, 100 * S, vec![crash(20 * S, 20 * S)]);
     let (st, a) = step(st, Event::HostExited { pid: 7, code: 1 }, 130 * S);
     assert_eq!(st.phase, Phase::Backoff { since: 130 * S, delay: 1000 });
-    assert_eq!(kinds(&a), vec![ActionKind::WriteState, ActionKind::RestoreWorkAreas, ActionKind::ShowTaskbar]);
+    assert_eq!(kinds(&a), vec![ActionKind::WriteState, ActionKind::ShowTaskbar, ActionKind::RestoreWorkAreas]);
     // Third and fourth: three seconds.
     let st = running_state(7, 200 * S, vec![crash(20 * S, 20 * S), crash(130 * S, 20 * S)]);
     let (st, _) = step(st, Event::HostExited { pid: 7, code: 1 }, 230 * S);
@@ -803,4 +803,36 @@ fn every_action_describes_itself() {
     for a in samples {
         assert!(!a.describe().is_empty());
     }
+}
+
+#[test]
+fn host_exiting_to_another_host_before_or_after_ready_is_not_a_crash() {
+    // Before HostReady (Starting phase): must NOT count as a crash or fall back to Explorer (issue #4861).
+    let (st, _) = boot(facts(), 0);
+    let (st, _) = step(st, Event::HostStarted { pid: 9 }, 100);
+    let (st, a) = step(st, Event::HostExited { pid: 9, code: EXIT_ANOTHER_HOST }, 200);
+    assert_eq!(st.phase, Phase::Done(Outcome::AnotherHost));
+    assert!(st.crashes.is_empty());
+    assert_eq!(a, vec![Action::ReleaseIdentity, Action::Exit { code: 0 }]);
+
+    // After HostReady (Running phase, even within FAST_CRASH_MS): still not a crash.
+    let (st, a) = step(up(0), Event::HostExited { pid: 7, code: EXIT_ANOTHER_HOST }, 50);
+    assert_eq!(st.phase, Phase::Done(Outcome::AnotherHost));
+    assert!(st.crashes.is_empty());
+    assert_eq!(a, vec![Action::ReleaseIdentity, Action::Exit { code: 0 }]);
+}
+
+#[test]
+fn a_second_guard_in_the_same_session_exits_quietly_without_starting_a_host() {
+    // Even if crashes or unresolved fallback sit in the state file, the already-running guard owns them.
+    let (st, a) = boot(
+        Facts { another_guard: true, pending_restore: true, build_changed: true, crashes: vec![crash(0, 100), crash(100, 100)], ..facts() },
+        200,
+    );
+    assert_eq!(st.phase, Phase::Done(Outcome::AnotherGuard));
+    assert_eq!(a, vec![Action::Exit { code: 0 }]);
+
+    // --panic still wins even if another_guard were set.
+    let (st, _) = boot(Facts { panic: true, another_guard: true, ..facts() }, 200);
+    assert_eq!(fallback_reason(&st), Some(Reason::Panic));
 }

@@ -11,10 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::*;
+use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex};
 use rf_win::dock::winops::{self, WinRef};
 use rf_win::dock::{DockItem, IconSource, Launch, model};
 use rf_win::tasklist::Task as WinTask;
@@ -814,7 +812,7 @@ pub(crate) fn render_strip(
             .hover(move |s| s.bg(hover_bg))
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg).border_1().border_color(drop_border))
             .when(!popups_open, |d| {
-                d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+                d.tooltip(move |_, cx| rf_ui::tooltip::text(tip.clone(), cx))
             })
             .child(picture)
             .children(indicator)
@@ -871,7 +869,7 @@ pub(crate) fn render_strip(
             .occlude()
             .hover(move |s| s.bg(hover_bg))
             .when(!popups_open, |d| {
-                d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(overflow_tip.clone()).build(w, cx))
+                d.tooltip(move |_, cx| rf_ui::tooltip::text(overflow_tip.clone(), cx))
             })
             .child(Icon::new(L::ChevronRight).size(px(13.)).text_color(text_sec))
             .child(div().ml(px(-8.)).child(Icon::new(L::ChevronRight).size(px(13.)).text_color(text_sec)))

@@ -3,6 +3,7 @@
 pub mod cliphist;
 pub mod ical;
 pub mod addrcmd;
+pub mod elf;
 pub mod entry;
 pub mod filediff;
 pub mod format;
@@ -11,6 +12,7 @@ pub mod hotkey;
 pub mod media_duration;
 pub mod tr;
 pub mod namefilter;
+pub mod emoji;
 pub mod navtree;
 pub mod openrules;
 pub mod organize;
@@ -20,11 +22,15 @@ pub mod treecompare;
 pub mod previewpane;
 pub mod freedesktop_trash;
 pub mod recycle_bin;
+pub mod hyperdrive;
+pub mod launchguard;
+pub mod loose;
 pub mod propcols;
 pub mod rename;
 pub mod shelf;
 pub mod sort;
 pub mod sortkeys;
+pub mod syncstate;
 pub mod dcjpeg;
 pub mod thumbcache;
 pub mod tags;
@@ -65,6 +71,7 @@ pub fn read_config(path: &std::path::Path) -> std::io::Result<String> {
 }
 pub mod desktop;
 pub mod textload;
+pub mod legacynames;
 pub mod wintags;
 #[cfg(kani)]
 mod proofs;

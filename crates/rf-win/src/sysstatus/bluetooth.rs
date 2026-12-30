@@ -12,7 +12,7 @@
 //! radio (issue 2745).
 
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothDevice, BluetoothLEDevice};
 use windows::Devices::Enumeration::{DeviceInformation, DeviceWatcher};
@@ -28,6 +28,8 @@ pub use super::radio::Power;
 pub struct Device {
     pub name: String,
     pub connected: bool,
+    /// It is paired with this PC (false: only connected).
+    pub paired: bool,
     /// Its address (twelve hex digits), when Windows' id for it carries one: what its battery and its sound are found by.
     pub address: Option<String>,
     /// Its battery in percent, when it reports one.
@@ -60,6 +62,7 @@ pub fn with_details(mut devices: Vec<Device>, addresses: &[(String, String)], ba
         match out.iter_mut().find(|o| o.address.is_some() && o.address == d.address) {
             Some(first) => {
                 first.connected |= d.connected;
+                first.paired |= d.paired;
                 first.music |= d.music;
                 first.voice |= d.voice;
                 first.battery = first.battery.or(d.battery);
@@ -83,12 +86,22 @@ pub fn with_details(mut devices: Vec<Device>, addresses: &[(String, String)], ba
 /// The list of devices as it is shown: every paired device once, the connected ones first (in the order Windows gave them), the
 /// others by name. A device that is connected without being in the list of paired ones is in it all the same.
 pub fn devices_of(paired: Vec<String>, connected: &[String]) -> Vec<Device> {
-    let mut out: Vec<Device> = connected.iter().map(|n| Device { name: n.clone(), connected: true, ..Default::default() }).collect();
+    let mut out: Vec<Device> = connected.iter().map(|n| Device { name: n.clone(), connected: true, paired: paired.contains(n), ..Default::default() }).collect();
     let mut rest: Vec<String> = paired.into_iter().filter(|n| !connected.contains(n)).collect();
     rest.sort_by_key(|n| n.to_lowercase());
     rest.dedup();
-    out.extend(rest.into_iter().map(|name| Device { name, ..Default::default() }));
+    out.extend(rest.into_iter().map(|name| Device { name, paired: true, ..Default::default() }));
     out
+}
+
+/// The rows of `with_details` without the devices that are only connected: Windows can go on calling a device connected after it was
+/// removed from the PC, and its own Settings lists the paired ones alone. All of them stay when none is paired (that listing may have
+/// failed).
+pub fn paired_only(mut devices: Vec<Device>) -> Vec<Device> {
+    if devices.iter().any(|d| d.paired) {
+        devices.retain(|d| d.paired);
+    }
+    devices
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -131,19 +144,25 @@ const REFRESH: Duration = Duration::from_secs(3);
 const HOLD_READS: u32 = 8;
 const HOLD_WAIT: Duration = Duration::from_secs(1);
 
-/// What to tell after a reading. `transient` says the reading saw no radio, or a radio whose state was not known yet; `held` counts
-/// the readings in a row that were not believed (kept by the caller). Pure, so the rule is tested without a radio.
-fn steady(last: Option<&BluetoothSnapshot>, now: BluetoothSnapshot, transient: bool, held: &mut u32) -> BluetoothSnapshot {
+/// What to tell after a reading, and whether the reading was accepted (not held back by `last`). `transient` says the reading saw
+/// no radio, or a radio whose state was not known yet; `held` counts the readings in a row that were not believed (kept by the
+/// caller). Pure, so the rule is tested without a radio.
+fn steady_settled(last: Option<&BluetoothSnapshot>, now: BluetoothSnapshot, transient: bool, held: &mut u32) -> (BluetoothSnapshot, bool) {
     if let Some(last) = last
         && transient
         && last.available
         && *held < HOLD_READS
     {
         *held += 1;
-        return last.clone();
+        return (last.clone(), false);
     }
     *held = if transient { (*held).max(1) } else { 0 };
-    now
+    (now, true)
+}
+
+#[cfg(test)]
+fn steady(last: Option<&BluetoothSnapshot>, now: BluetoothSnapshot, transient: bool, held: &mut u32) -> BluetoothSnapshot {
+    steady_settled(last, now, transient, held).0
 }
 
 /// Whether a reading is in doubt: the reading itself was (`transient`: no radio, or one that does not know its state yet), or
@@ -190,7 +209,6 @@ pub fn subscribe_paced(pace: Pace, callback: impl Fn(&BluetoothSnapshot) + Send 
     let wake = tx.clone();
     let spawned = std::thread::Builder::new().name("rf-bluetooth".into()).spawn(move || {
         init_mta();
-        let mut keep = Follow::new(&wake);
         let mut shown: Option<BluetoothSnapshot> = None;
         let mut good: Option<BluetoothSnapshot> = cached();
         let tell = |shown: &mut Option<BluetoothSnapshot>, s: BluetoothSnapshot| {
@@ -206,14 +224,17 @@ pub fn subscribe_paced(pace: Pace, callback: impl Fn(&BluetoothSnapshot) + Send 
         let mut read_and_tell = |shown: &mut Option<BluetoothSnapshot>, good: &mut Option<BluetoothSnapshot>, held: &mut u32| {
             let (now, transient) = read_with_doubt();
             let transient = doubtful(good.as_ref(), &now, transient);
-            let s = steady(good.as_ref(), now, transient, held);
-            if !transient {
+            let (s, settled) = steady_settled(good.as_ref(), now, transient, held);
+            if settled {
                 *good = Some(s.clone());
+                remember(&s);
             }
             tell(shown, s);
         };
+        // Read before starting the WinRT watchers so an open Control Centre gets fresh state at once.
         read_and_tell(&mut shown, &mut good, &mut held);
-        let mut heard = std::time::Instant::now();
+        let mut keep = Follow::new(&wake);
+        let mut heard = Instant::now();
         loop {
             // (a reading that was not believed is looked at again soon)
             let wait = if held > 0 && held < HOLD_READS { HOLD_WAIT } else { wait_for(pace, heard.elapsed()) };
@@ -221,6 +242,8 @@ pub fn subscribe_paced(pace: Pace, callback: impl Fn(&BluetoothSnapshot) + Send 
                 Ok(msg) => msg,
                 // (music or voice can come or go with no word from the connection watchers: look again; the same reading is not told)
                 Err(RecvTimeoutError::Timeout) => {
+                    // the radio may have appeared or been recreated since the last read
+                    keep.refresh_radio(&wake);
                     read_and_tell(&mut shown, &mut good, &mut held);
                     continue;
                 }
@@ -229,7 +252,7 @@ pub fn subscribe_paced(pace: Pace, callback: impl Fn(&BluetoothSnapshot) + Send 
             if matches!(msg, Msg::Quit) {
                 break;
             }
-            heard = std::time::Instant::now();
+            heard = Instant::now();
             loop {
                 match rx.recv_timeout(BURST) {
                     Ok(Msg::Quit) => {
@@ -264,17 +287,25 @@ fn radio() -> Option<Radio> {
     super::radio::find(super::radio::Kind::Bluetooth)
 }
 
-/// The last real reading that saw the radio, kept across follower threads: a new panel's thread starts from it, so a
+/// How long a cached reading stays fresh across panel reopenings: long enough to bridge a brief glitch right after closing or
+/// switching, short enough that Bluetooth turned off in Windows is not hidden by an old connected snapshot.
+const CACHE_FRESH: Duration = Duration::from_secs(10);
+
+/// The last settled reading, kept across follower threads with its timestamp: a new panel's thread starts from it while fresh, so a
 /// listing that misses the radio on its first reading does not show the tile as unavailable while the connection is still there.
-static LAST: std::sync::Mutex<Option<BluetoothSnapshot>> = std::sync::Mutex::new(None);
+static LAST: std::sync::Mutex<Option<(BluetoothSnapshot, Instant)>> = std::sync::Mutex::new(None);
+
+fn fresh_cached(slot: Option<&(BluetoothSnapshot, Instant)>, now: Instant) -> Option<BluetoothSnapshot> {
+    slot.filter(|(_, at)| now.saturating_duration_since(*at) < CACHE_FRESH).map(|(s, _)| s.clone())
+}
 
 fn cached() -> Option<BluetoothSnapshot> {
-    LAST.lock().ok().and_then(|slot| slot.clone())
+    LAST.lock().ok().and_then(|slot| fresh_cached(slot.as_ref(), Instant::now()))
 }
 
 fn remember(snapshot: &BluetoothSnapshot) {
     if let Ok(mut slot) = LAST.lock() {
-        *slot = Some(snapshot.clone());
+        *slot = Some((snapshot.clone(), Instant::now()));
     }
 }
 
@@ -316,7 +347,7 @@ fn read_radio(radio: &Radio) -> BluetoothSnapshot {
     addresses.extend(more);
     // (one walk over the sound endpoints, which opens nothing on their drivers: this is read again every few seconds)
     let sounds = super::btaudio::sounds();
-    let devices = with_details(devices_of(paired, &connected), &addresses, &super::btaudio::battery_levels(), &super::btaudio::audio_of(&sounds), &super::btaudio::sound_links(&sounds));
+    let devices = paired_only(with_details(devices_of(paired, &connected), &addresses, &super::btaudio::battery_levels(), &super::btaudio::audio_of(&sounds), &super::btaudio::sound_links(&sounds)));
     // (the names the tile tells are the rows' own: a device listed twice is told once, by the name its row has)
     let connected = devices.iter().filter(|d| d.connected).map(|d| d.name.clone()).collect();
     BluetoothSnapshot { available: true, power, connected, devices, version }
@@ -503,6 +534,20 @@ mod tests {
         assert!(out[0].connected);
     }
 
+    /// A headset taken off the PC long ago was still shown, as connected, because Windows still called it that. The second entry of a
+    /// paired device (its low energy side, under another name) belongs to that device and stays with it.
+    #[test]
+    fn a_device_that_is_no_longer_paired_is_not_listed() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let list = devices_of(names(&["Buds", "Alex's iPhone"]), &names(&["Old headset", "4"]));
+        let phone = vec![("4".to_string(), "A".to_string()), ("Alex's iPhone".to_string(), "A".to_string()), ("Old headset".to_string(), "B".to_string())];
+        let out = paired_only(with_details(list, &phone, &[], &[], &[]));
+        let shown: Vec<(&str, bool)> = out.iter().map(|d| (d.name.as_str(), d.connected)).collect();
+        assert_eq!(shown, [("Alex's iPhone", true), ("Buds", false)]);
+        // nothing is paired, or the paired ones could not be read: what is connected is shown
+        assert_eq!(paired_only(devices_of(Vec::new(), &names(&["Mouse"]))).len(), 1);
+    }
+
     #[test]
     fn the_paired_devices_are_listed_once_with_the_connected_ones_first() {
         let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -579,5 +624,29 @@ mod tests {
         let s = BluetoothSnapshot::default();
         assert!(!s.available && s.connected.is_empty());
         assert_eq!(s.power, Power::Off);
+    }
+
+    #[test]
+    fn expired_cache_does_not_hold_stale_connected_state() {
+        let on = BluetoothSnapshot { available: true, power: Power::On, connected: vec!["Buds".into()], ..Default::default() };
+        let t0 = Instant::now();
+        let slot = Some((on.clone(), t0));
+        assert_eq!(fresh_cached(slot.as_ref(), t0 + CACHE_FRESH - Duration::from_millis(1)), Some(on));
+        assert_eq!(fresh_cached(slot.as_ref(), t0 + CACHE_FRESH), None, "stale cache must expire");
+    }
+
+    #[test]
+    fn settled_disabled_reading_marks_state_as_settled() {
+        let on = BluetoothSnapshot { available: true, power: Power::On, connected: vec!["Buds".into()], ..Default::default() };
+        let gone = without_radio(true, None);
+        let mut held = 0;
+        for _ in 0..HOLD_READS {
+            let (snap, settled) = steady_settled(Some(&on), gone.clone(), true, &mut held);
+            assert_eq!(snap, on);
+            assert!(!settled);
+        }
+        let (snap, settled) = steady_settled(Some(&on), gone.clone(), true, &mut held);
+        assert_eq!(snap, gone);
+        assert!(settled, "after HOLD_READS the settled state replaces the old cached snapshot");
     }
 }

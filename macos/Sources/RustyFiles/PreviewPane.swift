@@ -176,10 +176,28 @@ final class PreviewPane: FlippedView {
         let folder = values?.isDirectory == true && values?.isPackage != true
         nameLabel.stringValue = FileManager.default.displayName(atPath: url.path)
 
-        if folder {
+        let onlineOnly = !folder && FileListController.isOnlineOnly(url.path)
+        if folder || onlineOnly {
             quickLook?.isHidden = true
+            quickLook?.previewItem = nil
             iconView.isHidden = false
             iconView.image = NSWorkspace.shared.icon(forFile: url.path)
+            if onlineOnly {
+                // Preview a dataless file by its Quick Look thumbnail only: QLPreviewView and
+                // slowProperties (AVURLAsset / CGImageSource) open and map the file, which makes
+                // a provider that materializes on read download the whole file (issue 7622).
+                let v = Self.quickPropertiesRaw(url)
+                let size = UInt64(v?.fileSize ?? 0)
+                let ms = Int64((v?.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000)
+                let key = ThumbnailCache.key(url.path, size: size, modifiedMs: ms)
+                let scale = window?.backingScaleFactor ?? 2
+                ThumbnailCache.shared.request(url.path, key: key, scale: scale) { [weak self] img in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.shown == url else { return }
+                        self.iconView.image = img
+                    }
+                }
+            }
         } else {
             if quickLook == nil, let q = QLPreviewView(frame: visualBox.bounds, style: .compact) {
                 q.autostarts = false
@@ -193,6 +211,7 @@ final class PreviewPane: FlippedView {
             if let r = Self.resume, r.url == url { putBack(at: r.at, gen: generation, tries: 20) }
         }
         setProperties(Self.quickProperties(url, folder: folder))
+        if onlineOnly { needsLayout = true; return } // issue 7622: never run slowProperties on a dataless item
         // the slow ones (folder contents, picture size, duration) come when they are known
         let gen = generation
         DispatchQueue.global(qos: .userInitiated).async {
@@ -292,7 +311,9 @@ final class PreviewPane: FlippedView {
         func add(_ k: String, _ value: String?) { if let value, !value.isEmpty { lines.append("\(k): \(value)") } }
         add(String(localized: "Type"), v?.localizedTypeDescription ?? (folder ? String(localized: "Folder") : nil))
         if !folder { add(String(localized: "Size"), v?.fileSize.map { formatSize(bytes: UInt64($0)) }) }
-        if !folder, let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+        // CGImageSource opens the file to probe its header; on a dataless File Provider item
+        // reading any content materializes the whole cloud file just for a tooltip (issue 7622).
+        if !folder, !FileListController.isOnlineOnly(url.path), let src = CGImageSourceCreateWithURL(url as CFURL, nil),
             let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
             let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int
         {
@@ -320,13 +341,20 @@ final class PreviewPane: FlippedView {
         return out
     }
 
+    /// What the "Contains" row says.
+    nonisolated static func containsText(_ folder: URL) -> String {
+        guard let n = try? FileManager.default.contentsOfDirectory(atPath: folder.path).count else {
+            return String(localized: "Unknown")
+        }
+        return n == 1 ? String(localized: "1 item") : String(localized: "\(n) items")
+    }
+
     /// Read off the main thread: a folder's contents and size; a picture's dimensions; a
     /// recording's length; Finder tags.
     nonisolated private static func slowProperties(_ url: URL, folder: Bool) -> [(String, String)] {
         var out: [(String, String)] = []
         if folder {
-            let n = (try? FileManager.default.contentsOfDirectory(atPath: url.path).count) ?? 0
-            out.append((String(localized: "Contains"), n == 1 ? String(localized: "1 item") : String(localized: "\(n) items")))
+            out.append((String(localized: "Contains"), containsText(url)))
             // a folder at the root of a disk (Users, System, Applications…) is most of the disk:
             // its size waits for "Calculate size", as in the list (issue 324)
             let parent = url.deletingLastPathComponent()

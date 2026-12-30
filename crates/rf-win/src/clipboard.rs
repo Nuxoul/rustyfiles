@@ -1,5 +1,6 @@
-//! Explorer-compatible file clipboard: CF_HDROP + "Preferred DropEffect".
+//! Explorer-compatible file clipboard, with native shell data for multi-file copy.
 
+use std::mem::ManuallyDrop;
 use std::path::PathBuf;
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
@@ -8,9 +9,10 @@ use windows::Win32::System::DataExchange::{
     OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
-use windows::Win32::System::Ole::CF_HDROP;
+use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL};
+use windows::Win32::System::Ole::{CF_HDROP, OleFlushClipboard, OleSetClipboard, ReleaseStgMedium};
 use windows::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP};
-use windows::core::w;
+use windows::core::{HRESULT, Interface, w};
 
 use crate::fileops::Transfer;
 use crate::wide::wide;
@@ -18,6 +20,10 @@ use crate::wide::wide;
 const DROPEFFECT_COPY: u32 = 1;
 const DROPEFFECT_MOVE: u32 = 2;
 const DROPEFFECT_LINK: u32 = 4;
+
+thread_local! {
+    static SHELL_COPY: std::cell::RefCell<Option<IDataObject>> = const { std::cell::RefCell::new(None) };
+}
 
 pub(crate) struct Guard;
 impl Drop for Guard {
@@ -51,9 +57,14 @@ pub(crate) unsafe fn alloc(bytes: &[u8]) -> anyhow::Result<HGLOBAL> {
 
 /// Empties the clipboard (so a paste can't pick up what was there before).
 pub fn clear(owner: HWND) -> anyhow::Result<()> {
+    clear_with_sequence(owner).map(|_| ())
+}
+
+/// A private copy needs the sequence before another application can write.
+pub fn clear_with_sequence(owner: HWND) -> anyhow::Result<u32> {
     let _g = open(owner)?;
     unsafe { EmptyClipboard()? };
-    Ok(())
+    Ok(sequence())
 }
 
 /// Changes every time the clipboard's content changes.
@@ -61,8 +72,27 @@ pub fn sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
-/// Puts files on the clipboard for copy or cut. `owner` must be a real window (any thread).
+/// Before the content, so that no failure leaves the content there without it. The clipboard is open and empty.
+unsafe fn put_exclude(exclude: Option<u32>) -> anyhow::Result<()> {
+    if let Some(fmt) = exclude {
+        unsafe { SetClipboardData(fmt, Some(HANDLE(alloc(&0u32.to_le_bytes())?.0)))? };
+    }
+    Ok(())
+}
+
+/// Puts files on the clipboard for copy or cut. Call on a shell STA with a real owner window.
 pub fn set_files(owner: HWND, paths: &[PathBuf], kind: Transfer) -> anyhow::Result<()> {
+    // CorelDRAW can paste the whole selection from the shell data object. FileNameW only names
+    // one item, so retain the raw file list as a fallback if the shell can't publish the selection.
+    if kind == Transfer::Copy && paths.len() > 1 && crate::sta::is_clipboard_owner(owner) && copy_shell_selection(paths).is_ok() {
+        return Ok(());
+    }
+    write_files(owner, paths, kind, None)
+}
+
+/// The file list itself. `exclude`: the format that keeps other histories from recording it, put there in the same opening as the
+/// list, because a program that watches the clipboard may read it as soon as it is closed.
+pub(crate) fn write_files(owner: HWND, paths: &[PathBuf], kind: Transfer, exclude: Option<u32>) -> anyhow::Result<()> {
     let header = DROPFILES {
         pFiles: std::mem::size_of::<DROPFILES>() as u32,
         pt: POINT::default(),
@@ -87,6 +117,7 @@ pub fn set_files(owner: HWND, paths: &[PathBuf], kind: Transfer) -> anyhow::Resu
     let _g = open(owner)?;
     unsafe {
         EmptyClipboard()?;
+        put_exclude(exclude)?;
         let h = alloc(&bytes)?;
         SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(h.0)))?;
         let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
@@ -115,6 +146,71 @@ pub fn set_files(owner: HWND, paths: &[PathBuf], kind: Transfer) -> anyhow::Resu
     Ok(())
 }
 
+fn copy_shell_selection(paths: &[PathBuf]) -> anyhow::Result<()> {
+    let data = crate::dnd::data_object(paths)?;
+    let drop_format = FORMATETC {
+        cfFormat: CF_HDROP.0,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    unsafe {
+        data.QueryGetData(&drop_format).ok()?;
+        let effect_format = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+        anyhow::ensure!(effect_format != 0, "could not register Preferred DropEffect");
+        let format = FORMATETC { cfFormat: effect_format as u16, ..drop_format };
+        let mut medium = STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            u: STGMEDIUM_0 { hGlobal: alloc(&(DROPEFFECT_COPY | DROPEFFECT_LINK).to_le_bytes())? },
+            pUnkForRelease: ManuallyDrop::new(None),
+        };
+        if let Err(error) = data.SetData(&format, &medium, true) {
+            ReleaseStgMedium(&mut medium);
+            return Err(error.into());
+        }
+        OleSetClipboard(&data)?;
+    }
+    // Render the selection while the clipboard STA is still pumping messages. The exit
+    // path can retry if another app has temporarily opened the clipboard.
+    let pending = !flush_shell_copy(&data);
+    SHELL_COPY.with(|copy| copy.replace(pending.then_some(data)));
+    Ok(())
+}
+
+fn flush_shell_copy(data: &IDataObject) -> bool {
+    use windows::Win32::Foundation::{CLIPBRD_E_CANT_OPEN, S_OK};
+    // The windows crate converts S_FALSE into Ok(()); only S_OK means it is ours.
+    windows::core::link!("ole32.dll" "system" fn OleIsCurrentClipboard(data: *mut std::ffi::c_void) -> HRESULT);
+    for _ in 0..10 {
+        // SAFETY: The object is still alive on the STA that published it.
+        if unsafe { OleIsCurrentClipboard(data.as_raw()) } != S_OK {
+            return false;
+        }
+        match unsafe { OleFlushClipboard() } {
+            Ok(()) => return true,
+            Err(error) if error.code() == CLIPBRD_E_CANT_OPEN => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Keep the native file selection pasteable after the source process exits (PR #5239).
+pub fn flush_on_exit() {
+    let (done, wait) = std::sync::mpsc::channel();
+    crate::sta::run_clipboard_if_started(move |_| {
+        if let Some(data) = SHELL_COPY.with(|copy| copy.take()) {
+            flush_shell_copy(&data);
+        }
+        let _ = done.send(());
+    });
+    // A stalled shell handler must not keep the process alive indefinitely.
+    let _ = wait.recv_timeout(std::time::Duration::from_secs(2));
+}
+
 /// The "Shell IDList Array" (CIDA) of `paths`: the folder they share as an absolute item id list, then each item's own id.
 /// `None` when they do not share a folder or one of them cannot be named to the shell.
 fn shell_id_list(paths: &[PathBuf]) -> Option<Vec<u8>> {
@@ -131,7 +227,7 @@ fn shell_id_list(paths: &[PathBuf]) -> Option<Vec<u8>> {
     }
     unsafe {
         let mut folder: *mut ITEMIDLIST = std::ptr::null_mut();
-        let first = wide(&paths[0]);
+        let first = crate::wide::shell_name(&paths[0]);
         SHParseDisplayName(PCWSTR(first.as_ptr()), None, &mut folder, 0, None).ok()?;
         if folder.is_null() {
             return None;
@@ -150,7 +246,7 @@ fn shell_id_list(paths: &[PathBuf]) -> Option<Vec<u8>> {
             return None;
         }
         for p in paths {
-            let w = wide(p);
+            let w = crate::wide::shell_name(p);
             let mut item: *mut ITEMIDLIST = std::ptr::null_mut();
             if SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut item, 0, None).is_err() || item.is_null() {
                 ok = false;
@@ -179,14 +275,60 @@ fn shell_id_list(paths: &[PathBuf]) -> Option<Vec<u8>> {
     }
 }
 
+/// Caches `has_files()` and `can_paste()` keyed by `GetClipboardSequenceNumber()` (bypassed when `seq == 0`).
+/// Layout: high 32 bits = clipboard sequence number, low 4 bits = known/value flags.
+static PASTE_CACHE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const CACHE_HAS_FILES_KNOWN: u64 = 1 << 0;
+const CACHE_HAS_FILES_VAL: u64 = 1 << 1;
+const CACHE_CAN_PASTE_KNOWN: u64 = 1 << 2;
+const CACHE_CAN_PASTE_VAL: u64 = 1 << 3;
+
+fn paste_cache_get(seq: u32, known_bit: u64, val_bit: u64) -> Option<bool> {
+    if seq == 0 {
+        return None;
+    }
+    let packed = PASTE_CACHE.load(std::sync::atomic::Ordering::Relaxed);
+    if (packed >> 32) as u32 == seq && (packed & known_bit) != 0 {
+        Some((packed & val_bit) != 0)
+    } else {
+        None
+    }
+}
+
+fn paste_cache_set(seq: u32, known_bit: u64, val_bit: u64, value: bool) {
+    if seq == 0 {
+        return;
+    }
+    let prev = PASTE_CACHE.load(std::sync::atomic::Ordering::Relaxed);
+    let base = if (prev >> 32) as u32 == seq { prev & 0xFFFF_FFFF } else { 0 };
+    let next = (u64::from(seq) << 32) | ((base & !val_bit) | known_bit | if value { val_bit } else { 0 });
+    PASTE_CACHE.store(next, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn has_files() -> bool {
-    unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() }
+    let seq = sequence();
+    if let Some(cached) = paste_cache_get(seq, CACHE_HAS_FILES_KNOWN, CACHE_HAS_FILES_VAL) {
+        return cached;
+    }
+    let val = unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() };
+    if seq != 0 && sequence() == seq {
+        paste_cache_set(seq, CACHE_HAS_FILES_KNOWN, CACHE_HAS_FILES_VAL, val);
+    }
+    val
 }
 
 /// Is there something Paste can bring into a folder: files with paths, or files that live only in another program (a remote
 /// desktop session, a tool that carries the clipboard between PCs: `crate::vfiles`)?
 pub fn can_paste() -> bool {
-    has_files() || crate::vfiles::clipboard_has() || has_picture_or_text()
+    let seq = sequence();
+    if let Some(cached) = paste_cache_get(seq, CACHE_CAN_PASTE_KNOWN, CACHE_CAN_PASTE_VAL) {
+        return cached;
+    }
+    let val = has_files() || crate::vfiles::clipboard_has() || has_picture_or_text();
+    if seq != 0 && sequence() == seq {
+        paste_cache_set(seq, CACHE_CAN_PASTE_KNOWN, CACHE_CAN_PASTE_VAL, val);
+    }
+    val
 }
 
 /// What a clipboard without files can still give a folder: a picture or text, which Paste writes as a new file.
@@ -199,7 +341,16 @@ pub enum Content {
 }
 
 pub(crate) fn png_format() -> u32 {
-    unsafe { RegisterClipboardFormatW(w!("PNG")) }
+    static FMT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let cached = FMT.load(std::sync::atomic::Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    let fmt = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+    if fmt != 0 {
+        FMT.store(fmt, std::sync::atomic::Ordering::Relaxed);
+    }
+    fmt
 }
 
 pub fn has_picture_or_text() -> bool {
@@ -281,10 +432,14 @@ pub fn dib_to_rgba(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if w.checked_mul(h)? > (1 << 28) {
         return None;
     }
-    // (a plain 40-byte header with bit fields carries its three masks after it; a V4/V5 header holds them inside)
-    let start = size + if compression == 3 && size == 40 { 12 } else { 0 } + colors_used.min(256) * 4;
     let stride = (w * bits).div_ceil(32) * 4;
-    let px = dib.get(start..start.checked_add(stride.checked_mul(h)?)?)?;
+    let len = stride.checked_mul(h)?;
+    // (a plain 40-byte header with bit fields carries its three masks after it; a V4/V5 header holds them inside. The CF_DIBV5
+    // Windows makes from a CF_BITMAP or a CF_DIB has them after its header too, and they came out as a red, a green and a blue
+    // pixel with the picture moved three to the side)
+    let masks_after = compression == 3 && (size == 40 || (dib.get(size..size + 12) == dib.get(40..52) && dib.len() >= size + 12 + len));
+    let start = size + if masks_after { 12 } else { 0 } + colors_used.min(256) * 4;
+    let px = dib.get(start..start.checked_add(len)?)?;
     let mut rgba = Vec::with_capacity(w * h * 4);
     for row in 0..h {
         let src = if top_down { row } else { h - 1 - row };
@@ -332,6 +487,9 @@ pub fn get_files(owner: HWND) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>
                 }
             }
         }
+        // Cloud cuts live only in the application. A CF_HDROP from another
+        // program must never be taken for permission to move a remote file.
+        if out.iter().any(|p| rf_core::hyperdrive::is_cloud(p)) { return Ok(None); }
         Ok(Some((out, kind)))
     }
 }
@@ -340,9 +498,15 @@ pub fn get_files(owner: HWND) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>
 /// Discord, browsers and Office paste with transparency). `rgba` is `w * h * 4` bytes, top row
 /// first; `png` is the same picture encoded.
 pub fn set_image(owner: HWND, w: u32, h: u32, rgba: &[u8], png: &[u8]) -> anyhow::Result<()> {
+    write_image(owner, w, h, rgba, png, None)
+}
+
+/// [`set_image`], with `exclude` as in [`write_files`].
+pub(crate) fn write_image(owner: HWND, w: u32, h: u32, rgba: &[u8], png: &[u8], exclude: Option<u32>) -> anyhow::Result<()> {
     use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER};
     use windows::Win32::System::Ole::CF_DIB;
-    anyhow::ensure!(rgba.len() == (w * h * 4) as usize, "picture size");
+    let size = w.checked_mul(h).and_then(|n| n.checked_mul(4));
+    anyhow::ensure!(size.is_some_and(|n| rgba.len() == n as usize) && w <= i32::MAX as u32 && h <= i32::MAX as u32, "picture size");
     let header = BITMAPINFOHEADER {
         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
         biWidth: w as i32,
@@ -351,7 +515,7 @@ pub fn set_image(owner: HWND, w: u32, h: u32, rgba: &[u8], png: &[u8]) -> anyhow
         biPlanes: 1,
         biBitCount: 32,
         biCompression: BI_RGB.0,
-        biSizeImage: w * h * 4,
+        biSizeImage: size.unwrap_or(0),
         ..Default::default()
     };
     let mut dib = Vec::with_capacity(std::mem::size_of::<BITMAPINFOHEADER>() + rgba.len());
@@ -364,6 +528,7 @@ pub fn set_image(owner: HWND, w: u32, h: u32, rgba: &[u8], png: &[u8]) -> anyhow
     let _g = open(owner)?;
     unsafe {
         EmptyClipboard()?;
+        put_exclude(exclude)?;
         SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(alloc(&dib)?.0)))?;
         let fmt = RegisterClipboardFormatW(w!("PNG"));
         SetClipboardData(fmt, Some(HANDLE(alloc(png)?.0)))?;
@@ -544,6 +709,24 @@ mod dib_tests {
     }
 
     #[test]
+    fn a_bitmap_as_windows_converts_it_is_not_shifted_by_its_masks() {
+        // What Windows 11 hands out as CF_DIBV5 for a copied CF_BITMAP: a 124-byte header with bit fields,
+        // the three masks once more, then the pixels. A program that writes CF_DIBV5 itself leaves the second masks out.
+        let masks = [0x00FF_0000u32, 0x0000_FF00, 0x0000_00FF].map(u32::to_le_bytes).concat();
+        let mut head = header(4, 1, 32);
+        head.resize(124, 0);
+        head[0..4].copy_from_slice(&124u32.to_le_bytes());
+        head[16..20].copy_from_slice(&3u32.to_le_bytes());
+        head[40..52].copy_from_slice(&masks);
+        let pixels = [10, 20, 30, 0, 11, 21, 31, 0, 12, 22, 32, 0, 13, 23, 33, 0];
+        let same = vec![30, 20, 10, 255, 31, 21, 11, 255, 32, 22, 12, 255, 33, 23, 13, 255];
+        let windows = [head.as_slice(), &masks, &pixels].concat();
+        assert_eq!(dib_to_rgba(&windows).unwrap().2, same);
+        let program = [head.as_slice(), &pixels].concat();
+        assert_eq!(dib_to_rgba(&program).unwrap().2, same);
+    }
+
+    #[test]
     fn a_short_or_unsupported_block_is_none() {
         let mut d = header(2, 2, 32);
         d.extend_from_slice(&[0; 8]);
@@ -571,5 +754,95 @@ mod cida_tests {
         // files of different folders cannot share a list
         assert!(shell_id_list(&[a.clone(), dir.parent().unwrap().join("x.txt")]).is_none());
         let _ = (std::fs::remove_file(a), std::fs::remove_file(b));
+    }
+}
+
+#[cfg(test)]
+mod paste_cache_tests {
+    use super::*;
+
+    #[test]
+    fn paste_cache_hits_same_seq_invalidates_on_change_and_bypasses_zero() {
+        PASTE_CACHE.store(0, std::sync::atomic::Ordering::Relaxed);
+        // seq == 0 is never cached or returned as a hit
+        paste_cache_set(0, CACHE_HAS_FILES_KNOWN, CACHE_HAS_FILES_VAL, true);
+        assert_eq!(paste_cache_get(0, CACHE_HAS_FILES_KNOWN, CACHE_HAS_FILES_VAL), None);
+
+        // Caching has_files and can_paste independently under the same sequence number
+        paste_cache_set(42, CACHE_HAS_FILES_KNOWN, CACHE_HAS_FILES_VAL, false);
+        assert_eq!(paste_cache_get(42, CACHE_HAS_FILES_KNOWN, CACHE_HAS_FILES_VAL), Some(false));
+        assert_eq!(paste_cache_get(42, CACHE_CAN_PASTE_KNOWN, CACHE_CAN_PASTE_VAL), None);
+
+        paste_cache_set(42, CACHE_CAN_PASTE_KNOWN, CACHE_CAN_PASTE_VAL, true);
+        assert_eq!(paste_cache_get(42, CACHE_HAS_FILES_KNOWN, CACHE_HAS_FILES_VAL), Some(false));
+        assert_eq!(paste_cache_get(42, CACHE_CAN_PASTE_KNOWN, CACHE_CAN_PASTE_VAL), Some(true));
+
+        // New sequence number misses until populated
+        assert_eq!(paste_cache_get(43, CACHE_HAS_FILES_KNOWN, CACHE_HAS_FILES_VAL), None);
+        assert_eq!(paste_cache_get(43, CACHE_CAN_PASTE_KNOWN, CACHE_CAN_PASTE_VAL), None);
+
+        paste_cache_set(43, CACHE_HAS_FILES_KNOWN, CACHE_HAS_FILES_VAL, true);
+        assert_eq!(paste_cache_get(43, CACHE_HAS_FILES_KNOWN, CACHE_HAS_FILES_VAL), Some(true));
+        assert_eq!(paste_cache_get(43, CACHE_CAN_PASTE_KNOWN, CACHE_CAN_PASTE_VAL), None);
+        PASTE_CACHE.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod exclude_tests {
+    use super::*;
+    use windows::Win32::System::Ole::CF_DIB;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE};
+
+    const CHILD: &str = "RF_TEST_OWN_CLIPBOARD";
+
+    /// Every window station has a clipboard of its own. The test runs again as a child in the invisible station Windows gives to
+    /// programs without a desktop, so the clipboard of the person at the computer (station `WinSta0`) is never opened.
+    #[test]
+    fn files_and_pictures_are_marked_in_the_opening_that_writes_them() {
+        if std::env::var_os(CHILD).is_none() {
+            let name = "clipboard::exclude_tests::files_and_pictures_are_marked_in_the_opening_that_writes_them";
+            let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"]).env(CHILD, "1").output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            // (a filter that finds no test ends well too, so what it says counts)
+            assert!(out.status.success() && said.contains("all looked at"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        windows::core::link!("user32.dll" "system" fn CreateWindowStationW(name: *const u16, flags: u32, access: u32, attributes: *const std::ffi::c_void) -> *mut std::ffi::c_void);
+        windows::core::link!("user32.dll" "system" fn SetProcessWindowStation(station: *mut std::ffi::c_void) -> i32);
+        windows::core::link!("user32.dll" "system" fn GetUserObjectInformationW(object: *mut std::ffi::c_void, index: i32, info: *mut std::ffi::c_void, length: u32, needed: *mut u32) -> i32);
+        windows::core::link!("user32.dll" "system" fn CreateDesktopW(name: *const u16, device: *const u16, mode: *const std::ffi::c_void, flags: u32, access: u32, attributes: *const std::ffi::c_void) -> *mut std::ffi::c_void);
+        windows::core::link!("user32.dll" "system" fn SetThreadDesktop(desktop: *mut std::ffi::c_void) -> i32);
+        const ALL: u32 = 0x1000_0000;
+        // SAFETY: plain calls with valid or null arguments; the two handles live as long as this child process.
+        let h = unsafe {
+            let station = CreateWindowStationW(std::ptr::null(), 0, ALL, std::ptr::null());
+            assert!(!station.is_null() && SetProcessWindowStation(station) != 0, "no other window station: {}", windows::core::Error::from_thread());
+            let (mut name, mut needed) = ([0u16; 128], 0);
+            assert!(GetUserObjectInformationW(station, 2 /* UOI_NAME */, name.as_mut_ptr().cast(), 256, &mut needed) != 0, "the station has no name");
+            let name = String::from_utf16_lossy(&name).trim_end_matches('\0').to_owned();
+            assert!(!name.eq_ignore_ascii_case("WinSta0"), "this is the clipboard of the person at the computer");
+            let desktop = CreateDesktopW(w!("rf-test").0, std::ptr::null(), std::ptr::null(), 0, ALL, std::ptr::null());
+            assert!(!desktop.is_null() && SetThreadDesktop(desktop) != 0, "no desktop of its own: {}", windows::core::Error::from_thread());
+            CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).expect("a message-only window")
+        };
+        // (a number from the range for private formats: no name has to be registered)
+        let mark = 0x0234;
+        let there = |f: u32| unsafe { IsClipboardFormatAvailable(f) }.is_ok();
+        let (dib, files) = (u32::from(CF_DIB.0), u32::from(CF_HDROP.0));
+
+        write_image(h, 1, 1, &[1, 2, 3, 255], b"png", Some(mark)).unwrap();
+        assert!(there(dib) && there(mark), "a picture and its mark");
+        set_image(h, 1, 1, &[1, 2, 3, 255], b"png").unwrap();
+        assert!(there(dib) && !there(mark), "a picture the user copies is not marked");
+
+        write_files(h, &[PathBuf::from("C:\\a.txt")], Transfer::Copy, Some(mark)).unwrap();
+        assert!(there(files) && there(mark), "files and their mark");
+        set_files(h, &[PathBuf::from("C:\\a.txt")], Transfer::Copy).unwrap();
+        assert!(there(files) && !there(mark), "files the user copies are not marked");
+        // (the station outlives this process when another program uses it)
+        clear(h).unwrap();
+        unsafe { DestroyWindow(h) }.unwrap();
+        println!("all looked at");
     }
 }

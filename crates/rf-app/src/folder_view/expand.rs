@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
-use gpui_kit::*;
+use gpui::*;
 use rf_core::entry::{Entry, Filter};
 use rf_core::{Location, SortKey, SortSpec};
 
@@ -272,7 +272,7 @@ fn materialize_branches(
 impl FolderView {
     /// Whether this location supports inline expandable folders (real filesystem directory, not archive/FTP/virtual).
     pub(super) fn expandable_location(&self) -> bool {
-        matches!(self.location(), Location::Path(p) if !crate::archive_view::is_browsable_path(p) && !rf_win::ftp::is_ftp(p))
+        matches!(self.location(), Location::Path(p) if !rf_core::hyperdrive::is_cloud(p) && crate::archive_view::folder_has_size(p))
     }
 
     /// Whether expandable folder chevrons and inline trees are active right now in this pane.
@@ -329,6 +329,7 @@ impl FolderView {
             }
         }
         self.selected = snap.selected.iter().filter_map(|k| by_key.get(k).map(|&(_, ei)| ei)).collect();
+        self.bump_selection();
         self.cursor = snap
             .cursor
             .as_deref()
@@ -353,7 +354,7 @@ impl FolderView {
     /// Truncates any materialized expanded children from the tail of `self.entries` so `self.entries` holds root entries only.
     pub(super) fn expand_strip_tail(&mut self) {
         if let Some(root_len) = self.expand.root_len.take() {
-            self.entries.truncate(root_len);
+            Arc::make_mut(&mut self.entries).truncate(root_len);
             self.parents.clear();
             self.expand.depths.clear();
         }
@@ -433,7 +434,7 @@ impl FolderView {
         let root_arc: Arc<Path> = Arc::from(root_dir.as_path());
         self.parents = vec![root_arc; root_len];
         self.parents.extend(out.extra_parents);
-        self.entries.extend(out.extra_entries);
+        Arc::make_mut(&mut self.entries).extend(out.extra_entries);
         self.expand.depths = out.depths;
         self.expand.root_len = Some(root_len);
         self.visible = out.visible;

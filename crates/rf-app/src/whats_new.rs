@@ -3,8 +3,11 @@
 //! a hero with the version, then a card for each of a few highlights, drawn in the app's own look and entering calmly.
 //!
 //! THE CONTENT is written per release in `whats_new/<version>.toml` (title, subtitle, cards with an icon, a title, a text, and
-//! optionally a Settings page the card links to), in English and Turkish, and compiled into the program (`FILES`). A release with no
-//! file shows nothing. The page speaks Turkish when the interface is Turkish and English otherwise.
+//! optionally a Settings page the card links to and a picture above the words, see [`PICTURES`]), in English and Turkish, and compiled into the program (`FILES`). A release with no
+//! file shows nothing. The page speaks Turkish when the interface is Turkish and English otherwise, unless the file also has the
+//! interface's language: any other language is optional, under its locale code (`fr-FR = "..."`), and then stands beside every text of
+//! the file (a test holds it to that), so the page of a version never mixes two. A beta has a page of its own
+//! (`1.3.4-beta.3.toml`): the user, 2026-12-24, after 1.3.4-beta.1 to beta.3 went out without one, every beta shows its own page.
 //!
 //! WHEN IT SHOWS (`decide`, pure): `Settings::whats_new_seen` holds the last version the page was decided for. A copy whose version is
 //! newer gets the page (if the switch is on and the version has a file) and records the version either way, so turning the switch
@@ -18,15 +21,15 @@
 //! Only a main (file manager) window offers it (`offer`, from `open_main_window_handle`), once per process: the dock, the desktop,
 //! the pickers and DirectLook are other windows or other processes and never come here.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::scrollbar::{Scrollbar, ScrollbarMode};
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use serde::Deserialize;
 
 use crate::settings_nav::{Place, Sub};
@@ -34,20 +37,37 @@ use crate::t;
 use crate::theme::{self, Palette};
 
 /// The bundled pages, one file per release. A new release's file is listed here (a test fails for a file in the folder that is not).
-const FILES: &[&str] = &[include_str!("../whats_new/1.3.3.toml")];
+const FILES: &[&str] = &[include_str!("../whats_new/1.3.3.toml"), include_str!("../whats_new/1.3.4-beta.3.toml"), include_str!("../whats_new/1.3.4.toml"), include_str!("../whats_new/1.3.5-beta.1.toml"), include_str!("../whats_new/1.3.5-beta.2.toml"), include_str!("../whats_new/1.3.5-beta.3.toml"), include_str!("../whats_new/1.3.5.toml"), include_str!("../whats_new/1.3.6-beta.1.toml")];
+
+/// The pictures a card can name (`picture`), WebP and [`PICTURE_W`] x [`PICTURE_H`]. They are compiled into the program, so only a few
+/// cards of a release have one and a test holds each to [`PICTURE_MAX_BYTES`].
+const PICTURES: &[(&str, &[u8])] = &[
+    ("1.3.4-emoji-panel", include_bytes!("../whats_new/pictures/1.3.4-emoji-panel.webp")),
+    ("1.3.4-hyperisland", include_bytes!("../whats_new/pictures/1.3.4-hyperisland.webp")),
+];
+
+/// A picture's size in pixels: twice the width a card is drawn at, for a 2x screen.
+const PICTURE_W: u32 = 1424;
+const PICTURE_H: u32 = 712;
+#[cfg(test)]
+const PICTURE_MAX_BYTES: usize = 100 * 1024;
 
 const NOTES_URL: &str = "https://github.com/gelenmedya/rustyfiles/releases/tag/v";
 
-/// A text in both languages.
+/// A text in English and Turkish, and in the other languages somebody wrote it in.
 #[derive(Debug, Deserialize)]
 pub struct Text {
     pub en: String,
     pub tr: String,
+    /// By locale code, the names of the files in `locales/` ("fr-FR").
+    #[serde(flatten)]
+    pub others: BTreeMap<String, String>,
 }
 
 impl Text {
-    fn shown(&self, turkish: bool) -> &str {
-        if turkish { &self.tr } else { &self.en }
+    /// The text in the language `lang` (a code as `Lang::code` gives it), in English when it was not written in it.
+    fn shown(&self, lang: &str) -> &str {
+        if lang == "tr" { &self.tr } else { self.others.get(lang).unwrap_or(&self.en) }
     }
 }
 
@@ -59,6 +79,9 @@ pub struct Card {
     /// A Settings page the card offers to open (see [`action_place`]).
     #[serde(default)]
     pub action: Option<String>,
+    /// A picture above the words, a name from [`PICTURES`].
+    #[serde(default)]
+    pub picture: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -89,16 +112,36 @@ pub fn releases() -> &'static [Release] {
     })
 }
 
-/// A version's x.y.z (a pre-release or build part is dropped: a beta of 1.3.3 and 1.3.3 itself are one page, shown once).
-pub type Core = (u32, u32, u32);
+/// A version in order: x, y, z, then 0 for a pre-release (with its number: beta.3 is 3) or 1 for the release itself, so
+/// 1.3.4-beta.2 < 1.3.4-beta.3 < 1.3.4. A build part (`+abc`) is dropped. Each beta is a version of its own, with its own page.
+pub type Core = (u32, u32, u32, u32, u32);
 
 pub fn core_of(version: &str) -> Option<Core> {
-    let core = version.trim().trim_start_matches('v').split(['-', '+']).next()?;
+    let v = version.trim().trim_start_matches('v').split('+').next()?;
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (v, None),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
     let patch = parts.next()?.parse().ok()?;
-    parts.next().is_none().then_some((major, minor, patch))
+    if parts.next().is_some() {
+        return None;
+    }
+    let (stage, n) = match pre {
+        None => (1, 0),
+        Some(p) => {
+            let digits: String = p.chars().rev().take_while(|c| c.is_ascii_digit()).collect::<Vec<_>>().into_iter().rev().collect();
+            (0, digits.parse().unwrap_or(0))
+        }
+    };
+    Some((major, minor, patch, stage, n))
+}
+
+/// The version as it is recorded: without a leading `v` or a build part.
+fn recorded_form(version: &str) -> String {
+    version.trim().trim_start_matches('v').split('+').next().unwrap_or_default().to_string()
 }
 
 /// What to do at the first main window of a start.
@@ -125,8 +168,10 @@ pub fn is_existing_install(first_start_ms: i64, now_ms: i64) -> bool {
 pub fn decide(seen: &str, current: &str, enabled: bool, existing_install: bool, releases: &[Release]) -> Decision {
     let nothing = Decision { record: None, show: false, since: None };
     let Some(now) = core_of(current) else { return nothing };
-    let record = Some(format!("{}.{}.{}", now.0, now.1, now.2));
-    let since = core_of(seen);
+    let record = Some(recorded_form(current));
+    // Before betas had pages of their own the record held only x.y.z, written by its betas too: a record "1.3.4" seen by a beta of
+    // 1.3.4 is that old form, so it counts as before the betas' pages.
+    let since = core_of(seen).map(|was| if was.3 == 1 && now.3 == 0 && (was.0, was.1, was.2) == (now.0, now.1, now.2) { (was.0, was.1, was.2, 0, 0) } else { was });
     let updated = match since {
         // same or older than the record (a downgrade): nothing to tell, and the record stays so the next update still counts
         Some(was) if was >= now => return nothing,
@@ -251,6 +296,9 @@ fn icon_named(name: &str) -> Option<L> {
         "sparkles" => L::Sparkles,
         "eye" => L::Eye,
         "panel-bottom" => L::PanelBottom,
+        "archive" => L::Archive,
+        "hard-drive" => L::HardDrive,
+        "zap" => L::Zap,
         _ => return None,
     })
 }
@@ -261,10 +309,22 @@ fn action_place(name: &str) -> Option<Place> {
         "seasonal" => Sub::GeneralSeasonal,
         "dock" => Sub::DockGeneral,
         "desktop" => Sub::Desktop,
-        "about" => Sub::About,
+        // (the update channels' card: System › Updates since M21)
+        "about" => Sub::Updates,
         "language" => Sub::GeneralLanguage,
+        "shortcuts" => Sub::Shortcuts,
+        "addons" => Sub::Addons,
         _ => return None,
     }))
+}
+
+/// The picture a card's `picture` names. GPUI decodes it off the interface thread the first time it is drawn; the same `Arc` is handed
+/// out every time, so it is decoded once.
+fn picture_named(name: &str) -> Option<Arc<Image>> {
+    static ALL: OnceLock<Vec<Arc<Image>>> = OnceLock::new();
+    let at = PICTURES.iter().position(|(n, _)| *n == name)?;
+    let all = ALL.get_or_init(|| PICTURES.iter().map(|(_, bytes)| Arc::new(Image::from_bytes(ImageFormat::WEBP, bytes.to_vec()))).collect());
+    all.get(at).cloned()
 }
 
 fn open_notes(version: String) {
@@ -275,7 +335,7 @@ fn open_notes(version: String) {
 
 /// The page of the tab (`scroll`: the tab's scroll handle).
 pub fn render(p: &Palette, cx: &App, scroll: &ScrollHandle) -> AnyElement {
-    let turkish = crate::i18n::is_tr();
+    let lang = crate::i18n::active().code();
     let current = core_of(&running_version());
     let since = *SINCE.lock().unwrap_or_else(|e| e.into_inner());
     let all = releases();
@@ -290,9 +350,9 @@ pub fn render(p: &Palette, cx: &App, scroll: &ScrollHandle) -> AnyElement {
 
     let mut parts: Vec<AnyElement> = Vec::new();
     if let Some(newest) = shown.first() {
-        parts.push(hero(p, newest, turkish));
+        parts.push(hero(p, newest, lang));
         for (i, card) in newest.cards.iter().enumerate() {
-            parts.push(card_view(p, i, card, turkish));
+            parts.push(card_view(p, i, card, lang));
         }
     }
     let mut column = v_flex().w_full().max_w(px(760.)).px_6().pt_8().pb_10().gap_4();
@@ -302,7 +362,7 @@ pub fn render(p: &Palette, cx: &App, scroll: &ScrollHandle) -> AnyElement {
     if shown.len() > 1 {
         column = column.child(div().pt_4().px_1().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child(t!("Aradaki sürümlerde de")));
         for (i, release) in shown.iter().skip(1).enumerate() {
-            column = column.child(older_release(p, i, release, turkish));
+            column = column.child(older_release(p, i, release, lang));
         }
     }
     if let Some(newest) = shown.first() {
@@ -319,7 +379,7 @@ pub fn render(p: &Palette, cx: &App, scroll: &ScrollHandle) -> AnyElement {
                 .text_color(p.accent)
                 .hover(|s| s.opacity(0.8))
                 .on_click(move |_, _, _| open_notes(version.clone()))
-                .child(Icon::new(L::ExternalLink).size(px(14.)).text_color(p.accent))
+                .child(Icon::new(L::ExternalLink).size(icon::SM).text_color(p.accent))
                 .child(t!("Tüm sürüm notlarını GitHub'da oku")),
         );
     }
@@ -335,12 +395,12 @@ pub fn render(p: &Palette, cx: &App, scroll: &ScrollHandle) -> AnyElement {
                 .track_scroll(scroll)
                 .child(h_flex().w_full().justify_center().child(column)),
         )
-        .child(Scrollbar::vertical(scroll).id("whats-new-scrollbar").mode(ScrollbarMode::Always))
+        .child(Scrollbar::vertical("whats-new-scrollbar", scroll, ScrollbarMode::Always))
         .into_any_element()
 }
 
 /// The top: the version, the title and the subtitle on a wash of the accent colour. The one striking part of the page.
-fn hero(p: &Palette, release: &Release, turkish: bool) -> AnyElement {
+fn hero(p: &Palette, release: &Release, lang: &str) -> AnyElement {
     let (strong, faint) = if p.dark { (0.30, 0.05) } else { (0.22, 0.04) };
     v_flex()
         .w_full()
@@ -355,24 +415,24 @@ fn hero(p: &Palette, release: &Release, turkish: bool) -> AnyElement {
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(Icon::new(L::Sparkles).size(px(16.)).text_color(p.accent))
+                .child(Icon::new(L::Sparkles).size(icon::MD).text_color(p.accent))
                 .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p.accent).child(format!("rustyfiles {}", release.version))),
         )
-        .child(div().text_3xl().font_weight(FontWeight::BOLD).whitespace_normal().child(release.title.shown(turkish).to_string()))
-        .child(div().text_base().text_color(p.text_secondary).whitespace_normal().child(release.subtitle.shown(turkish).to_string()))
+        .child(div().text_3xl().font_weight(FontWeight::BOLD).whitespace_normal().child(release.title.shown(lang).to_string()))
+        .child(div().text_base().text_color(p.text_secondary).whitespace_normal().child(release.subtitle.shown(lang).to_string()))
         .into_any_element()
 }
 
-/// One highlight: its icon on an accent tile, its words, and the button to its setting where it has one.
-fn card_view(p: &Palette, index: usize, card: &Card, turkish: bool) -> AnyElement {
+/// One highlight: its picture where it has one, its icon on an accent tile, its words, and the button to its setting where it has one.
+fn card_view(p: &Palette, index: usize, card: &Card, lang: &str) -> AnyElement {
     let place = card.action.as_deref().and_then(action_place).filter(|pl| pl.sub.is_none_or(crate::settings_nav::on_this_system));
     let icon = icon_named(&card.icon).unwrap_or(L::Sparkles);
     let words = v_flex()
         .flex_1()
         .min_w_0()
         .gap_1()
-        .child(div().text_base().font_weight(FontWeight::SEMIBOLD).whitespace_normal().child(card.title.shown(turkish).to_string()))
-        .child(div().text_sm().text_color(p.text_secondary).whitespace_normal().child(card.text.shown(turkish).to_string()))
+        .child(div().text_base().font_weight(FontWeight::SEMIBOLD).whitespace_normal().child(card.title.shown(lang).to_string()))
+        .child(div().text_sm().text_color(p.text_secondary).whitespace_normal().child(card.text.shown(lang).to_string()))
         .when_some(place, |d, place| {
             d.child(h_flex().pt_2().child(crate::settings_view::button(("whats-new-open", index), p, t!("Bu ayarı aç"), move |_, cx| {
                 // (deferred: this click runs inside the window's update, which Settings' own window update cannot nest in)
@@ -382,16 +442,19 @@ fn card_view(p: &Palette, index: usize, card: &Card, turkish: bool) -> AnyElemen
                 });
             })))
         });
-    h_flex()
+    let picture = card.picture.as_deref().and_then(picture_named).map(|picture| {
+        // (the box has the picture's shape before it is decoded, so the page does not jump when it comes)
+        div()
+            .w_full()
+            .aspect_ratio(PICTURE_W as f32 / PICTURE_H as f32)
+            .child(img(picture).size_full().object_fit(ObjectFit::Cover).rounded_t(theme::RADIUS))
+    });
+    let row = h_flex()
         .w_full()
         .gap_4()
         .px_5()
         .py_4()
         .items_start()
-        .rounded(theme::RADIUS)
-        .bg(p.tile_bg)
-        .border_1()
-        .border_color(p.border)
         .child(
             div()
                 .size(px(40.))
@@ -401,27 +464,35 @@ fn card_view(p: &Palette, index: usize, card: &Card, turkish: bool) -> AnyElemen
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(Icon::new(icon).size(px(20.)).text_color(p.accent)),
+                .child(Icon::new(icon).size(icon::XL).text_color(p.accent)),
         )
-        .child(words)
+        .child(words);
+    v_flex()
+        .w_full()
+        .rounded(theme::RADIUS)
+        .bg(p.tile_bg)
+        .border_1()
+        .border_color(p.border)
+        .children(picture)
+        .child(row)
         .into_any_element()
 }
 
 /// A skipped version's page, smaller: its title and a line for each of its cards.
-fn older_release(p: &Palette, index: usize, release: &Release, turkish: bool) -> AnyElement {
+fn older_release(p: &Palette, index: usize, release: &Release, lang: &str) -> AnyElement {
     let rows = release.cards.iter().map(|card| {
         h_flex()
             .gap_3()
             .items_start()
-            .child(div().pt(px(2.)).child(Icon::new(icon_named(&card.icon).unwrap_or(L::Sparkles)).size(px(14.)).text_color(p.accent)))
+            .child(div().pt(px(2.)).child(Icon::new(icon_named(&card.icon).unwrap_or(L::Sparkles)).size(icon::SM).text_color(p.accent)))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .text_sm()
                     .whitespace_normal()
-                    .child(div().font_weight(FontWeight::MEDIUM).child(card.title.shown(turkish).to_string()))
-                    .child(div().text_xs().text_color(p.text_secondary).child(card.text.shown(turkish).to_string())),
+                    .child(div().font_weight(FontWeight::MEDIUM).child(card.title.shown(lang).to_string()))
+                    .child(div().text_xs().text_color(p.text_secondary).child(card.text.shown(lang).to_string())),
             )
     });
     v_flex()
@@ -433,30 +504,33 @@ fn older_release(p: &Palette, index: usize, release: &Release, turkish: bool) ->
         .rounded(theme::RADIUS)
         .border_1()
         .border_color(p.border)
-        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} · {}", release.version, release.title.shown(turkish))))
+        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} · {}", release.version, release.title.shown(lang))))
         .children(rows)
         .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
-    // (not `use super::*`: it would bring in gpui_kit's own `test` attribute, which shadows the standard one and never stops expanding)
-    use super::{FILES, ITEM_MS, NEW_INSTALL_MS, Release, TOTAL_MS, Text, Decision, action_place, core_of, decide, entrance, icon_named, is_existing_install, pages, releases};
+    // Explicit imports keep GPUI's test attribute from shadowing #[test].
+    use super::{BTreeMap, FILES, ITEM_MS, NEW_INSTALL_MS, PICTURES, PICTURE_H, PICTURE_MAX_BYTES, PICTURE_W, Release, TOTAL_MS, Text, Decision, action_place, core_of, decide, entrance, icon_named, is_existing_install, pages, releases};
 
     fn page(version: &str) -> Release {
         Release {
             version: version.into(),
-            title: Text { en: "t".into(), tr: "t".into() },
-            subtitle: Text { en: "s".into(), tr: "s".into() },
+            title: Text { en: "t".into(), tr: "t".into(), others: BTreeMap::new() },
+            subtitle: Text { en: "s".into(), tr: "s".into(), others: BTreeMap::new() },
             cards: Vec::new(),
         }
     }
 
     #[test]
-    fn versions_compare_by_x_y_z_and_ignore_the_pre_release_part() {
-        assert_eq!(core_of("1.3.3"), Some((1, 3, 3)));
-        assert_eq!(core_of("v1.3.3-beta.2"), Some((1, 3, 3)));
-        assert_eq!(core_of("1.3.3+abc"), Some((1, 3, 3)));
+    fn versions_compare_by_x_y_z_then_their_beta_before_the_release() {
+        assert_eq!(core_of("1.3.3"), Some((1, 3, 3, 1, 0)));
+        assert_eq!(core_of("v1.3.3-beta.2"), Some((1, 3, 3, 0, 2)));
+        assert_eq!(core_of("1.3.3+abc"), Some((1, 3, 3, 1, 0)));
+        assert!(core_of("1.3.4-beta.2") < core_of("1.3.4-beta.3"));
+        assert!(core_of("1.3.4-beta.3") < core_of("1.3.4"));
+        assert!(core_of("1.3.4-beta.10") > core_of("1.3.4-beta.9"), "numbers, not text");
         assert_eq!(core_of("1.3"), None);
         assert_eq!(core_of("1.3.3.4"), None);
         assert_eq!(core_of(""), None);
@@ -477,7 +551,7 @@ mod tests {
         let d = decide("1.3.2", "1.3.3", true, true, &all);
         assert!(d.show);
         assert_eq!(d.record.as_deref(), Some("1.3.3"));
-        assert_eq!(d.since, Some((1, 3, 2)));
+        assert_eq!(d.since, Some((1, 3, 2, 1, 0)));
         // the next start has the record: nothing
         assert_eq!(decide("1.3.3", "1.3.3", true, true, &all), Decision { record: None, show: false, since: None });
     }
@@ -495,7 +569,7 @@ mod tests {
     {
         let all = [page("1.3.3")];
         let d = decide("1.3.3", "1.3.4", true, true, &all);
-        assert_eq!(d, Decision { record: Some("1.3.4".into()), show: false, since: Some((1, 3, 3)) });
+        assert_eq!(d, Decision { record: Some("1.3.4".into()), show: false, since: Some((1, 3, 3, 1, 0)) });
     }
     // the_switch_off_records_without_showing
     {
@@ -508,7 +582,7 @@ mod tests {
     {
         let all = [page("1.3.3")];
         assert_eq!(decide("1.3.3", "1.3.2", true, true, &all), Decision { record: None, show: false, since: None });
-        assert_eq!(decide("1.3.3", "1.3.3-beta.1", true, true, &all), Decision { record: None, show: false, since: None });
+        assert_eq!(decide("1.3.3-beta.2", "1.3.3-beta.1", true, true, &all), Decision { record: None, show: false, since: None });
         assert_eq!(decide("1.3.3", "not a version", true, true, &all), Decision { record: None, show: false, since: None });
     }
     // skipped_versions_with_a_page_come_after_the_newest_one
@@ -516,11 +590,30 @@ mod tests {
         let all = [page("1.4.0"), page("1.3.5"), page("1.3.3"), page("1.3.1")];
         let d = decide("1.3.2", "1.4.0", true, true, &all);
         assert!(d.show);
-        let shown: Vec<&str> = pages(&all, (1, 4, 0), d.since).iter().map(|r| r.version.as_str()).collect();
+        let shown: Vec<&str> = pages(&all, (1, 4, 0, 1, 0), d.since).iter().map(|r| r.version.as_str()).collect();
         assert_eq!(shown, ["1.4.0", "1.3.5", "1.3.3"], "1.3.1 was seen already");
-        let alone: Vec<&str> = pages(&all, (1, 4, 0), None).iter().map(|r| r.version.as_str()).collect();
+        let alone: Vec<&str> = pages(&all, (1, 4, 0, 1, 0), None).iter().map(|r| r.version.as_str()).collect();
         assert_eq!(alone, ["1.4.0"]);
     }
+    }
+
+    #[test]
+    fn every_beta_shows_its_own_page() {
+        let all = [page("1.3.4-beta.3"), page("1.3.3")];
+        // the old record ("1.3.4", written by beta.1 and beta.2 before betas had pages) counts as before beta.3
+        let d = decide("1.3.4", "1.3.4-beta.3", true, true, &all);
+        assert!(d.show);
+        assert_eq!(d.record.as_deref(), Some("1.3.4-beta.3"));
+        // the next start: nothing again
+        assert_eq!(decide("1.3.4-beta.3", "1.3.4-beta.3", true, true, &all), Decision { record: None, show: false, since: None });
+        // the next beta without a page records itself and shows nothing; the release after it lists beta.3 only if skipped
+        let d = decide("1.3.4-beta.3", "1.3.4-beta.4", true, true, &all);
+        assert_eq!(d, Decision { record: Some("1.3.4-beta.4".into()), show: false, since: Some((1, 3, 4, 0, 3)) });
+        let from_beta2 = decide("1.3.4-beta.2", "1.3.4-beta.3", true, true, &all);
+        assert!(from_beta2.show);
+        let all2 = [page("1.3.4"), page("1.3.4-beta.3")];
+        let shown: Vec<&str> = pages(&all2, (1, 3, 4, 1, 0), Some((1, 3, 4, 0, 2))).iter().map(|r| r.version.as_str()).collect();
+        assert_eq!(shown, ["1.3.4", "1.3.4-beta.3"], "a beta page skipped on the way is listed under the release's");
     }
 
     #[test]
@@ -563,8 +656,44 @@ mod tests {
                 if let Some(a) = &c.action {
                     assert!(action_place(a).is_some(), "{}: card '{name}': unknown action '{a}'", r.version);
                 }
+                if let Some(picture) = &c.picture {
+                    assert!(PICTURES.iter().any(|(n, _)| n == picture), "{}: card '{name}': unknown picture '{picture}'", r.version);
+                }
             }
         }
+    }
+
+    /// A language beside English and Turkish is optional, but a page that has it has it everywhere.
+    #[test]
+    fn another_language_is_a_known_one_and_covers_its_whole_page() {
+        for r in releases() {
+            let texts: Vec<&Text> = [&r.title, &r.subtitle].into_iter().chain(r.cards.iter().flat_map(|c| [&c.title, &c.text])).collect();
+            let codes: std::collections::BTreeSet<&String> = texts.iter().flat_map(|t| t.others.keys()).collect();
+            for code in codes {
+                assert_eq!(crate::i18n::Lang::from_code(code).code(), code.as_str(), "{}: '{code}' is not the code of a file in locales/", r.version);
+                for t in &texts {
+                    assert!(t.others.get(code).is_some_and(|x| !x.trim().is_empty()), "{}: '{}' has no {code} text", r.version, t.en);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_is_shown_in_its_language_and_in_english_without_one() {
+        let text: Text = toml::from_str("en = \"New\"\ntr = \"Yeni\"\nfr-FR = \"Nouveau\"").unwrap();
+        assert_eq!(["en", "tr", "fr-FR", "de-DE", "en-GB"].map(|lang| text.shown(lang)), ["New", "Yeni", "Nouveau", "New", "New"]);
+    }
+
+    #[test]
+    fn every_picture_is_small_has_the_cards_shape_and_is_used() {
+        for (name, bytes) in PICTURES {
+            assert!(bytes.len() <= PICTURE_MAX_BYTES, "{name}: {} KB is too much to put into the program", bytes.len() / 1024);
+            let picture = image::load_from_memory_with_format(bytes, image::ImageFormat::WebP).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!((picture.width(), picture.height()), (PICTURE_W, PICTURE_H), "{name}");
+            assert!(releases().iter().flat_map(|r| &r.cards).any(|c| c.picture.as_deref() == Some(*name)), "{name}: no card shows it");
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("whats_new/pictures");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), PICTURES.len(), "a file in whats_new/pictures/ is not listed in PICTURES");
     }
 
     #[test]

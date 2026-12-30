@@ -168,6 +168,11 @@ fn undo_default_fm(classes: &str, me: &Path) {
     if ours(&open, me) || ours(&explore, me) {
         let _ = default_fm_undo::disable(classes);
     }
+    // "Open in rustyfiles" in Explorer's menu
+    let entry = default_fm_undo::verb_command(classes, &format!(r"Directory\shell\{}", default_fm_undo::MENU_VERB)).unwrap_or_default();
+    if ours(&entry, me) {
+        default_fm_undo::remove_menu_entry(classes);
+    }
 }
 
 /// The Open/Save dialogs, when the registered DLL's sidecar names us (both editions keep their copies in the same folder; the
@@ -241,7 +246,7 @@ fn addons_away(local: &Path) {
     }
     if let Some(roaming) = std::env::var_os("APPDATA").map(PathBuf::from) {
         let programs = roaming.join(r"Microsoft\Windows\Start Menu\Programs");
-        for lnk in ["inalterm.lnk", "HyperTask.lnk"] {
+        for lnk in ["inalterm.lnk", "HyperTask.lnk", "RustyWallpaper.lnk", "Atonacht.lnk"] {
             let _ = std::fs::remove_file(programs.join(lnk));
         }
     }

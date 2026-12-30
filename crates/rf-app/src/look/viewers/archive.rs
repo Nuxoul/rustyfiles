@@ -5,11 +5,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
 use rf_core::format;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::look::viewer::{MoreItem, Prepared, Probe, Viewer};
 use crate::t;
@@ -43,11 +42,12 @@ impl Viewer for ArchiveViewer {
     fn render(&mut self, _window: &mut Window, _cx: &mut App) -> AnyElement {
         self.view.as_ref().map_or_else(|| div().into_any_element(), |v| v.clone().into_any_element())
     }
-    fn more_menu(&self) -> Vec<MoreItem> {
+    fn more_menu(&self, _cx: &App) -> Vec<MoreItem> {
         // DirectLook ayrı süreç: çıkarma rustyfiles'ın işlem merkezinde yapılır, arşiv oraya gönderilir.
         let path = self.path.clone();
         vec![MoreItem {
             label: t!("rustyfiles'ta aç").into(),
+            enabled: true,
             action: Rc::new(move |_, cx: &mut App| {
                 crate::look::LookManager::close(cx);
                 open_in_rustyfiles(path.clone());
@@ -348,10 +348,10 @@ impl Render for ArchiveView {
                                     div()
                                         .w(px(14.))
                                         .flex_shrink_0()
-                                        .when(is_dir, |d| d.child(Icon::new(if open { L::ChevronDown } else { L::ChevronRight }).size(px(12.)))),
+                                        .when(is_dir, |d| d.child(Icon::new(if open { L::ChevronDown } else { L::ChevronRight }).size(icon::XS))),
                                 )
-                                .child(Icon::new(icon).size(px(16.)).text_color(if is_dir { rgb(0xE8B931).into() } else { p.text_secondary }))
-                                .child(div().flex_1().min_w_0().truncate().text_color(p.text).child(crate::rtl::display_text(&name)))
+                                .child(Icon::new(icon).size(icon::MD).text_color(if is_dir { rgb(0xE8B931).into() } else { p.text_secondary }))
+                                .child(crate::rtl::cut_name(div().flex_1().min_w_0().truncate().text_color(p.text), crate::rtl::display_text(&name)))
                                 .child(div().w(px(90.)).flex_shrink_0().text_right().text_color(p.text_secondary).child(if is_dir {
                                     String::new()
                                 } else {
@@ -400,7 +400,7 @@ mod tests {
     }
 
     fn e(path: &str, is_dir: bool, size: u64) -> rf_archive::ArchiveEntry {
-        rf_archive::ArchiveEntry { path: path.into(), size, packed: size / 2, is_dir, modified_ms: 0, encrypted: false }
+        rf_archive::ArchiveEntry { path: path.into(), size, packed: size / 2, is_dir, modified_ms: 0, encrypted: false, is_link: false }
     }
 
     #[test]

@@ -5,8 +5,10 @@
 //! HOW TO START IT
 //! * Win+Shift+S, through the key layer (`shell/keylayer.rs`), only while Explorer is not the shell;
 //! * the "Ekran alıntısı" button of the dock's control centre;
-//! * `rustyfiles.exe --snip`: a process of its own that does only this and ends when it is over ([`run_standalone`]); it does not
-//!   forward to a running rustyfiles and needs neither the dock nor the key layer.
+//! * `rustyfiles.exe --snip`: the running dock, or the running rustyfiles without a dock, is asked for the snip and the new process
+//!   ends at once ([`hand_over`], issue 2810).
+//!   With none running it is a process of its own that does only this and ends when it is over ([`run_standalone`]); it needs neither
+//!   the dock nor the key layer.
 //!
 //! WHAT RUNS WHEN. Nothing exists until a snip is asked for: no thread, no hook, no window, no memory. A snip is: one thread takes the
 //! picture of every monitor (`BitBlt`, tens of milliseconds) and ends; the pictures live inside the textures the overlays draw (once:
@@ -15,7 +17,8 @@
 //!
 //! NOTHING TAKES THE FOREGROUND. Every window here is `WS_EX_NOACTIVATE` and answers a click's activation with `MA_NOACTIVATE` itself
 //! (the toolkit answers `MA_ACTIVATE`): the program the user was in keeps the keyboard, a click does not raise an overlay over its own
-//! toolbar, and there is nothing to give back. So Escape is not read from a focused window. While the overlay is up a hook for that one
+//! toolbar, and there is nothing to give back. (The one exception is a game that holds the pointer: it lets go only when it is not in
+//! front, so there an overlay comes to the front and the game gets it back at the end, `Session::held_by`.) So Escape is not read from a focused window. While the overlay is up a hook for that one
 //! key (`rf_win::snip::escape`) reports it AND swallows it, so the same Escape does not also cancel the dialog or leave the full-screen
 //! video underneath; if the hook cannot be installed the key's state is looked at instead (`place::escape_down`) and the key does reach
 //! the other program. Every other key still goes to the program underneath.
@@ -43,7 +46,7 @@ mod toolbar;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use gpui_kit::*;
+use gpui::*;
 use rf_core::desktop::geom::Rect;
 use rf_win::desktop::monitors::MonitorInfo;
 use rf_win::snip::capture::Captured;
@@ -89,6 +92,9 @@ struct Session {
     _tasks: Vec<Task<()>>,
     /// The hook that takes Escape from the program underneath; it goes off with the session.
     _escape: Option<EscapeGrab>,
+    /// The window in front that held the pointer, a game (Discord 2026-12-28: the area could not be picked, the mouse stayed in the
+    /// middle). An overlay took the front from it; it gets it back when the overlay goes.
+    held_by: Option<isize>,
 }
 
 impl Global for Session {}
@@ -100,11 +106,16 @@ struct NoticeHost {
 
 impl Global for NoticeHost {}
 
+/// Whether anything of a snip is going on in this process: a picture being taken, the overlay, a copy being made, the notice. The main
+/// app asks it when a window closes: in the notification area the overlay's windows are the only ones, and the first of them to
+/// close would take the others and the notice with it as left-overs of the last window (`last_window::settle`).
+pub fn going_on(cx: &App) -> bool {
+    !plan::nothing_left(CAPTURING.load(Ordering::Relaxed), WORKING.load(Ordering::Relaxed), cx.has_global::<Session>(), cx.has_global::<NoticeHost>())
+}
+
 /// A snip is over; a `--snip` process has nothing more to do when nothing of it is left.
 fn ended(cx: &mut App) {
-    if STANDALONE.load(Ordering::Relaxed)
-        && plan::nothing_left(CAPTURING.load(Ordering::Relaxed), WORKING.load(Ordering::Relaxed), cx.has_global::<Session>(), cx.has_global::<NoticeHost>())
-    {
+    if STANDALONE.load(Ordering::Relaxed) && !going_on(cx) {
         cx.quit();
     }
 }
@@ -118,6 +129,21 @@ fn work_begin() {
 fn work_end(cx: &mut App) {
     WORKING.fetch_sub(1, Ordering::Relaxed);
     ended(cx);
+}
+
+/// `--snip` while rustyfiles runs (issue 2810): the running one is asked for the snip over its pipe and this process ends, so a snip
+/// from a hotkey tool comes as fast as from the dock's own button (a new process has the program, its settings and the graphics
+/// devices to load first). False when nobody answers (none runs, or it runs as administrator and this one does not): this process
+/// takes the snip itself, as before. Called before anything else of the start-up.
+pub fn hand_over() -> bool {
+    // (a copy started for a test never hands over)
+    if std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some() {
+        return false;
+    }
+    // the dock first: its own panels stay open while a snip of its own is up, so they can be in the picture (see `active`); then the
+    // main app, which may have no window at all (the notification area)
+    use rf_win::single_instance::{instance_name, send_to};
+    send_to(crate::dock::control::APP, ARG) || send_to(&instance_name(), ARG)
 }
 
 /// `--snip`: the process is only this. Called once the application runs.
@@ -134,13 +160,16 @@ pub fn run_standalone(cx: &mut App) {
     ended(cx);
 }
 
-/// Win+Shift+S as a registered hotkey too, while the keyboard layer takes the Windows-key chords (no Explorer is the shell).
+/// Win+Shift+S as a registered hotkey too, while the keyboard layer takes the Windows-key chords (no Explorer is the shell) or
+/// beside Explorer when desktop cover and hidden taskbar are both running (issue 6350).
 ///
 /// WHY: the layer's hook runs without administrator rights, and Windows does not give such a hook the keys pressed while a program
 /// running as administrator is in front (UIPI). With Explorer the shell that only meant Windows' own snipping tool answered; with no
-/// Explorer nothing did, and Win+Shift+S did nothing over an elevated window. A hotkey registered with Windows is answered whatever
-/// is in front. The two never both fire: when the hook sees the chord it swallows the S, and Windows never matches the hotkey.
-/// Registering waits for the hotkey thread's answer, so it is done off the interface thread.
+/// Explorer nothing did, and Win+Shift+S did nothing over an elevated window. Beside Explorer with desktop cover and hidden taskbar
+/// active, Explorer also leaves Win+Shift+S unregistered. A hotkey registered with Windows is answered whatever is in front; the two
+/// never both fire (when the hook sees the chord it swallows the S, and Windows never matches the hotkey), and if Explorer still owns
+/// the chord Windows refuses the duplicate registration. Registering waits for the hotkey thread's answer, so it is done off the
+/// interface thread.
 pub fn set_backup_hotkey(on: bool, cx: &mut App) {
     static WANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     let want = if on { 2 } else { 1 };
@@ -346,6 +375,8 @@ fn begin(captured: Captured, cx: &mut App) {
         return fail(&format!("{} pictures for {} monitors", sources.len(), monitors.len()), &monitors, cx);
     }
     let infos = rf_win::desktop::monitors::list();
+    // (read before our own windows are there)
+    let held_by = Some(rf_win::snip::place::foreground()).filter(|&w| w != 0 && !rf_win::snip::place::is_ours(w) && rf_win::switcher::pointer_is_held());
     let pointer = rf_win::snip::place::cursor();
     let on = plan::toolbar_monitor(pointer, &monitors);
     let state = cx.new(|_| State { model: Model::new(monitors.clone(), windows), sources: sources.clone() });
@@ -427,12 +458,13 @@ fn begin(captured: Captured, cx: &mut App) {
             }
         }
     });
-    cx.set_global(Session { state, overlays, toolbar, _tasks: vec![esc], _escape: grab });
+    cx.set_global(Session { state, overlays, toolbar, _tasks: vec![esc], _escape: grab, held_by });
 
     // the style, the procedure, the place and the show: from the message loop, the overlays first and the toolbar above them
     let bar_handle = toolbar;
     cx.spawn(async move |cx| {
         let mut shown = 0usize;
+        let first = placed.first().map(|&(hwnd, _)| hwnd);
         for (hwnd, rect) in placed {
             if let Err(e) = rf_win::snip::place::prepare(hwnd) {
                 log::warn!("snip: {e:#}");
@@ -452,6 +484,10 @@ fn begin(captured: Captured, cx: &mut App) {
             });
             return;
         }
+        // (before the toolbar, which then stands above it)
+        if let (Some(_), Some(hwnd)) = (held_by, first) {
+            rf_win::window::bring_to_front_quietly(hwnd);
+        }
         if let (Some(hwnd), Some(h)) = (toolbar_hwnd, bar_handle) {
             rf_win::snip::place::prepare_small(hwnd);
             rf_win::snip::place::place_small(hwnd, bar);
@@ -469,6 +505,10 @@ fn close_session(cx: &mut App) -> Option<Session> {
         return None;
     }
     let s = cx.remove_global::<Session>();
+    // (only while the front is still ours: a program that came up meanwhile keeps it)
+    if let Some(game) = s.held_by.filter(|_| rf_win::snip::place::is_ours(rf_win::snip::place::foreground())) {
+        rf_win::window::bring_to_front_quietly(game);
+    }
     for h in &s.overlays {
         let _ = h.update(cx, |v, window, _| {
             v.release_picture(window);
@@ -492,18 +532,9 @@ pub fn cancel(cx: &mut App) {
     }
 }
 
-/// The typeface the snip's windows write in: the one chosen in Settings (as the file manager's windows do), else the component
-/// theme's. In the Dock's process that theme is the Dock's own (Segoe UI Variable), so the setting is read first (2026-12-15: "the
-/// snip does not have rustyfiles' chosen font").
+/// Even in the dock process a snip uses the chosen family, independent of Start's search field.
 pub(crate) fn ui_font(cx: &App) -> gpui::SharedString {
-    crate::themes::font()
-        .or_else(|| cx.try_global::<Settings>().and_then(|s| s.font.clone()))
-        .map(|f| {
-            // (the built-in Inal Sans is loaded only where it is asked for; this process may not have applied the app's theme)
-            crate::ui_font::prepare(&f, cx);
-            f.into()
-        })
-        .unwrap_or_else(|| gpui_kit::component::theme::Theme::global(cx).font_family.clone())
+    cx.global::<rf_ui::Theme>().font_family.clone()
 }
 
 /// The user took `region` (device px of the virtual screen): the overlay goes away at once and the rest happens on a thread.
@@ -595,14 +626,17 @@ fn close_notice(cx: &mut App) {
 
 /// The Settings page's card for the one setting.
 pub fn settings_cards(p: &crate::theme::Palette, s: &Settings) -> Vec<AnyElement> {
-    use gpui_kit::assets::IconName as L;
+    use rf_ui::IconName as L;
     vec![
-        crate::settings_view::section(p, t!("Ekran alıntısı")),
+        crate::settings_view::section(p, t!("Ekran alıntısı (rustyfiles'ın kendi)")),
+        // (when the key starts it, once for the group, not inside the first card's line: keylayer.rs `combos_wanted` takes
+        // Win+Shift+S only in shell mode, design 2.4, F8)
+        crate::settings_spec::note_line(p, t!("Win+Shift+S onu yalnızca rustyfiles Windows kabuğuyken başlatır; öbür durumda denetim merkezindeki düğmeyi ya da rustyfiles.exe --snip'i kullanın."), false).into_any_element(),
         crate::settings_view::card(
             p,
             L::Scissors,
             t!("Her alıntıyı Resimler içindeki Ekran Görüntüleri klasörüne kaydet"),
-            Some(t!("Kapalıyken alıntı yalnızca panoya kopyalanır; bildirimdeki Kaydet düğmesi onu elle kaydeder. Açıkken her alıntı ayrıca Ekran alıntısı YYYY-AA-GG SSddss.png adıyla kaydedilir. Ekran alıntısı Explorer çalışmıyorken Win+Shift+S ile (Windows tuşu anahtarı açıkken), Dock'un denetim merkezindeki düğmeyle ya da rustyfiles.exe --snip ile başlar.")),
+            Some(t!("Kapalıyken alıntı yalnızca panoya kopyalanır; bildirimdeki Kaydet düğmesi onu elle kaydeder. Açıkken her alıntı ayrıca Ekran alıntısı YYYY-AA-GG SSddss.png adıyla kaydedilir.")),
             crate::settings_view::sw("snip-autosave", p, s.snip_autosave, |s, v| s.snip_autosave = v),
         ),
         crate::settings_view::card(

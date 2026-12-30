@@ -86,6 +86,8 @@ const CLOSE_RETRY_INTERVAL: Duration = Duration::from_millis(120);
 const CLOSE_MAX_WAIT: Duration = Duration::from_millis(3000);
 /// Cooldown after closing a taken-over window/tab so late teardown WinEvents cannot double-trigger it.
 const RECENT_TAKEOVER_COOLDOWN: Duration = Duration::from_millis(600);
+/// Home must survive both the Win11 startup grace and consecutive probes before takeover.
+const HOME_CONFIRM_LOOKS: u8 = 4;
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -166,6 +168,7 @@ struct PendingWindow {
     shown_at: Option<Instant>,
     folder_seen_at: Option<Instant>,
     non_fs_seen_at: Option<Instant>,
+    home_hits: u8,
     last_caught: Option<Caught>,
     /// True if the last non-FS/pending probe was a transient startup page (Win11 Home / This PC / Pending).
     last_probe_transient: bool,
@@ -265,6 +268,7 @@ fn decide_pending(
     folder_seen_elapsed: Option<Duration>,
     non_fs_elapsed: Option<Duration>,
     last_caught: Option<&Caught>,
+    home_hits: u8,
 ) -> PendingDecision {
     match probe {
         ExplorerProbe::FileSystem(c) if c.selected.is_some() => PendingDecision::TakeOver(c),
@@ -276,8 +280,14 @@ fn decide_pending(
             }
         }
         ExplorerProbe::NonFileSystem(parsing) => {
+            if home_hits >= HOME_CONFIRM_LOOKS && non_fs_elapsed.is_some_and(|d| d >= TRANSIENT_NON_FS_GRACE) {
+                return PendingDecision::TakeOver(Caught { folder: PathBuf::from("::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}"), selected: None });
+            }
             if elapsed_total >= GIVE_UP {
                 return last_caught.cloned().map_or(PendingDecision::Restore, PendingDecision::TakeOver);
+            }
+            if home_hits > 0 {
+                return PendingDecision::KeepWaiting;
             }
             let grace = if is_transient_non_fs(parsing.as_deref()) { TRANSIENT_NON_FS_GRACE } else { VIRTUAL_NON_FS_GRACE };
             if non_fs_elapsed.is_some_and(|d| d >= grace) {
@@ -638,6 +648,7 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_
                         p.shown_at = Some(now);
                         p.first_seen = now;
                         p.non_fs_seen_at = None;
+                        p.home_hits = 0;
                     }
                 }
                 true
@@ -674,6 +685,7 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_
                 shown_at: showing_now.then_some(now),
                 folder_seen_at: None,
                 non_fs_seen_at: None,
+                home_hits: 0,
                 last_caught: None,
                 last_probe_transient: true,
                 suppress,
@@ -745,6 +757,7 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_
                     shown_at: Some(now),
                     folder_seen_at: None,
                     non_fs_seen_at: None,
+                    home_hits: 0,
                     last_caught: None,
                     last_probe_transient: true,
                     suppress,
@@ -759,6 +772,7 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_
                     shown_at: Some(now),
                     folder_seen_at: None,
                     non_fs_seen_at: None,
+                    home_hits: 0,
                     last_caught: None,
                     last_probe_transient: true,
                     suppress: None,
@@ -972,6 +986,17 @@ fn tick_all() {
             PendingTarget::Window(cab) => crate::look::target::explorer_probe_window(cab, p.tab_hint),
             PendingTarget::Tab { tab, .. } => crate::look::target::explorer_probe_tab(tab),
         };
+        // Only a shown frame can be a Home launch. Leave preloaded frames and Ctrl+T tabs alone.
+        if p.shown_at.is_some() && matches!(p.target, PendingTarget::Window(_))
+            && matches!(&probe, ExplorerProbe::NonFileSystem(Some(s)) if crate::look::target::is_explorer_home_parsing(s))
+        {
+            if p.home_hits == 0 {
+                p.non_fs_seen_at = Some(Instant::now());
+            }
+            p.home_hits = p.home_hits.saturating_add(1);
+        } else {
+            p.home_hits = 0;
+        }
         match &probe {
             ExplorerProbe::FileSystem(c) => {
                 p.non_fs_seen_at = None;
@@ -998,6 +1023,7 @@ fn tick_all() {
             p.folder_seen_at.map(|t| t.elapsed()),
             p.non_fs_seen_at.map(|t| t.elapsed()),
             p.last_caught.as_ref(),
+            p.home_hits,
         );
         match decision {
             PendingDecision::KeepWaiting => {
@@ -1155,7 +1181,7 @@ mod tests {
 
         // Selection ready -> instant takeover.
         assert_eq!(
-            decide_pending(ExplorerProbe::FileSystem(with_sel.clone()), Duration::from_millis(30), None, None, None),
+            decide_pending(ExplorerProbe::FileSystem(with_sel.clone()), Duration::from_millis(30), None, None, None, 0),
             PendingDecision::TakeOver(with_sel.clone())
         );
 
@@ -1166,7 +1192,7 @@ mod tests {
                 Duration::from_millis(60),
                 Some(Duration::from_millis(50)),
                 None,
-                Some(&folder_only)
+                Some(&folder_only), 0
             ),
             PendingDecision::KeepWaiting
         );
@@ -1178,7 +1204,7 @@ mod tests {
                 Duration::from_millis(250),
                 Some(SELECT_GRACE),
                 None,
-                Some(&folder_only)
+                Some(&folder_only), 0
             ),
             PendingDecision::TakeOver(folder_only.clone())
         );
@@ -1190,18 +1216,18 @@ mod tests {
                 Duration::from_millis(80),
                 None,
                 Some(Duration::from_millis(50)),
-                None
+                None, HOME_CONFIRM_LOOKS
             ),
             PendingDecision::KeepWaiting
         );
-        // If it genuinely stays on Win11 Home past TRANSIENT_NON_FS_GRACE -> restore cleanly.
+        // A Home page in a preloaded frame or a new tab is not a confirmed Home launch.
         assert_eq!(
             decide_pending(
                 ExplorerProbe::NonFileSystem(home),
-                Duration::from_millis(700),
+                TRANSIENT_NON_FS_GRACE,
                 None,
                 Some(TRANSIENT_NON_FS_GRACE),
-                None
+                None, 0
             ),
             PendingDecision::Restore
         );
@@ -1213,7 +1239,7 @@ mod tests {
                 Duration::from_millis(60),
                 None,
                 Some(Duration::from_millis(40)),
-                None
+                None, 0
             ),
             PendingDecision::KeepWaiting
         );
@@ -1223,23 +1249,23 @@ mod tests {
                 Duration::from_millis(220),
                 None,
                 Some(VIRTUAL_NON_FS_GRACE),
-                None
+                None, 0
             ),
             PendingDecision::Restore
         );
 
         // Still pending before GIVE_UP -> keep waiting; at GIVE_UP -> restore so no window is ever stuck invisible.
         assert_eq!(
-            decide_pending(ExplorerProbe::Pending, Duration::from_millis(300), None, None, None),
+            decide_pending(ExplorerProbe::Pending, Duration::from_millis(300), None, None, None, 0),
             PendingDecision::KeepWaiting
         );
         assert_eq!(
-            decide_pending(ExplorerProbe::Pending, GIVE_UP, None, None, None),
+            decide_pending(ExplorerProbe::Pending, GIVE_UP, None, None, None, 0),
             PendingDecision::Restore
         );
         // At GIVE_UP with a previously captured folder -> take over rather than abandoning it.
         assert_eq!(
-            decide_pending(ExplorerProbe::Pending, GIVE_UP, None, None, Some(&folder_only)),
+            decide_pending(ExplorerProbe::Pending, GIVE_UP, None, None, Some(&folder_only), 0),
             PendingDecision::TakeOver(folder_only)
         );
     }
@@ -1267,5 +1293,16 @@ mod tests {
         assert_ne!(next & WS_EX_LAYERED.0 as isize, 0);
         assert_ne!(next & WS_EX_TOOLWINDOW.0 as isize, 0);
         assert_eq!(next & WS_EX_APPWINDOW.0 as isize, 0);
+    }
+
+    #[test]
+    fn home_requires_consecutive_looks_before_takeover() {
+        let home = "::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}";
+        let decision = |hits| decide_pending(ExplorerProbe::NonFileSystem(Some(home.into())), TRANSIENT_NON_FS_GRACE,
+            None, Some(TRANSIENT_NON_FS_GRACE), None, hits);
+        for hits in 1..HOME_CONFIRM_LOOKS {
+            assert_eq!(decision(hits), PendingDecision::KeepWaiting);
+        }
+        assert_eq!(decision(HOME_CONFIRM_LOOKS), PendingDecision::TakeOver(Caught { folder: home.into(), selected: None }));
     }
 }

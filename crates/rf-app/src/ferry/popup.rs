@@ -7,16 +7,17 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::*;
+use rf_ui::input::{InputEvent, InputState};
+use rf_ui::look::Popup;
+use rf_ui::selection::{SelectableText, Selection};
+use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex, tokens::icon, v_flex};
 
 use super::{
     ActiveReceive, ArrivalNotice, Ferry, PopupCard, Question, TextNotice, answer, cancel_receive, collect_popup_cards,
     dismiss_all_notices, dismiss_arrival, dismiss_text_message, open_arrival, progress_percent, send_text_message, texts,
 };
+use crate::fluent_menu::{Item, Menu, MenuIcon};
 use crate::settings::{BackdropPref, Settings};
 use crate::t;
 use crate::theme::{self, Palette};
@@ -63,6 +64,7 @@ fn open_window(cx: &mut App) {
         area.origin.x + area.size.width - px(WINDOW_W + 16.),
         area.origin.y + area.size.height - px(WINDOW_INITIAL_H + 16.),
     );
+    let surface = theme::popup(cx, glassy(cx), false);
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size(px(WINDOW_W), px(WINDOW_INITIAL_H))))),
         display_id: Some(display.id()),
@@ -73,25 +75,8 @@ fn open_window(cx: &mut App) {
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
-        window_background: match cx.global::<Settings>().menu_material.for_panel(
-            glassy(cx),
-            false,
-            crate::settings::materials_available(),
-            crate::settings::glass_available(),
-        ) {
-            Some((_, bg, _)) => bg,
-            None => crate::theme::popup_material(glassy(cx)),
-        },
+        window_background: surface.background(false),
         ..Default::default()
-    };
-    let glass = match cx.global::<Settings>().menu_material.for_panel(
-        glassy(cx),
-        false,
-        crate::settings::materials_available(),
-        crate::settings::glass_available(),
-    ) {
-        Some((liquid, _, _)) => liquid,
-        None => glassy(cx),
     };
     // (the window opens through a task, a tick later: a second ask in between must not make a second window)
     static OPENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -99,8 +84,9 @@ fn open_window(cx: &mut App) {
         return;
     }
     let opened = cx.open_window(opts, move |window, cx| {
-        crate::theme::style_popup(window, cx, Palette::for_window(window).dark, false);
-        cx.new(|cx| FerryHudView::new(glass, window, cx))
+        let dark = Palette::for_window(window).dark;
+        let hwnd = theme::style_popup(window, cx, dark, false);
+        cx.new(|cx| FerryHudView::new(surface, hwnd, dark, cx))
     });
     cx.spawn(async move |cx| {
         let result = opened.await;
@@ -144,10 +130,9 @@ struct InlineReply {
 }
 
 pub(super) struct FerryHudView {
+    surface: Popup,
     glass: Option<crate::glass_watch::PopupGlass>,
     _glass_watch: Option<Task<()>>,
-    /// Per-message read-only selectable Textarea states so the user can freely drag-select and copy any text.
-    text_states: HashMap<u64, Entity<TextareaState>>,
     /// Message ids recently copied (shows checkmark feedback briefly).
     copied_until: HashMap<u64, Instant>,
     /// Message ids recently replied to (shows "Sent" confirmation briefly).
@@ -158,28 +143,18 @@ pub(super) struct FerryHudView {
 }
 
 impl FerryHudView {
-    fn new(glassy: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let glass = glassy.then(|| crate::glass_watch::PopupGlass::start_panel(crate::look::window::hwnd_of(window), Palette::for_window(window).dark));
+    fn new(surface: Popup, hwnd: isize, dark: bool, cx: &mut Context<Self>) -> Self {
+        let glass = surface.glass().then(|| crate::glass_watch::PopupGlass::start_panel(hwnd, dark));
         let watch = glass.is_some().then(|| crate::glass_watch::watch(cx, |this: &mut Self| this.glass.as_mut()));
         Self {
+            surface,
             glass,
             _glass_watch: watch,
-            text_states: HashMap::new(),
             copied_until: HashMap::new(),
             replied_until: HashMap::new(),
             reply: None,
             scroll: ScrollHandle::new(),
         }
-    }
-
-    fn ensure_text_state(&mut self, msg: &TextNotice, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextareaState> {
-        if let Some(st) = self.text_states.get(&msg.id) {
-            return st.clone();
-        }
-        let text = msg.text.clone();
-        let st = cx.new(|cx| TextareaState::new(window, cx).default_value(text).soft_wrap(true).auto_grow(1, 6));
-        self.text_states.insert(msg.id, st.clone());
-        st
     }
 
     fn prune_states(&mut self, cards: &[PopupCard], cx: &mut Context<Self>) {
@@ -190,7 +165,6 @@ impl FerryHudView {
                 _ => None,
             })
             .collect();
-        self.text_states.retain(|id, _| live_texts.contains(id));
         let now = Instant::now();
         self.copied_until.retain(|id, t| live_texts.contains(id) && *t > now);
         self.replied_until.retain(|id, t| live_texts.contains(id) && *t > now);
@@ -308,20 +282,6 @@ impl Render for FerryHudView {
         }
         self.prune_states(&cards, cx);
 
-        let opaque = cx
-            .global::<Settings>()
-            .menu_material
-            .for_panel(false, false, crate::settings::materials_available(), crate::settings::glass_available())
-            .is_some_and(|(_, _, o)| o);
-        let fill = if opaque {
-            Some(p.card_bg)
-        } else {
-            self.glass
-                .as_ref()
-                .map(|g| crate::glass_watch::panel_fill(p.dark, g.fallback()))
-                .or_else(|| crate::theme::popup_fill(&p))
-        };
-
         let dismissible_count = cards
             .iter()
             .filter(|c| matches!(c, PopupCard::Arrived(_) | PopupCard::Text(_)))
@@ -341,7 +301,7 @@ impl Render for FerryHudView {
                     .py_1()
                     .gap_2()
                     .items_center()
-                    .child(Icon::new(L::Send).size(px(14.)).text_color(p.accent))
+                    .child(Icon::new(L::Send).size(icon::SM).text_color(p.accent))
                     .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child(format!("Ferry · {}", cards.len())))
                     .children((dismissible_count > 0).then(|| {
                         div()
@@ -364,7 +324,7 @@ impl Render for FerryHudView {
             let elem = match card {
                 PopupCard::Question(q) => render_question_card(&p, q, idx),
                 PopupCard::Receiving(rx) => render_receiving_card(&p, rx, idx),
-                PopupCard::Text(msg) => self.render_text_card(&p, msg, window, cx),
+                PopupCard::Text(msg) => self.render_text_card(&p, msg, cx),
                 PopupCard::Arrived(arr) => render_arrival_card(&p, arr),
             };
             stack = stack.child(elem);
@@ -380,7 +340,7 @@ impl Render for FerryHudView {
         div()
             .id("ferry-hud-root")
             .size_full()
-            .when_some(fill, |d, f| d.bg(f))
+            .bg(p.popup_fill(self.surface, self.glass.as_ref()))
             .text_color(p.text)
             .on_hover(|hovered, _, cx| {
                 if cx.has_global::<Ferry>() {
@@ -392,6 +352,7 @@ impl Render for FerryHudView {
                     this.close_reply(cx);
                 }
             }))
+            .child(Selection::for_window(window, cx))
             .child(
                 div()
                     .id("ferry-hud-scroll")
@@ -437,10 +398,9 @@ impl Render for FerryHudView {
 }
 
 impl FerryHudView {
-    fn render_text_card(&mut self, p: &Palette, msg: TextNotice, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let state = self.ensure_text_state(&msg, window, cx);
+    fn render_text_card(&mut self, p: &Palette, msg: TextNotice, cx: &mut Context<Self>) -> AnyElement {
         let msg_id = msg.id;
-        let full_text = msg.text.clone();
+        let full_text = SharedString::from(msg.text.clone());
         let copied = self.copied_until.get(&msg_id).is_some_and(|t| *t > Instant::now());
         let replied = self.replied_until.get(&msg_id).is_some_and(|t| *t > Instant::now());
         let reply_open = self.reply.as_ref().is_some_and(|r| r.msg_id == msg_id);
@@ -454,7 +414,7 @@ impl FerryHudView {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(Icon::new(L::MessageSquare).size(px(15.)).text_color(p.accent))
+                    .child(Icon::new(L::MessageSquare).size(icon::MD).text_color(p.accent))
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(msg.from_name.clone()))
                     .child(div().text_xs().text_color(p.text_secondary).child(msg.time_label.clone()))
                     .child(close_x(("ferry-msg-x", msg_id as usize), p, move |_, cx| dismiss_text_message(msg_id, cx))),
@@ -475,13 +435,22 @@ impl FerryHudView {
                     .on_mouse_down(MouseButton::Left, move |_, window, _| {
                         activate_quietly(window);
                     })
-                    .child(
-                        crate::text_menu::textarea(&state)
-                            .readonly(true)
-                            .appearance(false)
-                            .bordered(false)
-                            .text_sm(),
-                    ),
+                    .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                        let items = vec![
+                            Item::action(t!("Kopyala"), MenuIcon::Lucide(L::Copy), |window, cx| {
+                                Selection::for_window(window, cx).copy(cx);
+                            }).hint("Ctrl+C"),
+                            Item::action(t!("Tümünü seç"), MenuIcon::None, move |window, cx| {
+                                Selection::for_window(window, cx).select_document(("ferry-msg-body", msg_id as usize).into(), window);
+                            }).hint("Ctrl+A"),
+                        ];
+                        crate::fluent_menu::show(Menu { quick: Vec::new(), items }, ev.position, window, cx);
+                    })
+                    .text_sm()
+                    .whitespace_normal()
+                    .max_h(px(128.))
+                    .overflow_y_scroll()
+                    .child(SelectableText::new("message", full_text.clone())),
             )
             .when_some(reply_state, |d, (input, err)| {
                 d.child(
@@ -519,7 +488,7 @@ impl FerryHudView {
                             h_flex()
                                 .gap_1()
                                 .items_center()
-                                .child(Icon::new(L::Check).size(px(13.)).text_color(ok_color))
+                                .child(Icon::new(L::Check).size(icon::SM).text_color(ok_color))
                                 .child(div().text_xs().text_color(ok_color).child(t!("Gönderildi"))),
                         )
                     })
@@ -532,12 +501,12 @@ impl FerryHudView {
                                 p,
                                 if copied { L::Check } else { L::Copy },
                                 if copied { t!("Kopyalandı") } else { t!("Kopyala") },
-                                cx.listener(move |this, _, _, cx| this.copy_text(msg_id, full_text.clone(), cx)),
+                                cx.listener(move |this, _, _, cx| this.copy_text(msg_id, full_text.to_string(), cx)),
                             ))
                             .child(small_action(
                                 ("ferry-msg-reply", msg_id as usize),
                                 p,
-                                L::CornerUpLeft,
+                                L::Undo2,
                                 if reply_open { t!("İptal") } else { t!("Yanıtla") },
                                 cx.listener(move |this, _, window, cx| this.toggle_reply(&msg_for_reply, window, cx)),
                             )),
@@ -569,8 +538,8 @@ fn close_x(id: impl Into<ElementId>, p: &Palette, on_click: impl Fn(&mut Window,
         .rounded(theme::RADIUS_SM)
         .cursor_pointer()
         .hover(|s| s.bg(p.hover))
-        .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Kapat")).build(w, cx))
-        .child(Icon::new(L::X).size(px(14.)).text_color(p.text_secondary))
+        .tooltip(|_, cx| rf_ui::tooltip::label(t!("Kapat"), cx))
+        .child(Icon::new(L::X).size(icon::SM).text_color(p.text_secondary))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
@@ -587,7 +556,7 @@ fn render_question_card(p: &Palette, q: Question, idx: usize) -> AnyElement {
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(Icon::new(L::Send).size(px(15.)).text_color(p.accent))
+                .child(Icon::new(L::Send).size(icon::MD).text_color(p.accent))
                 .child(div().text_xs().text_color(p.text_secondary).child("Ferry"))
                 .child(close_x(("ferry-q-x", idx), p, move |_, cx| answer(&qx, false, cx))),
         )
@@ -613,8 +582,8 @@ fn render_receiving_card(p: &Palette, rx: ActiveReceive, idx: usize) -> AnyEleme
         format!(
             "{} · {} / {} ({}%)",
             rx.summary,
-            rf_core::format::size(rx.done.min(rx.total)),
-            rf_core::format::size(rx.total),
+            crate::rtl::size_after_name(&rf_core::format::size(rx.done.min(rx.total))),
+            crate::rtl::size_after_name(&rf_core::format::size(rx.total)),
             pct.unwrap_or(0)
         )
     } else {
@@ -626,7 +595,7 @@ fn render_receiving_card(p: &Palette, rx: ActiveReceive, idx: usize) -> AnyEleme
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(Icon::new(L::Download).size(px(15.)).text_color(p.accent))
+                .child(Icon::new(L::Download).size(icon::MD).text_color(p.accent))
                 .child(div().text_xs().text_color(p.text_secondary).child("Ferry"))
                 .child(close_x(("ferry-rx-x", idx), p, move |_, cx| cancel_receive(transfer, cx))),
         )
@@ -668,7 +637,7 @@ fn render_arrival_card(p: &Palette, arr: ArrivalNotice) -> AnyElement {
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(Icon::new(L::CircleCheck).size(px(15.)).text_color(ok_color))
+                .child(Icon::new(L::CircleCheck).size(icon::MD).text_color(ok_color))
                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).whitespace_normal().child(title))
                 .child(close_x(("ferry-arr-x", id as usize), p, move |_, cx| dismiss_arrival(id, cx))),
         )
@@ -759,7 +728,7 @@ fn small_action(
         .text_color(p.text)
         .cursor_pointer()
         .hover(|s| s.bg(p.hover))
-        .child(Icon::new(icon_name).size(px(13.)).text_color(p.text_secondary))
+        .child(Icon::new(icon_name).size(icon::SM).text_color(p.text_secondary))
         .child(label.to_string())
         .on_click(run)
         .into_any_element()

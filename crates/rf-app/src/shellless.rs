@@ -71,12 +71,18 @@ pub fn op_failure_text(err: &anyhow::Error) -> String {
     }
     // our own engine did its part first: the sentence says how much is left and that the rest was done (never "nothing was changed")
     if let Some(p) = err.downcast_ref::<PartlyDone>() {
-        let n = p.left.unwrap_or(0).to_string();
+        let n = p.left.unwrap_or(0);
         return match p.op {
-            Op::Copy => crate::t!("{n} öğe kopyalanamadı: bunun için Windows kabuğu (Explorer) gerekiyor ve kabuk çalışmıyor. Geri kalan her şey yapıldı.").replace("{n}", &n),
-            Op::Move => crate::t!("{n} öğe taşınamadı: bunun için Windows kabuğu (Explorer) gerekiyor ve kabuk çalışmıyor. Geri kalan her şey yapıldı.").replace("{n}", &n),
+            Op::Copy => crate::organizer::plural(n, crate::t!("1 öğe kopyalanamadı: bunun için Windows kabuğu (Explorer) gerekiyor ve kabuk çalışmıyor. Geri kalan her şey yapıldı."), crate::t!("{n} öğe kopyalanamadı: bunun için Windows kabuğu (Explorer) gerekiyor ve kabuk çalışmıyor. Geri kalan her şey yapıldı.")),
+            Op::Move => crate::organizer::plural(n, crate::t!("1 öğe taşınamadı: bunun için Windows kabuğu (Explorer) gerekiyor ve kabuk çalışmıyor. Geri kalan her şey yapıldı."), crate::t!("{n} öğe taşınamadı: bunun için Windows kabuğu (Explorer) gerekiyor ve kabuk çalışmıyor. Geri kalan her şey yapıldı.")),
             _ => crate::t!("Bazı öğeler silinemedi (kilitli, salt okunur ya da izin yok); geri kalanı silindi. Ayrıntıyı gösterecek Windows kabuğu (Explorer) çalışmıyor.").to_string(),
         };
+    }
+    if let Some(a) = err.downcast_ref::<rf_win::fastcopy::SourceAway>() {
+        return crate::t!("{path} yerinde olmadığı için devam edilemedi. Sürücüyü takın ya da klasörü geri getirip yeniden deneyin. O zamana kadar hedefteki dosyalar eksik olabilir.").replace("{path}", &a.at.display().to_string());
+    }
+    if let Some(g) = err.downcast_ref::<rf_win::fastcopy::ItemsGone>() {
+        return items_gone_text(g);
     }
     if let Some(s) = err.downcast_ref::<rf_win::fileops::HeldSkipped>() {
         return held_skipped_text(s);
@@ -86,10 +92,35 @@ pub fn op_failure_text(err: &anyhow::Error) -> String {
         let name = n.folder.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| n.folder.display().to_string());
         return crate::t!("{name} kendi içine ya da kendi alt klasörüne kopyalanamaz ya da taşınamaz. Hiçbir şey değiştirilmedi.").replace("{name}", &name);
     }
+    if err.is::<rf_win::protected::Blocked>() {
+        return crate::t!("Windows'un fidye yazılımı koruması (Denetimli klasör erişimi) rustyfiles'ın bu klasörü değiştirmesini engelledi. İzin vermek için: Windows Güvenliği > Virüs ve tehdit koruması > Fidye yazılımı korumasını yönet > Denetimli klasör erişimi üzerinden bir uygulamaya izin ver.").to_string();
+    }
     if let Some(s) = err.downcast_ref::<EngineStalled>() {
         return crate::t!("Windows'un dosya motoru {n} saniyede başlamadı; Explorer kapanmış ya da takılmış olabilir. İşlem yine de bitebilir: Windows'un kendi penceresine bakın.").replace("{n}", &s.waited.as_secs().to_string());
     }
     format!("{err:#}")
+}
+
+/// What a carried-on copy or move left out because it had been removed from the source, and which files at the destination the cut
+/// may have left incomplete.
+fn items_gone_text(g: &rf_win::fastcopy::ItemsGone) -> String {
+    let names = |list: &[std::path::PathBuf]| {
+        let mut text = list.iter().take(5).map(|p| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())).collect::<Vec<_>>().join(", ");
+        if list.len() > 5 {
+            text.push_str(&format!(" (+{})", list.len() - 5));
+        }
+        text
+    };
+    let t = match g.kind {
+        rf_win::fileops::Transfer::Copy => crate::t!("Kaynakta artık olmadığı için kopyalanmadı: {names}. Geri kalan her şey kopyalandı."),
+        rf_win::fileops::Transfer::Move => crate::t!("Kaynakta artık olmadığı için taşınmadı: {names}. Geri kalan her şey taşındı."),
+    };
+    let mut text = t.replace("{names}", &names(&g.items));
+    if !g.maybe_cut.is_empty() {
+        text.push(' ');
+        text.push_str(&crate::t!("Hedefte şunları denetleyin, eksik olabilirler: {names}.").replace("{names}", &names(&g.maybe_cut)));
+    }
+    text
 }
 
 /// The card's sentence after "Skip" in the "in use" window: what was left, and that the rest was done.
@@ -131,6 +162,18 @@ mod tests {
         assert_eq!(op_failure_text(&two), crate::t!("{n} öğe başka bir programda açık olduğu için atlandı; geri kalanı taşındı.").replace("{n}", "2"));
     }
 
+    /// A carried-on copy names the drive that is away, and the items that were removed from the source.
+    #[test]
+    fn a_resumed_copy_names_what_is_missing() {
+        use rf_win::fastcopy::{ItemsGone, SourceAway};
+        let away: anyhow::Error = SourceAway { at: "E:\\".into() }.into();
+        assert!(op_failure_text(&away).starts_with("E:\\ "));
+        let items = (1..=7).map(|n| std::path::PathBuf::from(format!("E:\\DCIM\\{n}.jpg"))).collect();
+        let gone: anyhow::Error = ItemsGone { kind: rf_win::fileops::Transfer::Copy, items, maybe_cut: vec!["D:\\Photos\\cut.jpg".into()] }.into();
+        let text = op_failure_text(&gone);
+        assert!(text.contains("1.jpg, 2.jpg, 3.jpg, 4.jpg, 5.jpg (+2)") && text.contains("cut.jpg") && !text.contains("{names}"), "{text}");
+    }
+
     #[test]
     fn the_trials_error_with_no_shell_is_a_missing_shell_and_not_a_moved_app() {
         let text = "Sınıf kaydedilmemiş. (0x80040154); directly: activation: Sınıf kaydedilmemiş. (0x80040154)";
@@ -166,8 +209,13 @@ mod tests {
         let text = op_failure_text(&p);
         assert!(text.contains('3') && !text.contains("{n}") && text.contains("Geri kalan"), "{text}");
         assert!(!text.contains("Hiçbir şey değiştirilmedi"), "{text}");
+        let one: anyhow::Error = PartlyDone { op: Op::Move, left: Some(1) }.into();
+        assert_eq!(op_failure_text(&one), crate::t!("1 öğe taşınamadı: bunun için Windows kabuğu (Explorer) gerekiyor ve kabuk çalışmıyor. Geri kalan her şey yapıldı."));
         let d: anyhow::Error = PartlyDone { op: Op::PermanentDelete, left: None }.into();
         assert!(op_failure_text(&d).contains("geri kalanı silindi"));
+        // issue 5494: Windows' own words for it were "cannot find the file specified"
+        let b: anyhow::Error = rf_win::protected::Blocked.into();
+        assert_ne!(op_failure_text(&b), format!("{b:#}"));
         // anything else is its own text
         assert_eq!(op_failure_text(&anyhow::anyhow!("disk full")), "disk full");
     }

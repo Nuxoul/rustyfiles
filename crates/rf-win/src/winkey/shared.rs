@@ -24,6 +24,17 @@ pub const STALE_AFTER_MS: u64 = 1_000;
 /// the arrows and Enter by itself.
 pub const CLIP_LEASE_MS: u64 = 1_000;
 
+/// The shortcut permission and the visible tab are independent. History alone
+/// can open a panel where the user explicitly selects Emoji.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelMode {
+    Search,
+    Browse,
+    Clipboard,
+}
+
+const DEADLINE: u64 = (1 << 46) - 1;
+
 /// Milliseconds since the layer's clock started. Real, or set by hand in tests.
 pub struct Clock {
     epoch: Instant,
@@ -94,6 +105,10 @@ pub struct Shared {
     /// Win+E alone is ours, beside Explorer too: rustyfiles is the default file manager, and Windows' newer Win+E starts Explorer
     /// directly without asking the registry (issue 44). The Windows key itself is left to Windows.
     win_e_on: AtomicBool,
+    emoji_on: AtomicBool,
+    history_on: AtomicBool,
+    panel_failures: AtomicU8,
+    delivery_failed: AtomicBool,
     /// Win+1 .. Win+9 are ours: the dock runs and stands in for Windows' taskbar, beside Explorer too (issue 91).
     digits_on: AtomicBool,
     /// Win+S and Win+Q are ours: they open the dock's search instead of Windows' (a setting, off unless asked for).
@@ -101,14 +116,19 @@ pub struct Shared {
     /// Win+A (bit 0) and Win+N (bit 1) are ours: they open the dock's control centre and notifications instead of Windows' Quick
     /// Settings and notification panel, which Explorer answers beside the dock.
     panels_on: AtomicU8,
-    /// The clipboard panel is open and its keys (arrows, Enter, Esc, Delete) are ours until this clock reading, plus one (0: closed).
-    /// Written by the interface thread only: the open and every beat refresh it, so a stalled interface lets go of the keys by itself.
+    /// The low 48 bits hold the panel deadline in ms (zero when closed). The high 16 bits
+    /// distinguish an emoji session from the clipboard list, whose lease the heartbeat renews.
     clip_until: AtomicU64,
     /// Ctrl+Shift+Esc is ours: it opens the HyperTask add-on instead of Windows' Task Manager (a setting, off unless asked for).
     task_manager_on: AtomicBool,
+    /// The volume keys are ours beside Explorer, so that its volume pop-up does not come up (a setting, off unless asked for).
+    volume_on: AtomicBool,
     /// Alt+` (the key above Tab) is left to the program in front: it does not open the switcher (a setting, off unless asked for;
     /// issue 4712). An open switcher still steps with it.
     grave_left: AtomicBool,
+    /// Win+Shift+S / Win+V are left to other programs (see [`Shared::snip_left`], [`Shared::win_v_left`]).
+    snip_left: AtomicBool,
+    win_v_left: AtomicBool,
     log_only: AtomicBool,
     fullscreen: AtomicBool,
     /// A remote-desktop client is in front (issue 4182): Alt+Tab and the Windows key are the remote computer's.
@@ -123,6 +143,10 @@ pub struct Shared {
     believed: AtomicU8,
     /// Set when the interface closes a held chord after seeing Alt up on the keyboard: the callback clears its held Alt flags on its next event.
     forget_alt: AtomicBool,
+    /// Set when the heartbeat sees both Windows keys up while the layer believed one remained down (released in an out-of-reach
+    /// window, on the secure desktop, or in an upstream hook): the callback clears its held Win state on its next event without
+    /// reinstalling and reordering the hook chain.
+    forget_win: AtomicBool,
     /// The chord is open as a HELD one (the layer believes Alt is down and a switcher is up): written by the callback after each
     /// event, read at the beats, which compare it with the keyboard's own state of Alt.
     chord_held: AtomicBool,
@@ -144,11 +168,18 @@ impl Shared {
             alt_on: AtomicBool::new(false),
             combos_on: AtomicBool::new(false),
             win_e_on: AtomicBool::new(false),
+            emoji_on: AtomicBool::new(false),
+            history_on: AtomicBool::new(false),
+            panel_failures: AtomicU8::new(0),
+            delivery_failed: AtomicBool::new(false),
             digits_on: AtomicBool::new(false),
             search_on: AtomicBool::new(false),
             panels_on: AtomicU8::new(0),
             task_manager_on: AtomicBool::new(false),
+            volume_on: AtomicBool::new(false),
             grave_left: AtomicBool::new(false),
+            snip_left: AtomicBool::new(false),
+            win_v_left: AtomicBool::new(false),
             clip_until: AtomicU64::new(0),
             log_only: AtomicBool::new(log_only),
             fullscreen: AtomicBool::new(false),
@@ -158,6 +189,7 @@ impl Shared {
             open_seq: AtomicU32::new(0),
             believed: AtomicU8::new(0),
             forget_alt: AtomicBool::new(false),
+            forget_win: AtomicBool::new(false),
             chord_held: AtomicBool::new(false),
             mask_failed: AtomicU32::new(0),
             hook_events: AtomicU64::new(0),
@@ -196,7 +228,9 @@ impl Shared {
         self.fullscreen.store(fullscreen, Ordering::Relaxed);
         self.heartbeat.store(self.clock.now_ms().saturating_add(1), Ordering::Release);
         // (the panel's keys are leased from beat to beat: written by the interface thread only, like the open and the close)
-        if self.clip_until.load(Ordering::Relaxed) != 0 {
+        // Emoji renews only from its visible window guard. An expired session stays expired.
+        let route = self.clip_until.load(Ordering::Relaxed);
+        if route != 0 && route >> 48 == 0 {
             self.set_clip_open(true, self.clock.now_ms().saturating_add(CLIP_LEASE_MS));
         }
     }
@@ -222,6 +256,13 @@ impl Shared {
         self.chord_closed(((n & 0xFFFF) as u16).max(1));
     }
 
+    /// Clears a stale believed-down Windows key from the heartbeat side without reinstalling the hook (the callback clears its
+    /// internal Windows-key state on its next event).
+    pub fn release_stale_win(&self) {
+        self.believed.fetch_and(!1, Ordering::Relaxed);
+        self.forget_win.store(true, Ordering::Release);
+    }
+
     /// Whether the chord is open as a held one, as the callback last left it.
     pub fn chord_held(&self) -> bool {
         self.chord_held.load(Ordering::Relaxed)
@@ -242,6 +283,16 @@ impl Shared {
     /// The dispatcher's side of the queue.
     pub fn pop(&self) -> Option<Posted> {
         self.queue.pop()
+    }
+
+    /// A slow third-party hook can stall SendInput. For panel chords the
+    /// dispatcher sends the mask at key-down, before forwarding the opening.
+    pub(super) fn dispatch(&self, sender: &dyn super::mask::MaskSender) -> Option<Posted> {
+        let (post, mask) = self.queue.pop_with_mask()?;
+        if mask && !sender.send() {
+            self.note_mask_failed();
+        }
+        Some(post)
     }
 
     pub fn take_lost(&self) -> bool {
@@ -303,6 +354,15 @@ impl Shared {
         self.task_manager_on.store(on, Ordering::Relaxed);
     }
 
+    pub fn volume_on(&self) -> bool {
+        self.volume_on.load(Ordering::Relaxed)
+    }
+
+    /// The volume keys are to be taken ([`Shared::volume_on`]).
+    pub fn set_volume(&self, on: bool) {
+        self.volume_on.store(on, Ordering::Relaxed);
+    }
+
     pub fn grave_left(&self) -> bool {
         self.grave_left.load(Ordering::Relaxed)
     }
@@ -310,6 +370,23 @@ impl Shared {
     /// Alt+` is to be left to the program in front ([`Shared::grave_left`]).
     pub fn set_grave_left(&self, on: bool) {
         self.grave_left.store(on, Ordering::Relaxed);
+    }
+
+    /// With the chords ours (no Explorer): Win+Shift+S passes to a screenshot program all the same (issue 4296).
+    pub fn snip_left(&self) -> bool {
+        self.snip_left.load(Ordering::Relaxed)
+    }
+
+    /// The same for Win+V and a clipboard manager (issue 4296). Our own clipboard history has a switch of its own, and takes Win+V
+    /// while that is on.
+    pub fn win_v_left(&self) -> bool {
+        self.win_v_left.load(Ordering::Relaxed)
+    }
+
+    /// Which of the two chords are left to other programs ([`Shared::snip_left`], [`Shared::win_v_left`]).
+    pub fn set_chords_left(&self, snip: bool, win_v: bool) {
+        self.snip_left.store(snip, Ordering::Relaxed);
+        self.win_v_left.store(win_v, Ordering::Relaxed);
     }
 
     /// Win+A and Win+N are to be taken ([`Shared::panel_on`]).
@@ -325,7 +402,91 @@ impl Shared {
     /// Whether the clipboard panel's keys are ours now: it is open and its deadline has not passed.
     pub fn clip_open(&self) -> bool {
         let until = self.clip_until.load(Ordering::Acquire);
-        until != 0 && self.clock.now_ms().saturating_add(1) < until
+        until != 0 && until >> 48 == 0 && self.clock.now_ms().saturating_add(1) < until
+    }
+
+    pub fn set_emoji(&self, on: bool) {
+        self.emoji_on.store(on, Ordering::Release);
+    }
+
+    pub fn emoji_on(&self) -> bool {
+        self.emoji_on.load(Ordering::Acquire) && !self.delivery_failed.load(Ordering::Relaxed)
+    }
+
+    pub fn set_history(&self, ready: bool) {
+        self.history_on.store(ready, Ordering::Release);
+    }
+
+    pub fn history_on(&self) -> bool {
+        self.history_on.load(Ordering::Acquire) && !self.delivery_failed.load(Ordering::Relaxed)
+    }
+
+    pub fn delivery_available(&self) -> bool {
+        !self.delivery_failed.load(Ordering::Acquire)
+    }
+
+    /// If even Windows' fallback failed, leave this shortcut to Explorer for the rest of this hook.
+    pub fn panel_failed(&self, view: crate::shellhost::input_panel::View) {
+        self.panel_failures.fetch_or(1 << view as u8, Ordering::Release);
+    }
+
+    pub fn panel_available(&self, view: crate::shellhost::input_panel::View) -> bool {
+        self.panel_failures.load(Ordering::Acquire) & (1 << view as u8) == 0
+    }
+
+    pub(super) fn delivery_failed(&self) {
+        self.delivery_failed.store(true, Ordering::Release);
+    }
+
+    pub fn set_emoji_session(&self, session: u16) {
+        self.set_panel_session(session, PanelMode::Search);
+    }
+
+    pub fn set_panel_session(&self, session: u16, mode: PanelMode) {
+        let tag = (u64::from(session) << 48) | ((mode as u64) << 46);
+        let until = self.clock.now_ms().saturating_add(CLIP_LEASE_MS);
+        self.clip_until.store(if session == 0 { 0 } else { tag | until }, Ordering::Release);
+    }
+
+    pub fn renew_emoji(&self, session: u16) -> bool {
+        self.change_route(session, session, None)
+    }
+
+    /// A dropped post or IME mode key can revoke capture even during a tab click.
+    pub fn switch_panel(&self, session: u16, next: u16, mode: PanelMode) -> bool {
+        self.change_route(session, next, Some(mode))
+    }
+
+    fn change_route(&self, session: u16, next: u16, mode: Option<PanelMode>) -> bool {
+        let route = self.clip_until.load(Ordering::Acquire);
+        let now = self.clock.now_ms();
+        let tag = mode.map_or(route & !DEADLINE, |m| (u64::from(next) << 48) | ((m as u64) << 46));
+        session != 0 && next != 0 && route >> 48 == u64::from(session) && now < (route & DEADLINE)
+            && self.clip_until.compare_exchange(route, tag | now.saturating_add(CLIP_LEASE_MS), Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    pub(super) fn revoke_emoji(&self, session: u16) {
+        let _ = self.clip_until.fetch_update(Ordering::AcqRel, Ordering::Acquire, |route| {
+            (session != 0 && route >> 48 == u64::from(session)).then_some(0)
+        });
+    }
+
+    pub fn emoji_session(&self) -> u16 {
+        self.panel_route().0
+    }
+
+    pub(super) fn panel_route(&self) -> (u16, PanelMode) {
+        let route = self.clip_until.load(Ordering::Acquire);
+        let session = (route >> 48) as u16;
+        if session == 0 || self.delivery_failed.load(Ordering::Relaxed) || self.clock.now_ms() >= (route & DEADLINE) {
+            return (0, PanelMode::Browse);
+        }
+        let mode = match (route >> 46) & 3 {
+            0 => PanelMode::Search,
+            2 => PanelMode::Clipboard,
+            _ => PanelMode::Browse,
+        };
+        (session, mode)
     }
 
     /// True when the whole layer must pass every key: the heartbeat is stale or was never made (the interface's thread is not
@@ -358,10 +519,25 @@ impl Shared {
 
     /// Posts to the interface and wakes the dispatcher. Never blocks, never allocates.
     pub fn post(&self, p: Posted) {
-        self.queue.push(p);
+        self.try_post(p);
+    }
+
+    pub fn try_post(&self, p: Posted) -> bool {
+        self.try_post_with_mask(p, false)
+    }
+
+    pub(super) fn try_post_with_mask(&self, p: Posted, mask: bool) -> bool {
+        if self.delivery_failed.load(Ordering::Acquire) {
+            return false;
+        }
+        let queued = self.queue.push_with_mask(p, mask && !self.log_only());
+        if !queued && let Posted::EmojiKey { session, .. } = p {
+            self.revoke_emoji(session);
+        }
         if let Some(t) = self.waker.get() {
             t.unpark();
         }
+        queued
     }
 
     /// The next opening's number (never 0).
@@ -381,6 +557,10 @@ impl Shared {
 
     pub fn take_forget_alt(&self) -> bool {
         self.forget_alt.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn take_forget_win(&self) -> bool {
+        self.forget_win.swap(false, Ordering::AcqRel)
     }
 
     pub fn set_chord_held(&self, held: bool) {

@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
-use gpui_kit::assets::IconName as L;
-use gpui_kit::*;
+use gpui::*;
+use rf_ui::IconName as L;
 use rf_nearby::{Config, LinkKind, MessageResult, Nearby, NearbyListener, NetStatus, Offer, Peer, SpeedResult, TextMessage, TransferResult, Visibility};
 
 use crate::fluent_menu::{Item, MenuIcon};
@@ -742,7 +742,7 @@ pub(super) fn texts(q: &Question) -> (String, Vec<String>, Option<String>, &'sta
                 1 => o.names[0].clone(),
                 n => format!("{} {} {}", o.names[0], t!("ve"), crate::i18n::items(n - 1)),
             };
-            let mut lines = vec![format!("{} · {}", what, rf_core::format::size(o.total_bytes))];
+            let mut lines = vec![format!("{} · {}", what, crate::rtl::size_after_name(&rf_core::format::size(o.total_bytes)))];
             if !o.trusted {
                 lines.push(t!("Eşleşmemiş cihaz: adı doğrulanamaz").to_string());
             }

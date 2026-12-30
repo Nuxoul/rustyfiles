@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui_kit::assets::IconName as L;
+use rf_ui::IconName as L;
 
 use super::tools::{find_ffmpeg, find_magick, find_soffice};
 

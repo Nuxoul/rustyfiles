@@ -212,6 +212,7 @@ pub(crate) fn read_link(path: &Path) -> Option<LinkFacts> {
         let mut fd = WIN32_FIND_DATAW::default();
         let _ = link.GetPath(&mut buf, &mut fd, 0);
         let target = PathBuf::from(crate::wide::from_wide(&buf));
+        let target = super::msilink::program_behind(path, &target).unwrap_or(target);
         buf.fill(0);
         let _ = link.GetArguments(&mut buf);
         let args = crate::wide::from_wide(&buf);
@@ -477,6 +478,16 @@ pub struct PinReport {
     pub app: Option<PinnedApp>,
 }
 
+impl PinReport {
+    /// A shortcut of the pin folder that could not be read at all. A Store app's pin whose package is gone has no facts either, but it
+    /// was read: Windows' list names it and the package is not installed (`Dead::TargetGone`). Counting it as unreadable made the dock
+    /// refuse every pin for good on a PC whose only taskbar pin was such an app (Discord, 1.3.4-beta.3: "Pin to the dock does nothing",
+    /// the log saying "unreadable shortcuts: 1 ... TaskbarUnavailable" on every try).
+    pub fn unreadable(&self) -> bool {
+        self.facts.is_none() && self.fate == Fate::Dead(Dead::NoTarget)
+    }
+}
+
 fn pinned_from_link(path: &Path, name: &str, f: &LinkFacts, fate: &Fate) -> PinnedApp {
     let aumid = f.aumid.as_deref().map(str::to_lowercase);
     let packaged_id = f.aumid.as_deref().filter(|id| looks_packaged(id) && f.target.as_os_str().is_empty());
@@ -487,7 +498,9 @@ fn pinned_from_link(path: &Path, name: &str, f: &LinkFacts, fate: &Fate) -> Pinn
     };
     // an icon of its own: another file, or another icon of the same program than its first (a file the shortcut names that does
     // not exist is not one: the program's own icon is the best left)
-    let icon_there = !f.icon_file.is_empty() && Path::new(&f.icon_file).exists();
+    // (nor is one on another computer looked for: `folder_custom::icon_on_another_computer`)
+    let icon_file = Path::new(&f.icon_file);
+    let icon_there = !f.icon_file.is_empty() && !crate::folder_custom::icon_on_another_computer(icon_file, None) && icon_file.exists();
     let own_icon = icon_there && (f.icon_index != 0 || !f.icon_file.eq_ignore_ascii_case(&f.target.to_string_lossy()));
     let icon = if let Some(id) = packaged_id {
         IconSource::Packaged(id.to_string())
@@ -507,10 +520,64 @@ fn pinned_from_link(path: &Path, name: &str, f: &LinkFacts, fate: &Fate) -> Pinn
     PinnedApp { name: name.to_string(), aumid, exe, launch, icon }
 }
 
-/// What the dock makes of a shortcut of the Start menu that an app is dragged onto the dock with (`startdrag::dock_pin_of`): the same
-/// reading a taskbar pin gets, without the fate rules (the app was listed a moment ago, so its program is there). `None` when the
-/// shortcut cannot be read or names neither a program nor a package. Blocks (COM): the shell thread.
+/// Parses the `[InternetShortcut]` section of a `.url` file. Returns `(url, LinkFacts)` when a non-empty `URL` is present.
+fn parse_url_shortcut(text: &str) -> Option<(String, LinkFacts)> {
+    let mut in_section = false;
+    let mut url: Option<String> = None;
+    let mut icon_file = String::new();
+    let mut icon_index = 0i32;
+    for raw in text.lines() {
+        let line = raw.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = line[1..line.len() - 1].trim().eq_ignore_ascii_case("InternetShortcut");
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let key = k.trim();
+        let val = v.trim();
+        if key.eq_ignore_ascii_case("URL") {
+            if !val.is_empty() {
+                url = Some(val.to_string());
+            }
+        } else if key.eq_ignore_ascii_case("IconFile") {
+            icon_file = expand_vars(val, |n| std::env::var(n).ok());
+        } else if key.eq_ignore_ascii_case("IconIndex")
+            && let Ok(idx) = val.parse::<i32>()
+        {
+            icon_index = idx;
+        }
+    }
+    let url = url?;
+    let facts = LinkFacts {
+        target: PathBuf::new(),
+        aumid: Some(format!("rustyfiles:url:{}", url.to_lowercase())),
+        args: String::new(),
+        icon_file,
+        icon_index,
+    };
+    Some((url, facts))
+}
+
+pub(crate) fn read_url_shortcut(path: &Path) -> Option<(String, LinkFacts)> {
+    let bytes = std::fs::read(path).ok()?;
+    // (Windows writes a .url without a mark in the ANSI code page: read as UTF-8, a letter like "ü" in the path of the icon was lost)
+    parse_url_shortcut(&crate::localized::decode_with_codepage(&bytes, crate::encoding::legacy_ansi_codepage()))
+}
+
+/// What the dock makes of a shortcut (`.lnk` or `.url`) that an app is dragged or pinned onto the dock with (`startdrag::dock_pin_of` or
+/// desktop pinning): the same reading a taskbar pin gets, without the fate rules (the app was listed a moment ago, so its program is
+/// there). `None` when the shortcut cannot be read or names neither a program, package, nor URL. Blocks (COM for `.lnk`): the shell thread.
 pub fn pinned_from_shortcut(path: &Path, name: &str) -> Option<PinnedApp> {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("url")) {
+        let (_, facts) = read_url_shortcut(path)?;
+        return Some(pinned_from_link(path, name, &facts, &Fate::Alive));
+    }
     let facts = read_link(path)?;
     if facts.target.as_os_str().is_empty() && facts.aumid.is_none() {
         return None;
@@ -748,6 +815,14 @@ mod tests {
         LinkFacts { target: PathBuf::from(target), ..Default::default() }
     }
 
+    #[test]
+    fn a_removed_store_apps_pin_is_not_an_unreadable_shortcut() {
+        let report = |file: &str, facts: Option<LinkFacts>, fate: Fate| PinReport { file: file.into(), facts, fate, app: None };
+        assert!(report("Broken.lnk", None, Fate::Dead(Dead::NoTarget)).unreadable(), "a shortcut that could not be read");
+        assert!(!report("Gone.App_8wekyb3d8bbwe!App", None, Fate::Dead(Dead::TargetGone)).unreadable(), "a Store app that was removed was read: it is gone");
+        assert!(!report("Old.lnk", Some(facts(r"C:\Gone\old.exe")), Fate::Dead(Dead::TargetGone)).unreadable(), "a shortcut to a removed program was read");
+    }
+
     const PS26: &str = r"C:\Program Files\Adobe\Adobe Photoshop 2026\Photoshop.exe";
     const PS27: &str = r"C:\Program Files\Adobe\Adobe Photoshop 2027\Photoshop.exe";
     const AI26: &str = r"C:\Program Files\Adobe\Adobe Illustrator 2026\Support Files\Contents\Windows\Illustrator.exe";
@@ -833,6 +908,19 @@ mod tests {
     }
 
     #[test]
+    fn an_icon_file_on_another_computer_is_not_looked_for() {
+        // `\\.\C:\...` is there on this disk and is refused by the same rule as a share, so the test needs no network
+        let target = r"C:\Windows\System32\notepad.exe";
+        for (icon, taken) in [(r"C:\Windows\System32\shell32.dll", true), (r"\\.\C:\Windows\System32\shell32.dll", false)] {
+            assert!(Path::new(icon).exists(), "{icon}");
+            let f = LinkFacts { target: PathBuf::from(target), icon_file: icon.into(), icon_index: 3, ..Default::default() };
+            let p = pinned_from_link(Path::new(r"C:\pins\n.lnk"), "N", &f, &Fate::Alive);
+            let own = IconSource::Resource { file: PathBuf::from(icon), index: 3 };
+            assert_eq!(p.icon, if taken { own } else { IconSource::File(PathBuf::from(target)) });
+        }
+    }
+
+    #[test]
     fn a_shortcut_without_a_target_lives_by_its_app_id() {
         let packaged = LinkFacts { aumid: Some("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".into()), ..Default::default() };
         assert_eq!(fate_of(&packaged, &FakeDisk::default()), Fate::Alive);
@@ -851,6 +939,34 @@ mod tests {
         let f = LinkFacts { target: PathBuf::from(PS27), ..Default::default() };
         let p = pinned_from_link(Path::new(r"C:\pins\p.lnk"), "P", &f, &Fate::Alive);
         assert_eq!(p.launch, Launch::Link(PathBuf::from(r"C:\pins\p.lnk")));
+    }
+
+    #[test]
+    fn url_shortcut_is_parsed_with_identity_and_icon() {
+        let raw = "\u{feff}[Other]\r\nURL=https://ignored.example\r\n[InternetShortcut]\r\nURL=steam://rungameid/2694490\r\nIconFile=C:\\Steam\\poe2.ico\r\nIconIndex=2\r\n";
+        let (url, facts) = parse_url_shortcut(raw).unwrap();
+        assert_eq!(url, "steam://rungameid/2694490");
+        assert_eq!(facts.aumid.as_deref(), Some("rustyfiles:url:steam://rungameid/2694490"));
+        assert_eq!(facts.icon_file, r"C:\Steam\poe2.ico");
+        assert_eq!(facts.icon_index, 2);
+        assert!(parse_url_shortcut("[InternetShortcut]\r\nIconIndex=0\r\n").is_none());
+        assert!(parse_url_shortcut("[Other]\r\nURL=steam://rungameid/1\r\n").is_none());
+    }
+
+    /// Windows writes a .url without a byte order mark in the user's ANSI code page.
+    #[test]
+    fn a_url_shortcut_in_the_ansi_code_page_keeps_its_icon_path() {
+        let icon: &[u8] = b"C:\\Oyunlar\\\xDEehir\\oyun.ico";
+        let mut raw = b"[InternetShortcut]\r\nURL=steam://rungameid/1\r\nIconFile=".to_vec();
+        raw.extend_from_slice(icon);
+        raw.extend_from_slice(b"\r\nIconIndex=0\r\n");
+        let file = std::env::temp_dir().join(format!("rf-ansi-pin-{}.url", std::process::id()));
+        std::fs::write(&file, raw).unwrap();
+        let read = read_url_shortcut(&file);
+        let _ = std::fs::remove_file(&file);
+        let (_, facts) = read.unwrap();
+        assert_eq!(facts.icon_file, crate::encoding::decode_ini_ansi(icon, crate::encoding::legacy_ansi_codepage()));
+        assert!(!facts.icon_file.contains('\u{FFFD}'), "{}", facts.icon_file);
     }
 
     #[test]

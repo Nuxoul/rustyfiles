@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::*;
+use rf_ui::IconName as L;
+use gpui::*;
 use rf_core::Location;
 
 pub use crate::settings::Favorite;
@@ -201,7 +201,7 @@ impl Workspace {
         }
         let home = div()
             .flex_shrink_0()
-            .on_mouse_down(MouseButton::Right, cx.listener(|this, _: &MouseDownEvent, window, cx| this.home_menu(window, cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, _: &MouseDownEvent, window, cx| this.opus_home_menu(window, cx)))
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
@@ -218,7 +218,7 @@ impl Workspace {
     }
 
     /// Right-click on Home: make the open folder the Home folder, or go back to the Home page.
-    fn home_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn opus_home_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dir = self.active_tab().read(cx).location().path().map(std::path::Path::to_path_buf);
         let set = cx.global::<crate::settings::Settings>().home_folder.is_some();
         let can = dir.is_some();

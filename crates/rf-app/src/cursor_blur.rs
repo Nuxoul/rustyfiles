@@ -35,29 +35,41 @@ pub fn run() -> i32 {
     rf_win::cursor_blur::helper_main()
 }
 
-/// This process is the file manager's first one, which owns the helper while the Dock is off (set in `main` before the settings load).
+/// This process is the file manager's first one, which owns the helper while the Dock is off (set in `main` before the settings load,
+/// or by [`take_over`]).
 pub static MAIN_OWNER: AtomicBool = AtomicBool::new(false);
+
+/// This process has become the file manager's main one (`activate_main_services`): it owns the helper from now on, and starts it if a
+/// switch is on.
+///
+/// WHY (1.3.5): the first rustyfiles process can be another program's Open window. It stays as the file manager, but it did not own
+/// the helper at its start, so the blur and the shaken pointer did nothing until rustyfiles was started again.
+pub fn take_over(s: &Settings) {
+    MAIN_OWNER.store(true, Ordering::Relaxed);
+    sync(s);
+}
 
 /// Whether this process owns the helper, for these settings.
 fn owner(s: &Settings) -> bool {
     if crate::background::DOCK_PROCESS.load(Ordering::Relaxed) {
         // (the shell's own Dock runs with its switch on whatever the file says: dock::parts::hold_on_as_shell)
-        return s.dock_enabled || std::env::var_os(rf_win::shellhost::ready::VAR).is_some();
+        return crate::dock::parts::host_wanted(s) || std::env::var_os(rf_win::shellhost::ready::VAR).is_some();
     }
-    MAIN_OWNER.load(Ordering::Relaxed) && !s.dock_enabled
+    MAIN_OWNER.load(Ordering::Relaxed) && !crate::dock::parts::host_wanted(s)
 }
 
 /// The settings of the helper, from rustyfiles' settings (clamped to what the helper takes).
 pub fn params(s: &Settings) -> Params {
     Params::parse(
         &format!(
-            "opacity={} length={} minspeed={} hide={} blur={} shake={}",
+            "opacity={} length={} minspeed={} hide={} blur={} shake={} shakesize={}",
             s.cursor_blur_opacity,
             s.cursor_blur_length,
             s.cursor_blur_speed,
             u8::from(s.cursor_blur_hide),
             u8::from(s.cursor_blur),
-            u8::from(s.cursor_shake)
+            u8::from(s.cursor_shake),
+            s.cursor_shake_size
         ),
         Params::default(),
     )
@@ -230,6 +242,17 @@ mod tests {
     }
 
     #[test]
+    fn a_process_that_becomes_the_main_one_owns_the_helper() {
+        // (both switches are off by default, so no helper starts here)
+        let s = Settings::default();
+        assert!(!s.cursor_blur && !s.cursor_shake);
+        MAIN_OWNER.store(false, Ordering::Relaxed);
+        take_over(&s);
+        let owns = MAIN_OWNER.swap(false, Ordering::Relaxed);
+        assert!(owns, "An Open window's process that stays as the file manager runs the pointer effects");
+    }
+
+    #[test]
     fn settings_become_the_helpers_line() {
         let mut s = Settings::default();
         assert!(!s.cursor_blur, "off by default");
@@ -237,9 +260,11 @@ mod tests {
         s.cursor_blur_opacity = 250;
         s.cursor_blur_length = 120;
         s.cursor_blur_speed = 40;
-        assert_eq!(params(&s).line(), "opacity=100 length=120 minspeed=40 hide=1 hidespeed=30 blur=0 shake=0");
+        assert_eq!(params(&s).line(), "opacity=100 length=120 minspeed=40 hide=1 hidespeed=30 blur=0 shake=0 shakesize=35");
         s.cursor_shake = true;
         assert!(params(&s).shake && !params(&s).blur);
+        s.cursor_shake_size = 80;
+        assert_eq!(params(&s).shake_size, 80);
         s.cursor_blur_hide = false;
         assert!(!params(&s).hide);
     }

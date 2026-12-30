@@ -3,16 +3,18 @@
 //!
 //! F2 on a selection of several items opens the usual rename box on one of them (the item under the cursor, the LEADING one); the
 //! other selected rows show the names they are getting, live. Every edit in the box (a character typed or deleted, a paste, a
-//! selection replaced) is made in the other names too, from their start or from their end (`rf_core::rename::apply_edit` says how it
-//! chooses), so Home, Delete takes the first character off all of them and typing at the end adds to all of them. A right click in
-//! the box inserts, at the cursor, a number (each item its place in the view, from the top), today's date, or the item's own date of
-//! creation or change. Enter (or a click elsewhere) applies the names with the bulk rename's swap-safe plan, each one undoable; Escape
-//! leaves them as they were.
+//! selection replaced) is made in the other names too, from their start or from their end (`rf_core::rename::carry_edit` says how it
+//! chooses), so Home, Delete takes the first character off all of them and typing at the end adds to all of them. With "the whole name
+//! is selected" on (off by default) the box opens with the name selected instead, as File Explorer opens it: a typed name replaces the
+//! whole name in every one of them, and they are numbered when they end up the same (`rf_core::rename::number_same_names`). A right
+//! click in the box inserts, at the cursor, a number (each item its place in the view, from the top), today's date, or the item's own
+//! date of creation or change. Enter (or a click elsewhere) applies the names with the bulk rename's swap-safe plan, each one
+//! undoable; Escape leaves them as they were.
 //!
 //! The pure part (the edit, the tokens) is `rf_core::rename`; this file holds the state of one such rename and its wiring.
 
-use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use gpui::*;
 use rf_core::rename::{self, RenameError};
 
 use crate::folder_view::{FolderView, RenameInput};
@@ -27,6 +29,9 @@ pub struct Item {
     pub text: String,
     /// The extension the list hides for it (with its dot), put back when the name is applied.
     pub hidden_ext: Option<String>,
+    /// The extension `text` shows (with its dot; empty for a folder, or when the list hides it): an edit of the names leaves it alone
+    /// (`rename::carry_edit`).
+    shown_ext: String,
 }
 
 /// The rename under way.
@@ -88,31 +93,30 @@ impl FolderView {
             .iter()
             .map(|&ei| {
                 let hidden_ext = self.hidden_extension(ei, cx);
-                let name = self.entry(ei).name.to_string();
+                let current = self.name_on_disk(ei);
                 let text = match &hidden_ext {
-                    Some(ext) => name[..name.len() - ext.len()].to_string(),
-                    None => name,
+                    Some(ext) => current[..current.len() - ext.len()].to_string(),
+                    None => current.clone(),
                 };
-                Item { ei, old: self.entry(ei).name.to_string(), text, hidden_ext }
+                let e = self.entry(ei);
+                let shown_ext = if e.is_dir() || hidden_ext.is_some() { String::new() } else { crate::ops::name_parts(&current, false).1.to_string() };
+                Item { ei, old: e.name.to_string(), text, hidden_ext, shown_ext }
             })
             .collect();
         let lead_text = items.iter().find(|i| i.ei == lead).map(|i| i.text.clone()).unwrap_or_default();
         // the cursor at the end of the name (before a shown extension): a selection replaced would replace different parts of names of
         // different lengths
         let e = self.entry(lead);
-        let at = if e.is_dir() || self.hidden_extension(lead, cx).is_some() { lead_text.len() } else { e.stem_len().min(lead_text.len()) };
+        let current = self.name_on_disk(lead);
+        let stem_len = crate::ops::name_parts(&current, e.is_dir()).0.len();
+        let at = if e.is_dir() || self.hidden_extension(lead, cx).is_some() { lead_text.len() } else { stem_len.min(lead_text.len()) };
         // the leading box holds the name in the isolate the row shows it in (issue 3527)
         let (lead_shown, name_at) = crate::rtl::edit_text(&lead_text);
         let (input, sub) = if self.uses_multiline_rename() {
-            let inp = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .auto_grow(1, crate::folder_view::grid_rename_max_rows())
-                    .submit_on_enter(true)
-                    .default_value(lead_shown.clone())
-            });
+            let max_rows = self.grid_rename_max_rows();
+            let inp = cx.new(|cx| crate::text_menu::rename_area(lead_shown.clone(), max_rows, window, cx));
             let sub = cx.subscribe_in(&inp, window, |this, state, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
-                    crate::folder_view::sanitize_textarea_newlines(state, window, cx);
                     crate::rtl::keep_edit_isolate(state, window, cx);
                     this.multi_sync(cx);
                 }
@@ -138,7 +142,14 @@ impl FolderView {
         };
         input.set_context_menu_enabled(false, cx);
         input.focus(window, cx);
-        input.set_selected_range(name_at + at..name_at + at, cx);
+        // the whole name selected, when the setting says so: a typed name then replaces it in every one of them, and `number_same_names`
+        // numbers them when they end up the same, like File Explorer. Otherwise the cursor at the end of the name (before a shown
+        // extension), the box as issue 435 has it: what is typed is added to all of them
+        if cx.global::<crate::settings::Settings>().rename_several_select_all {
+            input.set_selected_range(name_at..name_at + at, cx);
+        } else {
+            input.set_selected_range(name_at + at..name_at + at, cx);
+        }
         self.set_renaming(Some((lead, input)), Some(sub));
         self.multi = Some(Multi { lead, items, before: lead_text, tokens: false });
         cx.notify();
@@ -147,14 +158,15 @@ impl FolderView {
 
     /// The leading box changed: the same edit is made in the other names.
     fn multi_sync(&mut self, cx: &mut Context<Self>) {
-        let Some(now) = self.renaming.as_ref().map(|(_, i)| crate::rtl::strip_edit_marks(&crate::folder_view::strip_rename_newlines(&i.value(cx)))) else { return };
+        let own = |text: &str| crate::rtl::strip_edit_marks(&crate::folder_view::strip_rename_newlines(text));
+        let Some((now, replaced)) = self.renaming.as_ref().map(|(_, i)| (own(&i.value(cx)), i.replaced(cx).map(|t| own(&t)))) else { return };
         let Some(m) = self.multi.as_mut() else { return };
         if now == m.before {
             return;
         }
-        let edit = rename::edit_between(&m.before, &now);
+        let lead_ext = m.items.iter().find(|i| i.ei == m.lead).map(|i| i.shown_ext.clone()).unwrap_or_default();
         for it in &mut m.items {
-            it.text = if it.ei == m.lead { now.clone() } else { rename::apply_edit(&it.text, &edit) };
+            it.text = if it.ei == m.lead { now.clone() } else { rename::carry_edit(&it.text, &it.shown_ext, &m.before, &now, &lead_ext, replaced.as_deref()) };
         }
         m.before = now;
         cx.notify();
@@ -163,7 +175,7 @@ impl FolderView {
     /// A right click in the leading box: what can be inserted at the cursor.
     pub(crate) fn multi_rename_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::fluent_menu::{Item as MenuItem, Menu, MenuIcon};
-        use gpui_kit::assets::IconName as L;
+        use rf_ui::IconName as L;
         let me = cx.entity().downgrade();
         let row = |label: &'static str, icon: L, token: Token| {
             let me = me.clone();
@@ -211,7 +223,7 @@ impl FolderView {
         let mut problems: Vec<String> = Vec::new();
         for it in &m.items {
             let e = self.entry(it.ei);
-            let old = e.name.to_string();
+            let old = self.name_on_disk(it.ei);
             let shown = m.shown(it.ei, e.modified_ms, e.created_ms).unwrap_or_default();
             let mut text = shown.trim().to_string();
             if fix {
@@ -232,7 +244,15 @@ impl FolderView {
         // one name for all of them: numbered as File Explorer numbers them, "name (1)", "name (2)"... (discussion 1214); a number that
         // another item of the folder (not one of these) already has is skipped
         let news: Vec<String> = pairs.iter().map(|(_, n)| n.clone()).collect();
-        if let Some(numbered) = rename::number_same_names(&news, |n| !olds.contains(&lower(n)) && dir.join(n).exists()) {
+        let style = cx.global::<crate::settings::Settings>().same_name_number;
+        let is_dir = |i: usize| self.entry(m.items[i].ei).is_dir();
+        // The names there are, from the list. On a network drive the disk is not asked beside it: that is a wait for each file, on this
+        // thread (a name that came since the last listing is refused by the rename itself).
+        let listed: std::collections::HashSet<String> =
+            (0..self.entries.len() as u32).filter(|&i| self.parent_of(i).is_some_and(|d| d == dir)).map(|i| lower(&self.entry(i).name)).collect();
+        let ask_disk = !rf_win::localized::is_network(&dir);
+        let taken = |n: &str| !olds.contains(&lower(n)) && (listed.contains(&lower(n)) || (ask_disk && dir.join(n).exists()));
+        if let Some(numbered) = rename::number_same_names(&news, is_dir, |n| style.text(n), |n| taken(n)) {
             problems.clear();
             for ((old, new), n) in pairs.iter_mut().zip(numbered) {
                 *new = n;
@@ -248,7 +268,7 @@ impl FolderView {
             }
             if !seen.insert(lower(new)) {
                 problems.push(format!("{old} → {new}: {}", crate::i18n::td(&RenameError::Duplicate.to_string())));
-            } else if !olds.contains(&lower(new)) && dir.join(new).exists() {
+            } else if taken(new) {
                 problems.push(format!("{old} → {new}: {}", crate::i18n::td(&RenameError::Exists.to_string())));
             }
         }
@@ -274,7 +294,11 @@ impl FolderView {
         self.select_when_listed(names, cx);
         let work = cx.background_spawn(async move { crate::bulk_rename::run_plan(&dir, &pairs) });
         cx.spawn_in(window, async move |_, cx| {
-            let errors = work.await;
+            let (done, errors) = work.await;
+            let _ = cx.update(|_, cx| {
+                crate::tags::renamed(cx, &done);
+                crate::places::pins_follow_batch(cx, &done);
+            });
             if !errors.is_empty() {
                 let _ = cx.update(|window, cx| {
                     crate::prompt::notice(t!("Yeniden adlandır").to_string(), errors.join("\n"), window, cx);
@@ -342,8 +366,8 @@ mod tests {
         let mut m = Multi {
             lead: 0,
             items: vec![
-                Item { ei: 0, old: "a.txt".into(), text: "x".into(), hidden_ext: None },
-                Item { ei: 1, old: "b.txt".into(), text: "y".into(), hidden_ext: None },
+                Item { ei: 0, old: "a.txt".into(), text: "x".into(), hidden_ext: None, shown_ext: ".txt".into() },
+                Item { ei: 1, old: "b.txt".into(), text: "y".into(), hidden_ext: None, shown_ext: ".txt".into() },
             ],
             before: "x".into(),
             tokens: false,

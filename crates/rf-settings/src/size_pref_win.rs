@@ -61,9 +61,9 @@ impl DockSizePref {
         DockSizePref(live::at_position(position))
     }
 
-    /// "%100" or "100%".
-    pub fn percent_text(self, turkish: bool) -> String {
-        live::percent_text(self.0, turkish)
+    /// "%100", "100%" or "100 %", as the interface language writes it.
+    pub fn percent_text(self) -> String {
+        rf_i18n::pct(((u32::from(self.0) + 5) / 10) as f32)
     }
 }
 
@@ -71,6 +71,13 @@ impl DockSizePref {
 /// allowed dock size range. When `same` is true (or `side_size == 0` in a hand-edited file), follows `dock_size`.
 pub fn side_permille(same: bool, side_size: u8, dock_size: DockSizePref) -> u16 {
     if same || side_size == 0 { dock_size.permille() } else { live::clamp(u16::from(side_size) * 10) }
+}
+
+/// The Dock's size on one monitor. A logical size looks bigger on the glass of a large low-density screen than on a laptop's,
+/// so the other monitors may have their own (`dock_other_same` off, `dock_other_size` in percent). The main monitor (`home`)
+/// always has `dock_size`, as has every monitor when `other_size` is 0 in a hand-edited file.
+pub fn monitor_size(dock_size: DockSizePref, other_same: bool, other_size: u8, home: bool) -> DockSizePref {
+    if home || other_same || other_size == 0 { dock_size } else { DockSizePref::from_permille(u16::from(other_size) * 10) }
 }
 
 /// Reserved screen band thickness (device px): at least tall enough for the middle island's band, and also tall enough for
@@ -204,11 +211,16 @@ mod tests {
     }
 
     #[test]
-    fn the_percent_text_follows_the_value_in_both_languages() {
+    fn the_percent_text_follows_the_value_in_the_interface_language() {
         let v = DockSizePref::default();
-        assert_eq!(v.percent_text(true), "%85");
-        assert_eq!(v.percent_text(false), "85%");
-        assert_eq!(DockSizePref::from_permille(1250).percent_text(true), "%125");
+        use rf_i18n::Lang;
+        let french = Lang::from_code("fr-FR");
+        for (lang, text) in [(Lang::Tr, "%85"), (Lang::En, "85%"), (french, "85 %")] {
+            rf_i18n::set(lang);
+            assert_eq!(v.percent_text(), text);
+        }
+        rf_i18n::set(Lang::Tr);
+        assert_eq!(DockSizePref::from_permille(1250).percent_text(), "%125");
     }
 
     #[test]
@@ -222,5 +234,26 @@ mod tests {
         assert!(Settings::default().dock_side_same);
         assert_eq!(Settings::default().dock_side_size, 100);
         assert_eq!(read("dock_side_same = false\ndock_side_size = 125\n").dock_side_size, 125);
+    }
+
+    #[test]
+    fn the_other_monitors_have_their_own_size_only_when_asked() {
+        let dock = DockSizePref::from_permille(850);
+        let size = |same, other, home| super::monitor_size(dock, same, other, home).permille();
+        assert_eq!(size(true, 125, false), 850);
+        assert_eq!(size(false, 125, true), 850, "the main monitor keeps dock_size");
+        assert_eq!(size(false, 125, false), 1250);
+        assert_eq!(size(false, 0, false), 850);
+        assert_eq!(size(false, 10, false), 500);
+        assert_eq!(size(false, 250, false), 1500);
+        // side islands that follow the Dock follow the size of their own monitor; independent ones do not
+        let other = super::monitor_size(dock, false, 70, false);
+        assert_eq!(super::side_permille(true, 125, other), 700);
+        assert_eq!(super::side_permille(false, 125, other), 1250);
+        assert!(Settings::default().dock_other_same);
+        assert_eq!(Settings::default().dock_other_size, 100);
+        let s = read("dock_other_same = false\ndock_other_size = 70\n");
+        assert!(!s.dock_other_same);
+        assert_eq!(s.dock_other_size, 70);
     }
 }

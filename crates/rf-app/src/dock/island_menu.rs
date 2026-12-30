@@ -22,10 +22,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::dock::layout::Rect;
 use rf_win::dock::panel::{self as geo, CloseCause};
 use rf_win::dock::preview as place;
@@ -51,6 +50,10 @@ const METHODS_HEAD_H: f32 = 40.0;
 
 /// How often an open menu looks at the foreground and the mouse (the app menu's rate).
 const WATCH_EVERY: Duration = Duration::from_millis(50);
+
+/// A list the watch put away this short a time before a press was put away by that press (the message of a press can wait for a frame
+/// or two; two presses of a person are further apart).
+const SAME_PRESS: Duration = Duration::from_millis(100);
 
 // ---------------------------------------------------------------- the rows (pure)
 
@@ -114,6 +117,8 @@ pub enum Row {
     /// The dock's quick switches, ticked while on: hide it until the pointer comes, keep the icons where they are (no drag moves
     /// them), the apps' names under their icons.
     AutoHide,
+    /// This screen's dock stays shown while auto-hide is on.
+    ShownHere,
     LockIcons,
     Labels,
     /// How much the icons grow under the pointer: the one chosen is ticked.
@@ -333,6 +338,16 @@ pub fn ime_items(modes: bool, tools: usize, switch: bool) -> Vec<Item> {
 
 // ---------------------------------------------------------------- opening and closing
 
+/// For a folder opened from the menu: the screen of the dock the menu stands on (`open_here`).
+fn here(cx: &App) -> Option<super::open_here::Wish> {
+    super::open_here::wish_place(cx.try_global::<MenuHost>()?.mon?, cx)
+}
+
+/// The settings key of the screen the menu was opened on.
+fn here_key(cx: &App) -> Option<String> {
+    host::screen_key(cx.try_global::<MenuHost>()?.mon?, cx)
+}
+
 /// What a right click asks for.
 pub struct MenuRequest {
     /// The island that was clicked (the menu stands above its glass).
@@ -369,6 +384,9 @@ struct MenuHost {
     been_front: bool,
     mouse_was_down: bool,
     watcher: Option<Task<()>>,
+    /// The open menu is the list the language button opens, and when a click last put that list away.
+    language_list: bool,
+    list_clicked_away: Option<Instant>,
 }
 
 impl Global for MenuHost {}
@@ -387,6 +405,17 @@ pub fn is_open(cx: &App) -> bool {
 /// Whether the menu is open for a right click on the `kind` island.
 pub fn is_open_on(kind: host::Kind, cx: &App) -> bool {
     cx.try_global::<MenuHost>().is_some_and(|h| h.open && h.kind == Some(kind))
+}
+
+/// Whether the language button's list was open on `mon` when the button that is going down now went down. The press on the button is a
+/// click outside the list too, so the watch may have put it away a moment before the press gets here: that counts as open, or the
+/// release would open it again.
+pub fn language_list_pressed(mon: MonId, cx: &App) -> bool {
+    cx.try_global::<MenuHost>().is_some_and(|h| h.mon == Some(mon) && list_pressed(h.open && h.language_list, h.list_clicked_away.map(|t| t.elapsed())))
+}
+
+fn list_pressed(open: bool, clicked_away: Option<Duration>) -> bool {
+    open || clicked_away.is_some_and(|ago| ago < SAME_PRESS)
 }
 
 pub fn window_ids(cx: &App) -> Vec<WindowId> {
@@ -415,11 +444,17 @@ pub fn open(req: MenuRequest, cx: &mut App) {
     .detach();
 }
 
-/// What the menu is placed from: the island's monitor's scale and work area and the island's glass.
+/// What the menu is placed from: the island's monitor's scale and work area and the island's glass coordinate facing the desktop.
 fn basis_of(mon: MonId, kind: host::Kind, cx: &App) -> Option<(f32, Rect, i32)> {
     let (scale, work) = host::monitor_work(cx)?;
-    let glass = host::current_glass_rect_on(mon, kind, cx)?;
-    Some((scale, work, if host::vertical(cx) { glass.left } else { glass.top }))
+    let glass = if kind == host::Kind::Middle { host::popup_glass_rect_on(mon, cx)? } else { host::current_glass_rect_on(mon, kind, cx)? };
+    let coord = match host::dock_edge(cx) {
+        rf_win::dock::layout::DockEdge::Bottom => glass.top,
+        rf_win::dock::layout::DockEdge::Top => glass.bottom,
+        rf_win::dock::layout::DockEdge::Right => glass.left,
+        rf_win::dock::layout::DockEdge::Left => glass.right,
+    };
+    Some((scale, work, coord))
 }
 
 fn on_window_close(cx: &mut App) {
@@ -460,9 +495,19 @@ fn open_now(req: MenuRequest, cx: &mut App) {
         p.basis = Some((scale, work, glass_top));
         p.mon = Some(req.mon);
         p.kind = Some(req.kind);
+        p.language_list = req.spot == Spot::Status(Status::Language) && req.ime.is_some();
+        p.list_clicked_away = None;
         p.serial
     };
+    // (the tip of what was clicked would lie over the menu)
+    super::tray_tip::dismiss(cx);
     let mut items = items(req.spot, req.kind == host::Kind::Right, req.mon.is_home(), &req.offered, req.tray);
+    // (the per-screen choice means something only while auto-hide is on)
+    if cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_autohide)
+        && let Some(at) = items.iter().position(|i| *i == Item::Row(Row::AutoHide))
+    {
+        items.insert(at + 1, Item::Row(Row::ShownHere));
+    }
     if req.spot == Spot::Glass && rf_win::engine_guard::shell_present() {
         items.push(Item::Row(Row::Quit));
     }
@@ -484,14 +529,22 @@ fn open_now(req: MenuRequest, cx: &mut App) {
     let k = if req.kind == host::Kind::Middle { host::size_on(req.mon, cx) } else { host::side_size_on(req.mon, cx) };
     // (a right click on the empty glass of a bottom dock opens the menu at the pointer, as a context menu: placed above the glass as from
     // an icon, it stood the room an icon grows into and the pointer's height in the glass above the click, issue 2069)
-    let at_pointer = (req.spot == Spot::Glass && !host::vertical(cx)).then(geo::cursor).flatten();
+    let at_pointer = (req.spot == Spot::Glass && host::dock_edge(cx) == rf_win::dock::layout::DockEdge::Bottom).then(geo::cursor).flatten();
     let rect = if let Some(c) = at_pointer {
         place::at_pointer(c, (w, h), scale, work)
-    } else if host::vertical(cx) {
-        let y = geo::cursor().map_or(req.anchor_x.round() as i32, |(_, y)| y);
-        place::beside_icon(y, glass_top, (w, h), scale, k, work)
     } else {
-        place::above_icon(req.anchor_x.round() as i32, glass_top, (w, h), scale, k, work)
+        match host::dock_edge(cx) {
+            rf_win::dock::layout::DockEdge::Bottom => place::above_icon(req.anchor_x.round() as i32, glass_top, (w, h), scale, k, work),
+            rf_win::dock::layout::DockEdge::Top => place::below_icon(req.anchor_x.round() as i32, glass_top, (w, h), scale, k, work),
+            rf_win::dock::layout::DockEdge::Right => {
+                let y = geo::cursor().map_or(req.anchor_x.round() as i32, |(_, y)| y);
+                place::beside_icon(y, glass_top, (w, h), scale, k, work)
+            }
+            rf_win::dock::layout::DockEdge::Left => {
+                let y = geo::cursor().map_or(req.anchor_x.round() as i32, |(_, y)| y);
+                place::beside_icon_right(y, glass_top, (w, h), scale, k, work)
+            }
+        }
     };
     host_g(cx).rect = rect;
     cx.spawn(async move |cx| {
@@ -566,12 +619,12 @@ pub fn close(cause: CloseCause, cx: &mut App) {
     {
         let h = cx.global_mut::<MenuHost>();
         h.open = false;
+        h.list_clicked_away = (h.language_list && cause == CloseCause::ClickOutside).then(Instant::now);
         h.serial += 1;
         h.watcher = None;
     }
     let _ = handle.update(cx, |v, _, cx| v.on_close(cx));
     // (the window that had the keyboard is not taken back here: the menu was opened by a click on the dock, which kept it)
-    let _ = cause;
     cx.spawn(async move |cx| {
         if animate {
             cx.background_executor().timer(Duration::from_millis(u64::from(geo::ANIM_MS) + 20)).await;
@@ -622,6 +675,7 @@ impl MenuView {
     }
 
     fn on_open(&mut self, items: Vec<Item>, ime: Option<ImeMenu>, island: Rc<RefCell<IslandGlass>>, cx: &mut Context<Self>) {
+        self.retire_ime(cx);
         self.items = items;
         self.ime = ime;
         self.island = island;
@@ -654,8 +708,17 @@ impl MenuView {
         self.popup = None;
         self._watch = None;
         self.items.clear();
+        self.retire_ime(cx);
         self.hot = None;
         cx.notify();
+    }
+
+    /// Drops any decoded IME menu icons and retires them from GPUI's sprite atlas.
+    fn retire_ime(&mut self, cx: &mut Context<Self>) {
+        if let Some(ime) = self.ime.take() {
+            let images: Vec<std::sync::Arc<RenderImage>> = ime.icons.into_iter().flatten().collect();
+            super::tray_strip::retire(images, cx);
+        }
     }
 
     fn live(&self) -> bool {
@@ -680,7 +743,17 @@ impl MenuView {
         }
         let before = super::control::MenuSettings::of(cx.global::<crate::settings::Settings>());
         match row {
-            Row::TaskManager => super::actions::open_task_manager(),
+            Row::TaskManager => {
+                if crate::settings::other_task_manager() {
+                    // Wait for the menu to give up the foreground before opening another program than Windows' own.
+                    cx.spawn(async move |_, cx| {
+                        cx.background_executor().timer(Duration::from_millis(u64::from(geo::ANIM_MS) + 60)).await;
+                        super::actions::open_task_manager();
+                    }).detach();
+                } else {
+                    super::actions::open_task_manager();
+                }
+            }
             Row::ShowDesktop => {
                 // (after the menu is away: it is in front now, and the windows are counted as they are when it is gone)
                 cx.spawn(async move |_, cx| {
@@ -699,18 +772,31 @@ impl MenuView {
             Row::TrayTwoRows => crate::settings::update(cx, |st| st.dock_tray_two_rows = !st.dock_tray_two_rows),
             Row::TrayAllIcons => crate::settings::update(cx, |st| st.dock_tray_all_icons = !st.dock_tray_all_icons),
             Row::AutoHide => crate::settings::update(cx, |st| st.dock_autohide = !st.dock_autohide),
+            Row::ShownHere => {
+                if let Some(key) = here_key(cx) {
+                    crate::settings::update(cx, move |st| {
+                        let list = &mut st.dock_autohide_shown_on;
+                        match list.iter().position(|n| *n == key) {
+                            Some(i) => {
+                                list.remove(i);
+                            }
+                            None => list.push(key),
+                        }
+                    });
+                }
+            }
             Row::LockIcons => crate::settings::update(cx, |st| st.dock_lock_icons = !st.dock_lock_icons),
             Row::Labels => crate::settings::update(cx, |st| st.dock_labels = !st.dock_labels),
             Row::Magnify(m) => crate::settings::update(cx, move |st| st.dock_magnify = m),
             Row::DockSettings => {
                 rf_win::look::win::allow_any_foreground();
-                super::actions::run_rustyfiles(vec!["--settings=dock".to_string()]);
+                super::actions::run_rustyfiles(vec!["--settings=dock/dock".to_string()]);
             }
             Row::Page(p) => super::panel_parts::open_uri(p.uri()),
             Row::MoreKeyboard => super::panel_parts::open_uri(Page::Language.uri()),
             Row::OpenBin => {
                 rf_win::look::win::allow_any_foreground();
-                super::actions::open_place(rf_win::dock::Place::RecycleBin);
+                super::actions::open_place(rf_win::dock::Place::RecycleBin, here(cx));
             }
             Row::RestoreLastDeleted => super::actions::restore_last_deleted(),
             Row::EmptyBin => {
@@ -720,7 +806,7 @@ impl MenuView {
             }
             Row::OpenDownloads => {
                 rf_win::look::win::allow_any_foreground();
-                super::actions::open_place(rf_win::dock::Place::Downloads);
+                super::actions::open_place(rf_win::dock::Place::Downloads, here(cx));
             }
             Row::HidePlace(p) => {
                 crate::settings::update(cx, move |st| match p {
@@ -834,6 +920,7 @@ fn ticked(row: Row, cx: &App) -> Option<bool> {
         Row::TrayTwoRows => Some(st.is_some_and(|s| s.dock_tray_two_rows)),
         Row::TrayAllIcons => Some(st.is_some_and(|s| s.dock_tray_all_icons)),
         Row::AutoHide => Some(st.is_some_and(|s| s.dock_autohide)),
+        Row::ShownHere => Some(here_key(cx).is_some_and(|k| st.is_some_and(|s| s.dock_autohide_shown_on.contains(&k)))),
         Row::LockIcons => Some(st.is_some_and(|s| s.dock_lock_icons)),
         Row::Labels => Some(st.is_some_and(|s| s.dock_labels)),
         Row::Magnify(m) => Some(st.is_some_and(|s| s.dock_magnify == m)),
@@ -848,14 +935,15 @@ fn label(row: Row) -> (Option<L>, String, Option<&'static str>) {
         Row::ShowDesktop => (Some(L::Monitor), t!("Masaüstünü göster").to_string(), Some(t!("Çift tık"))),
         Row::Shown(s) => (None, super::status_card::name(s).to_string(), None),
         Row::DesktopStrip => (None, t!("Masaüstünü göster şeridi").to_string(), None),
-        Row::TrayCompact => (None, t!("Sıkışık tepsi").to_string(), None),
+        Row::TrayCompact => (None, t!("Tepsi simgeleri sık dursun").to_string(), None),
         Row::TrayTwoRows => (None, t!("Tepsi iki satırda").to_string(), None),
-        Row::TrayAllIcons => (None, t!("Tepsi simgelerinin tümü adada").to_string(), None),
+        Row::TrayAllIcons => (None, t!("Tüm tepsi simgeleri adada (^ paneli olmadan)").to_string(), None),
         Row::AutoHide => (None, t!("Dock'u otomatik gizle").to_string(), None),
+        Row::ShownHere => (None, t!("Bu ekranda hep görünsün").to_string(), None),
         Row::LockIcons => (None, t!("Simgeleri kilitle").to_string(), None),
         Row::Labels => (None, t!("İkonların altında adlar").to_string(), None),
         Row::Magnify(DockMagnify::Off) => (None, t!("Kapalı").to_string(), None),
-        Row::Magnify(DockMagnify::Highlight) => (None, t!("Highlight").to_string(), None),
+        Row::Magnify(DockMagnify::Highlight) => (None, t!("Yalnızca vurgu").to_string(), None),
         Row::Magnify(DockMagnify::Subtle) => (None, t!("Hafif").to_string(), None),
         Row::Magnify(DockMagnify::Full) => (None, t!("Tam").to_string(), None),
         Row::DockSettings => (Some(L::Settings), t!("Dock ayarları").to_string(), None),
@@ -899,7 +987,7 @@ impl Render for MenuView {
             window.request_animation_frame();
         }
         let (hover, text, secondary, line) = (pal.hover_fill().hsla(), pal.text().hsla(), pal.text_secondary().hsla(), pal.separator().hsla());
-        let accent: Hsla = gpui_kit::rgb(cx.try_global::<super::look::Env>().map_or(0x0078D4, |e| e.accent)).into();
+        let accent: Hsla = gpui::rgb(cx.try_global::<super::look::Env>().map_or(0x0078D4, |e| e.accent)).into();
         let mut column = v_flex().size_full().p(px(PAD)).opacity(frame.opacity).mt(px(frame.drop_px));
         for item in self.items.clone() {
             column = column.child(match item {
@@ -912,9 +1000,9 @@ impl Render for MenuView {
                     let lang = ime.and_then(|m| m.langs.get(ix)).cloned().unwrap_or_default();
                     let code = ime.and_then(|m| m.codes.get(ix)).cloned().unwrap_or_default();
                     let lead: AnyElement = match ime.and_then(|m| m.icons.get(ix).cloned().flatten()) {
-                        Some(icon) => gpui_kit::img(icon).size(px(20.)).into_any_element(),
+                        Some(icon) => gpui::img(icon).size(px(20.)).into_any_element(),
                         None if !code.is_empty() => div().text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).child(code).into_any_element(),
-                        None => Icon::new(L::Keyboard).size(px(18.)).text_color(text).into_any_element(),
+                        None => Icon::new(L::Keyboard).size(icon::LG).text_color(text).into_any_element(),
                     };
                     h_flex()
                         .id(SharedString::from(format!("island-menu-{row:?}")))
@@ -970,9 +1058,9 @@ impl Render for MenuView {
                         text_of = text_of.replace("{ime}", name);
                     }
                     let lead: AnyElement = match (tick, glyph) {
-                        (Some(true), _) => Icon::new(L::Check).size(px(16.)).text_color(text).into_any_element(),
+                        (Some(true), _) => Icon::new(L::Check).size(icon::MD).text_color(text).into_any_element(),
                         (Some(false), _) | (None, None) => div().size(px(16.)).into_any_element(),
-                        (None, Some(g)) => Icon::new(g).size(px(16.)).text_color(text).into_any_element(),
+                        (None, Some(g)) => Icon::new(g).size(icon::MD).text_color(text).into_any_element(),
                     };
                     h_flex()
                         .id(SharedString::from(format!("island-menu-{row:?}")))
@@ -1017,10 +1105,12 @@ impl Render for MenuView {
                     .into_any_element(),
             });
         }
+        let font = host::dock_font(cx);
         div()
             .id("island-menu")
             .relative()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             .bg(fill)
             .text_color(text)
             .text_size(px(13.))
@@ -1056,6 +1146,15 @@ mod tests {
         assert_eq!(rows(&super::ime_items(true, 0, false)), modes);
         assert_eq!(rows(&super::ime_items(false, 2, true)), [Row::ImeSwitch(0), Row::ImeSwitch(1)], "the input language's list: the input methods to switch to");
         assert!(super::ime_items(false, 0, false).is_empty(), "nothing to add: the menu is as before");
+    }
+
+    #[test]
+    fn a_press_on_the_language_button_knows_its_list_was_open() {
+        use std::time::Duration;
+        assert!(super::list_pressed(true, None), "the watch has not seen the press yet");
+        assert!(super::list_pressed(false, Some(Duration::from_millis(8))), "the watch was first: the same press put the list away");
+        assert!(!super::list_pressed(false, Some(Duration::from_millis(400))), "put away by an earlier click somewhere else: this one opens it");
+        assert!(!super::list_pressed(false, None), "never open, or closed by a choice or Esc");
     }
 
     #[test]

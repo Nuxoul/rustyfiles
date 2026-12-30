@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
-use gpui_kit::App;
+use gpui::App;
 
 pub use formats::{FormatCategory, TargetFormat, detect_format, stem_of, targets_for_paths};
 use formats::EngineKind;

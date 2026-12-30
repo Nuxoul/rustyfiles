@@ -1,4 +1,4 @@
-//! DirectLook's rustdecoder route (opt-in: `RUSTYFILES_RUSTDECODER=1`): MP4 / MOV files with H.264
+//! DirectLook's rustdecoder route (AV1 past what the CPU plays, else opt-in: `RUSTYFILES_RUSTDECODER=1`): MP4 / MOV files with H.264
 //! or HEVC play through `rustdecoder` (own container parser, GPU video decoder, WASAPI sound,
 //! flip-model swap chain) in a popup window owned by the viewer window and placed over the video
 //! area, the way the Media Foundation route does it. Whatever rustdecoder cannot open falls back
@@ -13,13 +13,16 @@ pub use rustdecoder::window::{WindowEvent, WindowState};
 use rustdecoder::window::{Placement, VideoWindow, WindowOptions};
 
 #[cfg(not(windows))]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct WindowState {
     pub playing: bool,
     pub position: f64,
     pub duration: f64,
     pub video_size: (u32, u32),
     pub ended: bool,
+    // the preview pane's player stops on these, as with rustdecoder's own state on Windows
+    pub error: Option<String>,
+    pub closed: bool,
 }
 
 #[cfg(not(windows))]
@@ -33,7 +36,7 @@ pub enum WindowEvent {
     Closed,
 }
 
-/// The route is on only when `RUSTYFILES_RUSTDECODER=1`.
+/// The route is on for every file only when `RUSTYFILES_RUSTDECODER=1`.
 pub fn enabled() -> bool {
     std::env::var("RUSTYFILES_RUSTDECODER").is_ok_and(|v| v == "1")
 }
@@ -89,21 +92,50 @@ pub struct RdVideo {
     win: Option<VideoWindow>,
 }
 
+/// The windows of the videos that are open, for the tooltips drawn under them ([`open_windows`]).
+#[cfg(windows)]
+static OPEN: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+pub fn open_windows() -> Vec<isize> {
+    OPEN.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 #[cfg(windows)]
 impl RdVideo {
     /// Opens `path` into a popup owned by `owner` (an HWND) at `rect` (left, top, right, bottom,
     /// screen pixels). Blocks while the decoder and the audio device start: run it off the UI
     /// thread. Fails when rustdecoder cannot play the file.
     pub fn open(path: &Path, owner: isize, rect: [i32; 4], s: &Settings) -> Result<RdVideo, String> {
+        Self::open_popup(path, owner, rect, s, true)
+    }
+
+    /// A pane can change selection while the decoder opens. Keep its window hidden
+    /// and silent until the pane confirms this is still the selected file.
+    pub(crate) fn prepare_preview(path: &Path, owner: isize, rect: [i32; 4]) -> Result<RdVideo, String> {
+        Self::open_popup(path, owner, rect, &Settings { volume: 1.0, muted: false, looping: false }, false)
+    }
+
+    pub(crate) fn show_preview(&self, rect: [i32; 4], from: Option<f64>) {
+        self.reposition(rect);
+        if let Some(seconds) = from {
+            self.w().seek(seconds);
+        }
+        self.w().set_visible(true);
+        self.w().play();
+    }
+
+    fn open_popup(path: &Path, owner: isize, rect: [i32; 4], s: &Settings, start: bool) -> Result<RdVideo, String> {
         let place = Placement::Popup { owner, x: rect[0], y: rect[1], width: (rect[2] - rect[0]).max(1) as u32, height: (rect[3] - rect[1]).max(1) as u32 };
         let muted = s.muted || std::env::var_os("RUSTYFILES_MUTE").is_some();
-        let opts = WindowOptions { background: [0.0, 0.0, 0.0, 1.0], audio: true, muted, volume: s.volume, looping: s.looping, autoplay: true, visible: true, ring: 6 };
+        let opts = WindowOptions { background: [0.0, 0.0, 0.0, 1.0], audio: true, muted, volume: s.volume, looping: s.looping, autoplay: start, visible: start, ring: 6 };
         let win = VideoWindow::open(path, place, opts).map_err(|e| e.to_string())?;
         // a file that plays without sound says why in the log (issue 660: silent on some headphones, nothing written down)
         let st = win.state();
         if !st.has_audio && !st.audio_note.is_empty() && st.audio_note != "no audio track" {
             log::warn!("directlook: no sound for {}: {}", path.display(), st.audio_note);
         }
+        OPEN.lock().unwrap_or_else(|e| e.into_inner()).push(win.hwnd());
         Ok(RdVideo { win: Some(win) })
     }
 
@@ -143,12 +175,21 @@ impl RdVideo {
     pub fn take_events(&self) -> Vec<WindowEvent> {
         self.w().take_events()
     }
+
+    /// The viewer window is raised while it opens, and the video's window, made on a thread of its own at the same time, could end
+    /// up behind it: only black was seen. For the thread of the viewer window, so that it is not being raised meanwhile.
+    pub fn stay_above(&self, owner: isize) {
+        if rf_win::look::win::put_above(self.w().hwnd(), owner) {
+            log::info!("look: the video's window was behind the viewer's; put above it");
+        }
+    }
 }
 
 #[cfg(windows)]
 impl Drop for RdVideo {
     fn drop(&mut self) {
         if let Some(w) = self.win.take() {
+            OPEN.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| *h != w.hwnd());
             w.set_visible(false);
             let _ = std::thread::Builder::new().name("rd-video-teardown".into()).spawn(move || drop(w));
         }
@@ -163,6 +204,10 @@ impl RdVideo {
     pub fn open(_path: &Path, _owner: isize, _rect: [i32; 4], _s: &Settings) -> Result<RdVideo, String> {
         Err("rustdecoder video popup is Windows-only".into())
     }
+    pub(crate) fn prepare_preview(_path: &Path, _owner: isize, _rect: [i32; 4]) -> Result<Self, String> {
+        Err("rustdecoder video popup is Windows-only".into())
+    }
+    pub(crate) fn show_preview(&self, _rect: [i32; 4], _resume_at: Option<f64>) {}
     pub fn state(&self) -> WindowState { WindowState::default() }
     pub fn toggle(&self) {}
     pub fn seek_fraction(&self, _f: f64) {}

@@ -1,10 +1,8 @@
 //! Standalone Fluent compose dialog for sending multi-line UTF-8 text messages over Ferry.
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::TextareaState;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::*;
+use rf_ui::input::{InputEvent, InputState};
+use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex, tokens::icon, v_flex};
 
 use super::send_text_message;
 use crate::t;
@@ -42,20 +40,25 @@ pub(super) fn open_compose_window(peer_id: String, peer_name: String, cx: &mut A
 struct ComposeView {
     peer_id: String,
     peer_name: String,
-    input: Entity<TextareaState>,
+    input: Entity<InputState>,
+    _sub: Subscription,
     error: Option<String>,
 }
 
 impl ComposeView {
     fn new(peer_id: String, peer_name: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
-            TextareaState::new(window, cx)
+            InputState::new(window, cx)
                 .placeholder(t!("Gönderilecek metin mesajını yazın…"))
-                .soft_wrap(true)
                 .rows(5)
         });
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { secondary: true, .. } = ev {
+                this.send(window, cx);
+            }
+        });
         input.update(cx, |s, cx| s.focus(window, cx));
-        Self { peer_id, peer_name, input, error: None }
+        Self { peer_id, peer_name, input, _sub: sub, error: None }
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -83,18 +86,16 @@ impl Render for ComposeView {
             .text_color(p.text)
             .border_1()
             .border_color(p.border)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+            .on_key_down(|ev, window, _| {
                 if ev.keystroke.key == "escape" {
                     window.remove_window();
-                } else if ev.keystroke.key == "enter" && ev.keystroke.modifiers.control {
-                    this.send(window, cx);
                 }
-            }))
+            })
             .child(
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(Icon::new(L::MessageSquare).size(px(16.)).text_color(p.accent))
+                    .child(Icon::new(L::MessageSquare).size(icon::MD).text_color(p.accent))
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
                     .child(
                         div()
@@ -107,11 +108,12 @@ impl Render for ComposeView {
                             .rounded(theme::RADIUS_SM)
                             .cursor_pointer()
                             .hover(|s| s.bg(p.hover))
-                            .child(Icon::new(L::X).size(px(14.)).text_color(p.text_secondary))
+                            .tooltip(|_, cx| rf_ui::tooltip::label(t!("Kapat"), cx))
+                            .child(Icon::new(L::X).size(icon::SM).text_color(p.text_secondary))
                             .on_click(|_, window, _| window.remove_window()),
                     ),
             )
-            .child(div().flex_1().min_h(px(120.)).child(crate::text_menu::textarea(&self.input).h(px(132.))))
+            .child(div().flex_1().min_h(px(120.)).child(crate::text_menu::textarea(&self.input, &p, None)))
             .when_some(self.error.clone(), |d, e| d.child(div().text_xs().text_color(p.danger).child(e)))
             .child(
                 h_flex()

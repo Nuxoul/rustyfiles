@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::IconName as L;
+use rf_ui::{Icon, h_flex, v_flex};
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 use rf_core::format;
 use sha2::{Digest, Sha256};
 use windows::Win32::Foundation::HWND;
@@ -492,7 +492,7 @@ impl Render for DupFinder {
 
         let flat_len = self.flat.len();
         let list_body: AnyElement = if let Some(err) = &self.error {
-            div().flex_1().flex().items_center().justify_center().text_sm().text_color(gpui_kit::rgb(0xE04F5F)).child(err.clone()).into_any_element()
+            div().flex_1().flex().items_center().justify_center().text_sm().text_color(gpui::rgb(0xE04F5F)).child(err.clone()).into_any_element()
         } else if self.scanning {
             div()
                 .flex_1()
@@ -601,7 +601,7 @@ impl Render for DupFinder {
                                             .cursor_pointer()
                                             .text_color(p.text_secondary)
                                             .hover(|s| s.bg(p.selection).text_color(p.accent))
-                                            .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Dosya konumunu aç")).build(w, cx))
+                                            .tooltip(|_, cx| rf_ui::tooltip::label(t!("Dosya konumunu aç"), cx))
                                             .child(Icon::new(L::FolderOpen).size(px(12.)))
                                             .on_click(cx.listener(move |_, _, _, cx| {
                                                 cx.emit(DupFinderEvent::Reveal(path_reveal.clone()));
@@ -832,8 +832,8 @@ impl Render for DupFinder {
                             .gap_1p5()
                             .rounded(theme::RADIUS_SM)
                             .text_sm()
-                            .bg(gpui_kit::rgb(0xD93848))
-                            .text_color(gpui_kit::white())
+                            .bg(gpui::rgb(0xD93848))
+                            .text_color(gpui::white())
                             .when(can_delete, |d| d.cursor_pointer().hover(|s| s.opacity(0.88)))
                             .when(!can_delete, |d| d.opacity(0.45))
                             .child(Icon::new(L::Trash).size(px(13.)))

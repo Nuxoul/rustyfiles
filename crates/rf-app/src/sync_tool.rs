@@ -11,10 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::IconName as L;
+use rf_ui::{Icon, h_flex, v_flex};
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 use rf_core::format;
 use sha2::{Digest, Sha256};
 use windows::Win32::Foundation::HWND;
@@ -632,7 +632,7 @@ impl Render for SyncTool {
 
         let visible_len = self.visible.len();
         let list_body: AnyElement = if let Some(err) = &self.error {
-            div().flex_1().flex().items_center().justify_center().text_sm().text_color(gpui_kit::rgb(0xE04F5F)).child(err.clone()).into_any_element()
+            div().flex_1().flex().items_center().justify_center().text_sm().text_color(gpui::rgb(0xE04F5F)).child(err.clone()).into_any_element()
         } else if self.scanning {
             div()
                 .flex_1()
@@ -658,9 +658,9 @@ impl Render for SyncTool {
                     let checked = r.checked;
                     let can_check = r.action != SyncAction::Skip;
                     let (badge, badge_color): (&str, Hsla) = match r.action {
-                        SyncAction::CopyToDest => ("→", gpui_kit::rgb(0x2EA043).into()),
-                        SyncAction::CopyToSource => ("←", gpui_kit::rgb(0x2D8CFF).into()),
-                        SyncAction::RecycleDest => ("✕", gpui_kit::rgb(0xE04F5F).into()),
+                        SyncAction::CopyToDest => ("→", gpui::rgb(0x2EA043).into()),
+                        SyncAction::CopyToSource => ("←", gpui::rgb(0x2D8CFF).into()),
+                        SyncAction::RecycleDest => ("✕", gpui::rgb(0xE04F5F).into()),
                         SyncAction::Skip => ("=", p.text_tertiary),
                     };
                     let kind_label = match r.kind {

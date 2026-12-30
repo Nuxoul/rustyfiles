@@ -61,10 +61,7 @@ struct MenuBuilder {
         return menu
     }
 
-    static let up = String(Character(UnicodeScalar(NSUpArrowFunctionKey)!))
-    static let down = String(Character(UnicodeScalar(NSDownArrowFunctionKey)!))
     static let backspace = String(Character(UnicodeScalar(NSBackspaceCharacter)!))
-    static let f2 = String(Character(UnicodeScalar(NSF2FunctionKey)!))
 }
 
 /// The quick row: 36×32 icon buttons, 8 in from the menu's edges.
@@ -115,7 +112,21 @@ enum MenuActions {
         NSPasteboard.general.setString(urls.map(\.path).joined(separator: "\n"), forType: .string)
     }
 
+    /// The terminal rows, as in the Windows menus (ctx_menu.rs terminal_labels, inalterm_row): "Open in
+    /// inalterm" in place of "Open in Terminal" while inalterm is the chosen terminal; else, while it is
+    /// installed, a row of its own under the terminal row.
+    @MainActor static func addTerminalRows(_ b: MenuBuilder, _ dir: URL) {
+        let installed = Addons.app("inalterm") != nil
+        if installed, AppSettings.terminalApp == Terminals.inalterm {
+            b.add(String(localized: "Open in inalterm"), "square-terminal") { openInTerminal(dir) }
+            return
+        }
+        b.add(String(localized: "Open in Terminal"), "square-terminal") { openInTerminal(dir) }
+        if installed { b.add(String(localized: "Open in inalterm"), "square-terminal") { Addons.open("inalterm", arguments: ["--cwd", dir.path]) } }
+    }
+
     static func openInTerminal(_ dir: URL) {
+        if AppSettings.terminalApp == Terminals.inalterm, Addons.open("inalterm", arguments: ["--cwd", dir.path]) { return }
         guard let terminal = Terminals.app() else { return }
         NSWorkspace.shared.open([dir], withApplicationAt: terminal, configuration: NSWorkspace.OpenConfiguration())
     }
@@ -186,6 +197,8 @@ enum MenuActions {
                     if !all { tags.append(name) }
                     try? (u as NSURL).setResourceValue(tags, forKey: .tagNamesKey)
                 }
+                // a tag does not touch the folder, so its watch stays quiet (issue 7148)
+                FileOps.notifyChanged(urls.map { $0.deletingLastPathComponent() })
             }
             item.image = TagStore.dot(TagStore.color(tag.color))
         }
@@ -266,11 +279,16 @@ enum Terminals {
         ("dev.warp.Warp-Stable", "Warp"), ("com.github.wez.wezterm", "WezTerm"), ("net.kovidgoyal.kitty", "kitty"),
         ("org.alacritty", "Alacritty"), ("co.zeit.hyper", "Hyper"), ("com.raphaelamorim.rio", "Rio"),
     ]
+    /// The choice that means the inalterm add-on (not a bundle id: `app()` falls back to Terminal when
+    /// the add-on has been removed).
+    static let inalterm = "addon:inalterm"
 
     /// The choices: Terminal first (as ""), the other installed ones, and an app chosen by hand.
     static func options() -> [(String, String)] {
         var out: [(String, String)] = [("", "Terminal")]
         for t in known.dropFirst() where NSWorkspace.shared.urlForApplication(withBundleIdentifier: t.id) != nil { out.append((t.id, t.name)) }
+        // inalterm, our own terminal, once it is installed from Settings › Add-ons; Terminal stays the default
+        if Addons.app("inalterm") != nil || AppSettings.terminalApp == inalterm { out.append((inalterm, "inalterm")) }
         let chosen = AppSettings.terminalApp
         if chosen.hasPrefix("/") { out.append((chosen, FileManager.default.displayName(atPath: chosen))) }
         return out

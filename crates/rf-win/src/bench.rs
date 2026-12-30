@@ -56,6 +56,8 @@ pub enum AppKind {
     /// Sigma File Manager (github.com/aleksey-hoffman/sigma-file-manager), open source, Electron. It takes no folder from the
     /// command line: only its start (to its own home page) is measured.
     Sigma,
+    /// WinRust's file manager, rust-explorer (github.com/HuhDept/WinRust), open source, Win32.
+    WinRust,
 }
 
 impl AppKind {
@@ -69,6 +71,7 @@ impl AppKind {
             AppKind::ExplorerPlusPlus => "Explorer++",
             AppKind::DoubleCommander => "Double Commander",
             AppKind::Sigma => "Sigma File Manager",
+            AppKind::WinRust => "WinRust",
         }
     }
 
@@ -126,7 +129,18 @@ pub fn detect() -> Vec<App> {
             out.push(App { kind, exe, env: Vec::new() });
         }
     }
+    if let Some(exe) = winrust() {
+        out.push(App { kind: AppKind::WinRust, exe, env: Vec::new() });
+    }
     out
+}
+
+/// WinRust's file manager: named by an environment variable (a measuring run), else where WinRust's installer puts it. Its
+/// uninstall entry is the whole suite's and names another program.
+fn winrust() -> Option<PathBuf> {
+    let named = std::env::var_os("RF_BENCH_WINRUST").map(PathBuf::from);
+    let installed = std::env::var_os("ProgramFiles").map(|d| PathBuf::from(d).join(r"rust-explorer\rust-explorer.exe"));
+    [named, installed].into_iter().flatten().find(|p| p.is_file())
 }
 
 /// Arke's executable: its installer's uninstall entry, Scoop's copy, else the program of an Arke that is running (its portable exe
@@ -299,6 +313,10 @@ struct Grabber {
 
 impl Grabber {
     fn new(w: i32, h: i32) -> Option<Self> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let len = crate::thumbs::bgra_bytes(w as u32, h as u32)?;
         unsafe {
             let screen = GetDC(None);
             let dc = CreateCompatibleDC(Some(screen));
@@ -318,7 +336,7 @@ impl Grabber {
             let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
             let bmp = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
             SelectObject(dc, bmp.into());
-            Some(Self { dc, bmp, bits: bits as *mut u8, len: (w * h * 4) as usize })
+            Some(Self { dc, bmp, bits: bits as *mut u8, len })
         }
     }
 
@@ -819,22 +837,19 @@ pub struct Picture {
 /// `fonts`: font files the card names besides the system's (the brand fonts); read once, by the first call.
 pub fn render_card(svg: &str, scale: f32, fonts: &'static [&'static [u8]]) -> anyhow::Result<Picture> {
     use resvg::{tiny_skia, usvg};
-    static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
-    let opt = usvg::Options {
-        fontdb: FONTS
-            .get_or_init(|| {
-                let mut db = usvg::fontdb::Database::new();
-                db.load_system_fonts();
-                for f in fonts {
-                    db.load_font_data(f.to_vec());
-                }
-                std::sync::Arc::new(db)
-            })
-            .clone(),
-        font_family: "Segoe UI".into(),
-        ..Default::default()
-    };
-    let tree = usvg::Tree::from_data(svg.as_bytes(), &opt)?;
+    static FONTS: std::sync::OnceLock<usvg::FontdbResolver> = std::sync::OnceLock::new();
+    let font = FONTS.get_or_init(|| {
+        usvg::FontdbResolver::new(move || {
+            let mut db = usvg::fontdb::Database::new();
+            db.load_system_fonts();
+            for f in fonts {
+                db.load_font_data(f.to_vec());
+            }
+            db
+        })
+    });
+    let opt = usvg::Options { font_family: "Segoe UI".into(), ..Default::default() };
+    let tree = usvg::Tree::from_data(svg.as_bytes(), &opt, &usvg::Resolvers { font, ..Default::default() })?;
     let size = tree.size();
     let (w, h) = ((size.width() * scale).ceil() as u32, (size.height() * scale).ceil() as u32);
     let mut pix = tiny_skia::Pixmap::new(w.max(1), h.max(1)).ok_or_else(|| anyhow::anyhow!("card size"))?;

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone};
-use gpui_kit::*;
+use gpui::*;
 use rf_core::format;
 use rf_core::pattern::PatternMatcher;
 use rf_win::clipboard::ClipboardPayload;

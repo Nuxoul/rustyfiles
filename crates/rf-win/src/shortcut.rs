@@ -1,5 +1,6 @@
 //! `.lnk` shortcuts via IShellLinkW + IPersistFile. Blocking + COM: call off the UI thread.
 
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
@@ -9,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD;
 use windows::core::{Interface, PCWSTR};
 
 use crate::shell::ensure_com;
-use crate::wide::{from_wide, wide};
+use crate::wide::{from_wide, long_path, wide};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShortcutInfo {
@@ -28,7 +29,7 @@ pub fn resolve(path: &Path) -> anyhow::Result<ShortcutInfo> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         let file: IPersistFile = link.cast()?;
-        let w = wide(path);
+        let w = long_path(path);
         file.Load(PCWSTR(w.as_ptr()), STGM_READ)?;
 
         let mut buf = vec![0u16; 32768];
@@ -51,6 +52,51 @@ pub fn resolve(path: &Path) -> anyhow::Result<ShortcutInfo> {
     }
 }
 
+/// The address a shortcut points at when it is an FTP site (`ftp://host/dir`). Such a shortcut names no path ([`resolve`] gives an
+/// empty target): Windows' "Add a network location" keeps the site only as an item of the shell.
+pub fn ftp_address(path: &Path) -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{ILFree, SHGetNameFromIDList, SIGDN_DESKTOPABSOLUTEPARSING};
+    ensure_com();
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        let w = long_path(path);
+        file.Load(PCWSTR(w.as_ptr()), STGM_READ).ok()?;
+        let pidl = link.GetIDList().ok().filter(|p| !p.is_null())?;
+        let name = SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING).ok().map(|p| {
+            let s = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as *const _));
+            s
+        });
+        ILFree(Some(pidl));
+        name.map(PathBuf::from).filter(|p| crate::ftp::is_ftp(p))
+    }
+}
+
+/// Saves the link of `file` as `path`. `IPersistFile::Save` cuts a path at 259 characters, writes the file under the cut name and
+/// says it went well, given the `\\?\` form too: a shortcut past that is saved in the temporary folder and written from there.
+fn save_as(file: &IPersistFile, path: &Path) -> anyhow::Result<()> {
+    static RUN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let long = path.as_os_str().encode_wide().count() > 259;
+    let to = if long {
+        let run = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("rustyfiles-link-{}-{run}.lnk", std::process::id()))
+    } else {
+        path.to_path_buf()
+    };
+    let w = wide(&to);
+    // SAFETY: `w` ends in a zero
+    unsafe { file.Save(PCWSTR(w.as_ptr()), true) }?;
+    if long {
+        let written = std::fs::read(&to).and_then(|bytes| std::fs::write(path, bytes));
+        let _ = std::fs::remove_file(&to);
+        // (as Save reports it: a folder only an administrator may write in is still asked about)
+        written.map_err(windows::core::Error::from)?;
+    }
+    Ok(())
+}
+
 /// Creates (or overwrites) `link_path` (should end in `.lnk`) pointing at `target`.
 /// The working directory defaults to the target's folder (or the target itself for folders).
 pub fn create(link_path: &Path, target: &Path) -> anyhow::Result<()> {
@@ -65,8 +111,7 @@ pub fn create(link_path: &Path, target: &Path) -> anyhow::Result<()> {
             let _ = link.SetWorkingDirectory(PCWSTR(dw.as_ptr()));
         }
         let file: IPersistFile = link.cast()?;
-        let l = wide(link_path);
-        file.Save(PCWSTR(l.as_ptr()), true)?;
+        save_as(&file, link_path)?;
     }
     Ok(())
 }
@@ -86,8 +131,7 @@ pub fn create_for_item(link_path: &Path, parsing_name: &str) -> anyhow::Result<(
         ILFree(Some(pidl));
         set?;
         let file: IPersistFile = link.cast()?;
-        let l = wide(link_path);
-        file.Save(PCWSTR(l.as_ptr()), true)?;
+        save_as(&file, link_path)?;
     }
     Ok(())
 }
@@ -121,10 +165,47 @@ fn load_link(path: &Path) -> anyhow::Result<(IShellLinkW, IPersistFile)> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         let file: IPersistFile = link.cast()?;
-        let w = wide(path);
+        let w = long_path(path);
         file.Load(PCWSTR(w.as_ptr()), STGM_READ)?;
         Ok((link, file))
     }
+}
+
+/// The target name and folder bit for an Open/Save filter. Use the attributes recorded in the link so that listing a
+/// desktop full of shortcuts never has to visit their targets (which may be on disconnected drives).
+pub fn filter_target(path: &Path) -> Option<(PathBuf, bool)> {
+    let (link, _file) = load_link(path).ok()?;
+    let mut buf = vec![0u16; 32768];
+    let mut fd = WIN32_FIND_DATAW::default();
+    if unsafe { link.GetPath(&mut buf, &mut fd, 0) }.is_ok() {
+        let target = from_wide(&buf);
+        if !target.is_empty() {
+            return Some((target.into(), fd.dwFileAttributes & rf_core::entry::attrs::DIRECTORY != 0));
+        }
+    }
+    // A shell folder such as This PC, a library or a phone can have only an ID list (PR 7663).
+    // Ask about that item, without resolving the link or probing an ordinary file-system target.
+    use windows::Win32::System::SystemServices::SFGAO_FOLDER;
+    let attrs = unsafe { linked_item(&link)?.GetAttributes(SFGAO_FOLDER).ok()? };
+    attrs.contains(SFGAO_FOLDER).then(|| (PathBuf::new(), true))
+}
+
+fn linked_item(link: &IShellLinkW) -> Option<windows::Win32::UI::Shell::IShellItem> {
+    use windows::Win32::UI::Shell::{ILFree, SHCreateItemFromIDList};
+    unsafe {
+        let pidl = link.GetIDList().ok().filter(|p| !p.is_null())?;
+        let item = SHCreateItemFromIDList(pidl);
+        ILFree(Some(pidl));
+        item.ok()
+    }
+}
+
+/// Open a shortcut with no file-system path as a shell folder, only when the user opens the link.
+/// Keep the target's ID list for devices whose parsing name alone cannot be opened again.
+pub fn virtual_folder(path: &Path) -> Option<crate::shellfolder::Place> {
+    let (link, _file) = load_link(path).ok()?;
+    let place = crate::shellfolder::browsable_item(&linked_item(&link)?)?;
+    place.fs_path.is_none().then_some(place)
 }
 
 /// The desktop-absolute parsing name of a `.lnk` target's ID list (for shell targets such as `::{2559A1F3-...}` that have no
@@ -176,6 +257,7 @@ pub fn details(path: &Path) -> anyhow::Result<Details> {
 /// The target is only replaced when it changed and is not empty, so links to non-file-system items
 /// (whose target is an ID list) keep it.
 pub fn save(path: &Path, d: &Details) -> anyhow::Result<()> {
+    crate::fileops::refuse_look_alike(path)?;
     let (link, file) = load_link(path)?;
     unsafe {
         let mut buf = vec![0u16; 32768];
@@ -197,8 +279,7 @@ pub fn save(path: &Path, d: &Details) -> anyhow::Result<()> {
                 dl.SetFlags(want)?;
             }
         }
-        let w = wide(path);
-        file.Save(PCWSTR(w.as_ptr()), true)?;
+        save_as(&file, path)?;
     }
     Ok(())
 }
@@ -207,6 +288,51 @@ pub fn save(path: &Path, d: &Details) -> anyhow::Result<()> {
 /// `rf_core::hotkey`, where they are tested; this is the name the Properties window has always called.
 pub fn hotkey_text(hotkey: u16) -> String {
     rf_core::hotkey::text(hotkey)
+}
+
+/// Makes the shortcuts (its path, what it opens) that [`create`] was refused for want of rights, in folders such as `C:\Program Files`
+/// (issue 7547). They are written in a temporary folder and Windows' own copy brings them to their place, so it asks for
+/// administrator rights, once for each folder. Returns those that are there now and the first error; a "No" from the user is none.
+/// Blocks until the user has answered: worker thread only.
+pub fn create_asking(refused: &[(PathBuf, PathBuf)]) -> (Vec<PathBuf>, Option<anyhow::Error>) {
+    static RUN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let run = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!("rustyfiles-links-{}-{run}", std::process::id()));
+    let mut failed = None;
+    let mut made = Vec::new();
+    for (n, (dir, links)) in by_folder(refused).into_iter().enumerate() {
+        let from = base.join(n.to_string());
+        let done = (|| -> anyhow::Result<()> {
+            std::fs::create_dir_all(&from)?;
+            let mut files = Vec::new();
+            for (link, target) in &links {
+                let file = from.join(link.file_name().unwrap_or_default());
+                create(&file, target)?;
+                files.push(file);
+            }
+            crate::fileops::copy_asking(&files, &dir)?;
+            Ok(())
+        })();
+        if let Err(e) = done {
+            failed.get_or_insert(e);
+        }
+        made.extend(links.into_iter().map(|(link, _)| link).filter(|l| l.exists()));
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    (made, failed)
+}
+
+/// Shortcuts grouped by the folder they belong in, in the order they came. Pure.
+fn by_folder(links: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, Vec<(PathBuf, PathBuf)>)> {
+    let mut out: Vec<(PathBuf, Vec<(PathBuf, PathBuf)>)> = Vec::new();
+    for l in links {
+        let Some(dir) = l.0.parent() else { continue };
+        match out.iter_mut().find(|(d, _)| d == dir) {
+            Some((_, v)) => v.push(l.clone()),
+            None => out.push((dir.to_path_buf(), vec![l.clone()])),
+        }
+    }
+    out
 }
 
 pub fn is_access_denied(err: &anyhow::Error) -> bool {
@@ -321,6 +447,16 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// One question for each folder, and the shortcuts keep their order (issue 7547).
+    #[test]
+    fn refused_shortcuts_are_grouped_by_folder() {
+        let l = |a: &str| (PathBuf::from(a), PathBuf::from(r"C:\x\t.exe"));
+        let got = by_folder(&[l(r"C:\A\1.lnk"), l(r"C:\B\2.lnk"), l(r"C:\A\3.lnk")]);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], (PathBuf::from(r"C:\A"), vec![l(r"C:\A\1.lnk"), l(r"C:\A\3.lnk")]));
+        assert_eq!(got[1].1, vec![l(r"C:\B\2.lnk")]);
+    }
+
     #[test]
     fn access_denied_detection() {
         let e = anyhow::Error::new(windows::core::Error::from(windows::Win32::Foundation::E_ACCESSDENIED));
@@ -329,5 +465,48 @@ mod tests {
         assert!(is_access_denied(&txt));
         let other = anyhow::anyhow!("not found");
         assert!(!is_access_denied(&other));
+    }
+
+    /// Past 259 characters Save cut the path, wrote the file under the cut name and said it went well, and no shortcut there could
+    /// be read.
+    #[test]
+    fn a_shortcut_in_a_folder_past_260_characters_is_made_there_and_read() {
+        let base = std::env::temp_dir().join(format!("rf-lnk-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let folder = base.join("a".repeat(120));
+        let deep = folder.join("b".repeat(120));
+        std::fs::create_dir_all(&deep).unwrap();
+        let target = base.join("hedef.txt");
+        std::fs::write(&target, b"x").unwrap();
+        // the longest name Save still writes as asked, and the first one it cut
+        let of_length = |n: usize| folder.join(format!("{}.lnk", "c".repeat(n - folder.as_os_str().len() - 5)));
+        let edge: Vec<bool> = [259, 260].map(of_length).iter().map(|l| create(l, &target).is_ok() && l.is_file()).collect();
+
+        let lnk = deep.join("hedef.lnk");
+        create(&lnk, &target).unwrap();
+        let made = lnk.is_file();
+        create_for_item(&deep.join("pc.lnk"), "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}").unwrap();
+        let item_made = deep.join("pc.lnk").is_file();
+        let edited = details(&lnk).and_then(|mut d| {
+            d.comment = "deneme".into();
+            save(&lnk, &d)?;
+            details(&lnk)
+        });
+        let read = resolve(&lnk);
+        let filtered = filter_target(&lnk);
+        // a write that is refused (here: a folder stands in the way) is still the refusal the administrator question is asked for
+        std::fs::create_dir(deep.join("dolu.lnk")).unwrap();
+        let refused = create(&deep.join("dolu.lnk"), &target).err().is_some_and(|e| is_access_denied(&e));
+        let names: Vec<_> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name().len()).collect();
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert_eq!(edge, [true, true]);
+        assert!(made && item_made, "made {made}, for an item {item_made}");
+        assert_eq!(edited.unwrap().comment, "deneme");
+        assert!(read.unwrap().target.ends_with("hedef.txt"));
+        assert!(filtered.is_some());
+        assert!(refused);
+        // (the two of the edge and the deep folder: nothing under a cut name beside them)
+        assert_eq!(names.len(), 3, "{names:?}");
     }
 }

@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+zeroize = "1.9.2"
 tar.workspace = true
 flate2.workspace = true
 zstd.workspace = true
@@ -15,8 +16,8 @@ crc32fast.workspace = true
 zip.workspace = true
 sevenz-rust2.workspace = true
 lzma-rust2.workspace = true
-# our archive engine (crates.io/crates/rarchive, github.com/gelenmedya/rarchive)
-rarchive = "0.1"
+# our archive engine (github.com/gelenmedya/rarchive); at a commit until the version that says what a RAR 5 link points to is on crates.io
+rarchive = { git = "https://github.com/gelenmedya/rarchive", rev = "19f7f66424c1df80084a73fc85dbc2cf73fe7028" }
 hadris-iso.workspace = true
 hadris-fs.workspace = true
 hadris-io.workspace = true
@@ -25,7 +26,7 @@ hadris-storage.workspace = true
 chrono.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_System_Time", "Win32_Globalization", "Win32_System_Registry", "Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows = { workspace = true, features = ["Win32_System_Time", "Win32_Globalization", "Win32_System_Registry", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
 
 [target.'cfg(not(windows))'.dependencies]
 # OEM code pages (CP437, CP857, ...) for ZIP names without the UTF-8 flag

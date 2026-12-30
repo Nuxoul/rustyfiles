@@ -92,6 +92,19 @@ pub fn slider_to_volume(fraction: f32, steps: u32) -> f32 {
     (f * parts as f32).round() / parts as f32
 }
 
+/// Where a turn of the wheel from `now` to `wanted` ends: the nearest position the endpoint has, and at least the next one that way.
+/// WHY (Discord, 2026-12-29, the wheel raised the volume and could not lower it): on a device with few positions 2 % is less than one of
+/// them, and rounding put the level back where it was, so the wheel stuck there in that direction.
+pub fn step_towards(now: f32, wanted: f32, steps: u32) -> f32 {
+    let to = slider_to_volume(wanted, steps);
+    let from = slider_to_volume(now, steps);
+    if to != from || wanted == now {
+        return to;
+    }
+    let parts = if steps >= 2 { (steps - 1).min(100) } else { 100 };
+    slider_to_volume(from + (wanted - now).signum() / parts as f32, steps)
+}
+
 fn clamp01(v: f32) -> f32 {
     if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
 }
@@ -99,6 +112,13 @@ fn clamp01(v: f32) -> f32 {
 /// The volume as the whole percent Windows shows.
 pub fn percent(volume: f32) -> u8 {
     (clamp01(volume) * 100.0).round() as u8
+}
+
+/// What a new output volume does to the mute. WHY at all: the lowest position of some sound cards is not silent, so at 0 % a program was
+/// still heard (reported on Discord, 2026-12-26). `ours`: the mute is there because of an earlier 0 %, and goes with the first volume
+/// above it, also when the slider moved on before the picture with the mute had come back.
+fn mute_with(volume: f32, ours: bool) -> Option<bool> {
+    if percent(volume) == 0 { Some(true) } else { ours.then_some(false) }
 }
 
 /// Which symbol the right island and the panel's slider show.
@@ -259,11 +279,6 @@ pub fn subscribe_input(callback: impl Fn(&AudioSnapshot) + Send + Sync + 'static
     engine_of(Flow::Input).hub.subscribe(callback)
 }
 
-/// The microphone's state as last read (`None` before the first reading).
-pub fn input_snapshot() -> Option<AudioSnapshot> {
-    INPUT.get().and_then(|e| e.hub.latest())
-}
-
 /// The user moved the microphone's slider: as [`set_volume`].
 pub fn set_input_volume(fraction: f32) {
     let e = engine_of(Flow::Input);
@@ -403,6 +418,8 @@ fn run(flow: Flow, rx: Receiver<Msg>, tx: Sender<Msg>, hub: Hub<AudioSnapshot>, 
     }
     let mut ep = Endpoint::attach(flow, &en, &tx);
     let mut snap = build(flow, &en, ep.as_ref());
+    // the mute is there because the volume went to 0 (`mute_with`)
+    let mut muted_at_zero = false;
     hub.publish(snap.clone());
     while let Ok(msg) = rx.recv() {
         let mut feedback = false;
@@ -446,10 +463,20 @@ fn run(flow: Flow, rx: Receiver<Msg>, tx: Sender<Msg>, hub: Hub<AudioSnapshot>, 
                     if let Err(e) = ep.volume.SetMasterVolumeLevelScalar(v, &OWN_CONTEXT) {
                         log::debug!("audio: cannot set the volume: {e}");
                     }
+                    if flow == Flow::Output
+                        && let Some(m) = mute_with(v, muted_at_zero)
+                    {
+                        if let Err(e) = ep.volume.SetMute(m, &OWN_CONTEXT) {
+                            log::debug!("audio: cannot set the mute at 0 %: {e}");
+                        }
+                        muted_at_zero = m;
+                    }
                 }
                 changed = true;
             }
             if let Some(m) = mute_q.take() {
+                // (the user's own word on the mute)
+                muted_at_zero = false;
                 unsafe {
                     if let Err(e) = ep.volume.SetMute(m, &OWN_CONTEXT) {
                         log::debug!("audio: cannot set the mute: {e}");
@@ -582,6 +609,14 @@ mod tests {
     }
 
     #[test]
+    fn zero_percent_is_silent_and_the_first_volume_above_it_is_heard_again() {
+        assert_eq!(mute_with(0.0, false), Some(true));
+        assert_eq!(mute_with(0.004, false), Some(true), "shown as 0 %");
+        assert_eq!(mute_with(0.02, true), Some(false));
+        assert_eq!(mute_with(0.5, false), None, "a mute the user asked for is not ours to take away");
+    }
+
+    #[test]
     fn the_default_output_is_switched_only_to_another_device_of_the_list() {
         let dev = |id: &str, default: bool| Device { id: id.into(), name: id.to_uppercase(), default };
         let s = AudioSnapshot { available: true, devices: vec![dev("speakers", true), dev("headset", false), dev("monitor", false)], ..Default::default() };
@@ -642,6 +677,12 @@ mod tests {
     fn a_pointer_position_is_cut_to_the_range_and_rounded_to_a_position_the_endpoint_has() {
         // no step info: whole percent
         assert_eq!(slider_to_volume(0.333, 0), 0.33);
+        // 33 positions: 17/32 down by the wheel's 2 % came back to 17/32
+        assert_eq!(slider_to_volume(0.52, 33), 17.0 / 32.0);
+        assert_eq!(step_towards(17.0 / 32.0, 0.52, 33), 16.0 / 32.0);
+        assert_eq!(step_towards(0.40, 0.42, 0), 0.42);
+        assert_eq!(step_towards(0.0, 0.0, 33), 0.0);
+        assert_eq!(step_towards(1.0, 1.0, 33), 1.0);
         assert_eq!(slider_to_volume(7.0, 0), 1.0);
         assert_eq!(slider_to_volume(-1.0, 0), 0.0);
         assert_eq!(slider_to_volume(f32::NAN, 0), 0.0);

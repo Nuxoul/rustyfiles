@@ -33,15 +33,16 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Storage::FileSystem::{
-    COPY_FILE_FAIL_IF_EXISTS, COPY_FILE_RESTARTABLE, COPYFILE2_CALLBACK_CHUNK_FINISHED, COPYFILE2_EXTENDED_PARAMETERS, COPYFILE2_MESSAGE,
+    COPY_FILE_FAIL_IF_EXISTS, COPY_FILE_NO_BUFFERING, COPY_FILE_RESTARTABLE, COPYFILE2_CALLBACK_CHUNK_FINISHED, COPYFILE2_EXTENDED_PARAMETERS, COPYFILE2_EXTENDED_PARAMETERS_V2, COPYFILE2_MESSAGE,
     COPYFILE2_MESSAGE_ACTION, COPYFILE2_PROGRESS_CANCEL, COPYFILE2_PROGRESS_CONTINUE, CopyFile2, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW, MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MoveFileExW, SetFileAttributesW,
 };
 use windows::core::PCWSTR;
 
-use crate::fileops::{NoRoom, Tracker, Transfer};
-use crate::wide::long_path;
+use crate::fileops::{Names, NoRoom, Tracker, Transfer};
+use crate::wide::{exact, long_path};
 
 /// Files above this size are copied unbuffered (no point filling the cache with them).
 /// Files above this size are started first (they set the pace; small ones fill the gaps).
@@ -136,6 +137,8 @@ struct Plan {
     src_dirs: Vec<PathBuf>,
     /// Top-level sources for the shell engine.
     whole: Vec<PathBuf>,
+    /// "Keep both" folders that could not be planned, for the shell engine too: each into its own parent, under its new name.
+    apart: Vec<DirFallback>,
     /// Destination paths this plan writes (lowercase), so "keep both" picks a free name.
     taken: HashSet<String>,
     /// Bytes of the files that are replaced.
@@ -156,7 +159,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
             .access_mode(0)
             .share_mode(7)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(p)
+            .open(exact(p))
             .ok()?;
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info) }.ok()?;
@@ -176,7 +179,7 @@ fn listed_ids(dir: &Path) -> Option<(u32, Option<HashMap<OsString, u128>>)> {
     };
     const FILE_LIST_DIRECTORY: u32 = 1;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    let f = std::fs::OpenOptions::new().access_mode(FILE_LIST_DIRECTORY).share_mode(7).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir).ok()?;
+    let f = std::fs::OpenOptions::new().access_mode(FILE_LIST_DIRECTORY).share_mode(7).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(exact(dir)).ok()?;
     let h = HANDLE(f.as_raw_handle());
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     unsafe { GetFileInformationByHandle(h, &mut info) }.ok()?;
@@ -213,19 +216,20 @@ pub(crate) fn is_reparse(m: &std::fs::Metadata) -> bool {
     m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
 }
 
-/// A link or junction somewhere in the tree: the shell copes with those.
+/// A link or junction somewhere in the tree, or a folder that could not be listed to its end (what was not listed would be left out
+/// without a word): the shell copes with those.
 struct HasLink;
 
 impl Plan {
     /// Plans one top-level source; on a link inside it, nothing of it is kept and it goes to
-    /// the shell whole.
-    fn top(&mut self, src: &Path, dest_dir: &Path, rename: bool) {
-        let Some(name) = src.file_name() else {
+    /// the shell whole. `name`: the one it arrives under, when that is not its own.
+    fn top(&mut self, src: &Path, dest_dir: &Path, rename: bool, name: Option<&std::ffi::OsStr>) {
+        let Some(name) = name.or(src.file_name()) else {
             self.whole.push(src.to_path_buf());
             return;
         };
         let dst = dest_dir.join(name);
-        let meta = match std::fs::symlink_metadata(src) {
+        let meta = match std::fs::symlink_metadata(exact(src)) {
             Ok(m) if !is_reparse(&m) => m,
             _ => {
                 self.whole.push(src.to_path_buf());
@@ -277,7 +281,7 @@ impl Plan {
         let (there, same) = match known {
             Some((d, same)) => (Some(d), same),
             None => {
-                let there = std::fs::symlink_metadata(dst).ok();
+                let there = std::fs::symlink_metadata(exact(dst)).ok();
                 let same = there.is_some() && same_file(src, dst);
                 (there, same)
             }
@@ -307,11 +311,11 @@ impl Plan {
             Some(d) if meta.is_dir() && d.is_dir() && !is_reparse(&d) => {
                 self.src_dirs.push(src.into());
                 let items: Vec<(OsString, std::io::Result<std::fs::Metadata>)> =
-                    std::fs::read_dir(src).map_err(|_| HasLink)?.flatten().map(|e| (e.file_name(), e.metadata())).collect();
+                    std::fs::read_dir(exact(src)).and_then(|rd| rd.map(|e| e.map(|e| (e.file_name(), e.metadata()))).collect()).map_err(|_| HasLink)?;
                 // each folder listed once instead of up to four opens per item, unless the destination
                 // holds far more than comes in; an item the listings can't answer for is looked at on its own
                 let most = items.len().saturating_mul(64);
-                let listed: HashMap<OsString, std::fs::Metadata> = std::fs::read_dir(dst)
+                let listed: HashMap<OsString, std::fs::Metadata> = std::fs::read_dir(exact(dst))
                     .map(|r| r.take(most + 1).flatten().filter_map(|e| Some((e.file_name(), e.metadata().ok()?))).collect())
                     .unwrap_or_default();
                 let ids = (listed.len() <= most).then(|| listed_ids(src).zip(listed_ids(dst))).flatten();
@@ -364,13 +368,14 @@ impl Plan {
         self.new_dirs.push((src.into(), dst.into()));
         let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
         while let Some((from, to)) = stack.pop() {
-            let rd = std::fs::read_dir(&from).map_err(|_| HasLink)?;
-            for e in rd.flatten() {
+            let rd = std::fs::read_dir(exact(&from)).map_err(|_| HasLink)?;
+            for e in rd {
+                let e = e.map_err(|_| HasLink)?;
                 let m = e.metadata().map_err(|_| HasLink)?;
                 if is_reparse(&m) {
                     return Err(HasLink);
                 }
-                let (a, b) = (e.path(), to.join(e.file_name()));
+                let (a, b) = (from.join(e.file_name()), to.join(e.file_name()));
                 if m.is_dir() {
                     self.dirs.push(b.clone());
                     self.new_dirs.push((a.clone(), b.clone()));
@@ -409,7 +414,7 @@ impl Plan {
                         _ => None,
                     };
                     let dst = match wanted {
-                        Some(w) if !self.taken.contains(&key(&w)) && std::fs::symlink_metadata(&w).is_err() => w,
+                        Some(w) if !self.taken.contains(&key(&w)) && std::fs::symlink_metadata(exact(&w)).is_err() => w,
                         Some(w) => self.free_name(&w, c.src_dir),
                         None => self.free_name(&c.dst, c.src_dir),
                     };
@@ -417,8 +422,18 @@ impl Plan {
                         self.taken.insert(key(&dst));
                         self.undo.push((job.src.clone(), dst.clone()));
                         self.jobs.push(Job { dst, ..job });
-                    } else if self.new_tree(&c.src, &dst).is_ok() {
-                        self.undo.push((c.src.clone(), dst));
+                    } else {
+                        let planned = (self.dirs.len(), self.new_dirs.len(), self.jobs.len());
+                        if self.new_tree(&c.src, &dst).is_ok() {
+                            self.undo.push((c.src.clone(), dst));
+                        } else {
+                            // half a folder is not copied: the shell gets it whole
+                            self.dirs.truncate(planned.0);
+                            self.new_dirs.truncate(planned.1);
+                            self.jobs.truncate(planned.2);
+                            self.taken.insert(key(&dst));
+                            self.apart.push(DirFallback { src: c.src.clone(), parent: dst.parent().unwrap_or(Path::new("")).to_path_buf(), dst });
+                        }
                     }
                 }
             }
@@ -435,7 +450,7 @@ impl Plan {
         };
         (2..)
             .map(|n| dir.join(format!("{stem} ({n}){ext}")))
-            .find(|p| !self.taken.contains(&key(p)) && std::fs::symlink_metadata(p).is_err())
+            .find(|p| !self.taken.contains(&key(p)) && std::fs::symlink_metadata(exact(p)).is_err())
             .expect("a free name")
     }
 }
@@ -444,13 +459,14 @@ impl Plan {
 fn check_tree(dir: &Path) -> Result<(), HasLink> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        for e in std::fs::read_dir(&d).map_err(|_| HasLink)?.flatten() {
+        for e in std::fs::read_dir(exact(&d)).map_err(|_| HasLink)? {
+            let e = e.map_err(|_| HasLink)?;
             let m = e.metadata().map_err(|_| HasLink)?;
             if is_reparse(&m) {
                 return Err(HasLink);
             }
             if m.is_dir() {
-                stack.push(e.path());
+                stack.push(d.join(e.file_name()));
             }
         }
     }
@@ -458,10 +474,10 @@ fn check_tree(dir: &Path) -> Result<(), HasLink> {
 }
 
 /// Plans `sources` into `dest_dir`: what goes where, and what clashes.
-fn plan(sources: &[PathBuf], dest_dir: &Path, rename: bool) -> Plan {
+fn plan(sources: &[PathBuf], dest_dir: &Path, rename: bool, names: &Names) -> Plan {
     let mut p = Plan::default();
     for s in sources {
-        p.top(s, dest_dir, rename);
+        p.top(s, dest_dir, rename, names.get(s).map(|n| n.as_os_str()));
     }
     p
 }
@@ -591,30 +607,35 @@ unsafe extern "system" fn on_chunk(msg: *const COPYFILE2_MESSAGE, ctx: *const co
 fn hold_source(src: &Path) -> Option<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_SHARE_READ_WRITE: u32 = 1 | 2;
-    std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ_WRITE).open(src).ok()
+    std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ_WRITE).open(exact(src)).ok()
 }
 
 /// Sources at least this big are held while they are copied ([`hold_source`]).
 const HOLD_MIN: u64 = 1 << 20;
 
 /// Restartable copies use smaller chunks and are much slower with an SMB source or destination (issue 938).
-/// A network copy cut off by a crash starts that file over; the journal still skips completed files.
+/// A network copy cut off by a crash starts that file over; the journal still skips completed files. So does one that goes past the
+/// cache ([`past_cache`]): a restartable copy writes through the cache whatever else it is asked (measured: as long to write back with
+/// both flags as through the cache alone), and starting over costs an NVMe drive about a second for every 2 GB. The resume asks this
+/// same question, so it never takes such a file's partial copy for one that can be carried on.
 fn copies_restartably(journal: bool, size: u64, src: &Path, dst: &Path) -> bool {
-    journal && size >= RESTARTABLE_MIN && !crate::drives::is_network_path(src) && !crate::drives::is_network_path(dst)
+    journal && size >= RESTARTABLE_MIN && !crate::drives::is_network_path(src) && !crate::drives::is_network_path(dst) && !past_cache(size, src, dst)
 }
 
 /// `restart`: carry on a restartable copy into an existing partial `dst`.
 fn copy_file(src: &Path, dst: &Path, size: u64, run: &Run, restart: bool) -> windows::core::Result<()> {
     // (let go when this returns: a move deletes the source after it). Only a file big enough to take a while is held: the second
-    // handle more than doubled the time of each small file (10,000 files of 4 KB to another NVMe: 2.46 s held, 1.03 s not;
-    // robocopy /MT:16 0.97 s), most likely because CopyFile2 then can't take its oplock on the source, and a file copied in well
+    // handle more than doubled the time of each small file (10,000 files of 4 KB to another NVMe: 2.46 s held, 1.03 s not),
+    // most likely because CopyFile2 then can't take its oplock on the source, and a file copied in well
     // under a millisecond has no time to be deleted halfway (issue 608 was about big files).
     let _held = (size >= HOLD_MIN).then(|| hold_source(src)).flatten();
     let (s, d) = (long_path(src), long_path(dst));
-    // Buffered, like Explorer: unbuffered writes of big files measured twice as slow
-    // (1 GB: 755 ms against Windows' 348 ms; buffered 285 against 265).
     let mut flags = if restart { 0 } else { COPY_FILE_FAIL_IF_EXISTS.0 };
-    if copies_restartably(run.restartable, size, src, dst) {
+    if past_cache(size, src, dst) {
+        flags |= COPY_FILE_NO_BUFFERING.0;
+    }
+    let restartable = copies_restartably(run.restartable, size, src, dst);
+    if restartable {
         flags |= COPY_FILE_RESTARTABLE.0;
     }
     let ctx = FileCtx { run, name: src, sent: Cell::new(0) };
@@ -625,10 +646,64 @@ fn copy_file(src: &Path, dst: &Path, size: u64, run: &Run, restart: bool) -> win
         pProgressRoutine: Some(on_chunk),
         pvCallbackContext: &ctx as *const FileCtx as *mut core::ffi::c_void,
     };
-    let r = unsafe { CopyFile2(PCWSTR(s.as_ptr()), PCWSTR(d.as_ptr()), Some(&params)) };
+    let mut r = Err(windows::core::Error::from(E_INVALIDARG));
+    if !restartable && big_blocks(size, src, dst) {
+        let big = COPYFILE2_EXTENDED_PARAMETERS_V2 {
+            dwSize: std::mem::size_of::<COPYFILE2_EXTENDED_PARAMETERS_V2>() as u32,
+            dwCopyFlags: params.dwCopyFlags,
+            pfCancel: params.pfCancel,
+            pProgressRoutine: params.pProgressRoutine,
+            pvCallbackContext: params.pvCallbackContext,
+            ioDesiredSize: BIG_BLOCK,
+            ..Default::default()
+        };
+        // (the first fields are the older structure's: `dwSize` tells Windows which of the two it was given)
+        r = unsafe { CopyFile2(PCWSTR(s.as_ptr()), PCWSTR(d.as_ptr()), Some((&raw const big).cast())) };
+    }
+    // small files, and Windows 10, which does not know the newer structure and refuses it before it touches a file
+    if r.as_ref().is_err_and(|e| e.code() == E_INVALIDARG) {
+        r = unsafe { CopyFile2(PCWSTR(s.as_ptr()), PCWSTR(d.as_ptr()), Some(&params)) };
+    }
     // whatever the callback didn't count (an empty file reports no chunk)
     run.add(size.max(1).saturating_sub(ctx.sent.get()), None);
     r
+}
+
+/// How much Windows is asked to read and write at a time for a file that is worth it ([`big_blocks`]).
+const BIG_BLOCK: u32 = 16 << 20;
+
+/// Whether a copy is asked for in blocks of [`BIG_BLOCK`] and not in Windows' own, smaller ones: a file of 64 MB or more between
+/// internal NVMe drives, or inside one. Measured 2026-12-26 from one NVMe drive to another, the source in the file cache already, own
+/// blocks / 16 MB: 4.3 GB past the cache 2.3 s / 1.0 s, 1 GB through it 0.24 s / 0.21 s; 8, 32 and 64 MB were no better. On a slow disk
+/// or a network a block that size would take long, and the progress and Cancel wait for it, so there it stays Windows' choice.
+fn big_blocks(size: u64, src: &Path, dst: &Path) -> bool {
+    size >= 64 << 20 && [src, dst].iter().all(|p| is_nvme(crate::drives::disk_kind(p)) && is_nvme(kind_for(p)))
+}
+
+/// A file of at least this size is written past the file cache where the disks allow it ([`past_cache`]).
+const PAST_CACHE_MIN: u64 = 2 << 30;
+
+/// Whether a file of `size` bytes skips the file cache (`COPY_FILE_NO_BUFFERING`): the very big ones, from one internal NVMe drive to
+/// another.
+///
+/// Through the cache such a copy is reported done long before it is on the disk: Windows writes the cache back for up to a minute
+/// afterwards, while the disk stays busy and the cache has pushed out what other programs had in it. Measured 2026-12-26, NVMe to
+/// NVMe, done / on the disk: a 4.3 GB file 1.7 s / 28 s through the cache and 1.7 to 1.8 s / the same past it; four files of 2 GB at
+/// once 1.6 s / 23 to 28 s and 1.5 to 1.7 s / the same.
+///
+/// Everything else keeps the cache. A 1 GB file is done in 0.3 s there and takes 0.5 s past it. Inside one drive it made no
+/// difference for the big files (3 to 10 s either way), and 120 files of about 27 MB copied at once took 0.75 s through the cache and
+/// 1.4 s past it. A disk that is not known to be an internal NVMe drive may be slower than the memory and would hold the copy up.
+fn past_cache(size: u64, src: &Path, dst: &Path) -> bool {
+    // (asked of Windows, not of the kind chosen by hand in Settings › Advanced, except that a drive marked as anything else there
+    // is taken at that word)
+    size >= PAST_CACHE_MIN
+        && volume_key(src) != volume_key(dst)
+        && [src, dst].iter().all(|p| is_nvme(crate::drives::disk_kind(p)) && is_nvme(kind_for(p)))
+}
+
+fn is_nvme(kind: crate::drives::DiskKind) -> bool {
+    matches!(kind, crate::drives::DiskKind::NvmeSsd | crate::drives::DiskKind::DramlessSsd)
 }
 
 /// Moves `from` over `to` (replacing it when asked), clearing a read-only flag in the way.
@@ -657,7 +732,7 @@ fn part_name(dst: &Path, tag: &str) -> PathBuf {
 /// A copy into `to`; a resumed one carries on, and starts over if Windows can't (the partial
 /// file is removed first).
 fn copy_or_resume(j: &Job, to: &Path, run: &Run) -> windows::core::Result<()> {
-    if j.resume && std::fs::symlink_metadata(to).is_ok() {
+    if j.resume && std::fs::symlink_metadata(exact(to)).is_ok() {
         match copy_file(&j.src, to, j.size, run, true) {
             Ok(()) => {
                 log::info!("fastcopy: carried on {} where it stopped", j.dst.display());
@@ -666,7 +741,7 @@ fn copy_or_resume(j: &Job, to: &Path, run: &Run) -> windows::core::Result<()> {
             Err(e) if run.cancelled() => return Err(e),
             Err(e) => {
                 log::info!("fastcopy: resume of {} failed ({e}), copying it again", j.dst.display());
-                let _ = std::fs::remove_file(to);
+                let _ = std::fs::remove_file(exact(to));
             }
         }
     }
@@ -731,16 +806,24 @@ fn run_job_inner(j: &Job, run: &Run) -> windows::core::Result<()> {
         Op::Copy if j.replace => {
             let tmp = part_name(&j.dst, &run.tag);
             if !j.resume {
-                let _ = std::fs::remove_file(&tmp);
+                let _ = std::fs::remove_file(exact(&tmp));
             }
             copy_or_resume(j, &tmp, run)?;
             drop_wsl_zone(&tmp);
             move_into_place(&tmp, &j.dst, true).inspect_err(|_| {
-                let _ = std::fs::remove_file(&tmp);
+                let _ = std::fs::remove_file(exact(&tmp));
             })
         }
         Op::Copy => copy_or_resume(j, &j.dst, run),
     }
+}
+
+/// A folder whose destination `mkdir` failed, handed to the shell in its existing parent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DirFallback {
+    src: PathBuf,
+    parent: PathBuf,
+    dst: PathBuf,
 }
 
 /// What a transfer did here: undo pairs, files copied (source, copy), and what is left for
@@ -748,20 +831,28 @@ fn run_job_inner(j: &Job, run: &Run) -> windows::core::Result<()> {
 #[derive(Default)]
 pub struct Outcome {
     pub undo: Vec<(PathBuf, PathBuf)>,
-    /// Single files that failed here: (source, destination folder).
+    /// Single files that failed here: (source, the destination the plan gave it, its new name included).
     pub failed: Vec<(PathBuf, PathBuf)>,
+    /// Outermost folders whose destination `mkdir` failed (issue 3637).
+    failed_dirs: Vec<DirFallback>,
     /// Top-level sources the shell should transfer whole.
     pub whole: Vec<PathBuf>,
     copied: Vec<(PathBuf, PathBuf)>,
+    /// Number of pairs at the start of `copied` that finished before the interruption.
+    before_resume: usize,
     src_dirs: Vec<PathBuf>,
+    /// (source folder, the folder made for it).
+    new_dirs: Vec<(PathBuf, PathBuf)>,
     cancelled: bool,
+    /// Windows' ransomware protection kept a new folder from being made (`protected`).
+    blocked: bool,
 }
 
 /// Plans, asks about conflicts, journals the plan and runs a transfer with our engine (`rename`
 /// = a move on one volume). Everything it can't do is in the returned leftovers. The journal is
 /// returned open: the caller closes it once `finish` is done (a crash before that leaves it).
 fn execute(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Tracker, threads: usize, rename: bool) -> (Outcome, Option<Jr>) {
-    let mut p = plan(sources, dest_dir, rename);
+    let mut p = plan(sources, dest_dir, rename, &tracker.names.lock().unwrap());
     if !p.conflicts.is_empty() {
         let list: Vec<Conflict> = p.conflicts.iter().map(|c| c.0.clone()).collect();
         let answers = match &tracker.ask {
@@ -805,23 +896,97 @@ fn short_of_room(need: u64, sources: &[PathBuf], dir: &Path) -> Option<u64> {
     if free >= need || total == 0 {
         return None;
     }
-    let compressed = std::fs::metadata(dir).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_COMPRESSED.0 != 0);
+    let compressed = std::fs::metadata(exact(dir)).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_COMPRESSED.0 != 0);
     let root = format!("{}\\", volume_key(dir));
-    let shared = sources.iter().all(|s| same_volume(s, dir)) && crate::drives::label_and_fs_of(Path::new(&root)).is_some_and(|(_, fs)| fs == "ReFS");
+    let shared = by_volume(sources, dir).1.is_empty() && crate::drives::label_and_fs_of(Path::new(&root)).is_some_and(|(_, fs)| fs == "ReFS");
     (!compressed && !shared).then_some(free)
+}
+
+/// Creates the plan's folders parent-first and returns the outermost destination paths that could
+/// not be created, and whether Windows' ransomware protection refused one (`protected`).
+fn make_dirs(dirs: &[PathBuf], mut mkdir: impl FnMut(&Path) -> std::io::Result<()>) -> (Vec<PathBuf>, bool) {
+    let mut order: Vec<&PathBuf> = dirs.iter().collect();
+    order.sort_by_key(|d| d.components().count());
+    let mut failed: Vec<PathBuf> = Vec::new();
+    let mut blocked = false;
+    for d in order {
+        if failed.iter().any(|f| d.starts_with(f)) {
+            continue;
+        }
+        if let Err(e) = mkdir(d) {
+            if e.kind() == std::io::ErrorKind::AlreadyExists && std::fs::symlink_metadata(exact(d)).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            log::warn!("fastcopy: mkdir {}: {e}", d.display());
+            blocked = blocked || d.parent().is_some_and(|parent| crate::protected::refused(parent, &e));
+            failed.push(d.clone());
+        }
+    }
+    (failed, blocked)
+}
+
+/// Turns outermost failed destination folders into shell fallbacks and prunes their child jobs,
+/// folder metadata and undo records while keeping journal job indices aligned.
+fn prune_failed_dirs(p: &mut Plan, failed_dirs: &[PathBuf], journal: &mut Option<(&Jr, Vec<usize>)>) -> Vec<DirFallback> {
+    if failed_dirs.is_empty() {
+        return Vec::new();
+    }
+    let mut fallbacks = Vec::new();
+    let mut handed: Vec<PathBuf> = Vec::new();
+    for d in failed_dirs {
+        let Some((src, _)) = p.new_dirs.iter().find(|(_, dst)| dst == d) else {
+            continue;
+        };
+        let Some(parent) = d.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            continue;
+        };
+        fallbacks.push(DirFallback { src: src.clone(), parent: parent.to_path_buf(), dst: d.clone() });
+        handed.push(d.clone());
+    }
+    if handed.is_empty() {
+        return fallbacks;
+    }
+    let under = |path: &Path| handed.iter().any(|d| path.starts_with(d));
+    if let Some((_, ix)) = journal.as_mut() {
+        let mut kept_jobs = Vec::with_capacity(p.jobs.len());
+        let mut kept_ix = Vec::with_capacity(ix.len());
+        for (j, i) in std::mem::take(&mut p.jobs).into_iter().zip(std::mem::take(ix)) {
+            if !under(&j.dst) {
+                kept_jobs.push(j);
+                kept_ix.push(i);
+            }
+        }
+        p.jobs = kept_jobs;
+        *ix = kept_ix;
+    } else {
+        p.jobs.retain(|j| !under(&j.dst));
+    }
+    p.new_dirs.retain(|(_, dst)| !under(dst));
+    p.undo.retain(|(_, dst)| !under(dst));
+    fallbacks
 }
 
 /// Creates the plan's folders and runs its jobs (already ordered) on `threads` threads.
 /// `journal`: where finished jobs are recorded, with each job's index in the journal.
 /// `already`: (source, copy) pairs done before (a resumed job), checked and finished like the
 /// rest.
-fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr, Vec<usize>)>, already: Vec<(PathBuf, PathBuf)>) -> Outcome {
-    for d in &p.dirs {
-        if let Err(e) = std::fs::create_dir(d) {
-            if e.kind() != std::io::ErrorKind::AlreadyExists {
-                log::warn!("fastcopy: mkdir {}: {e}", d.display());
-            }
-        }
+fn run_jobs(p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr, Vec<usize>)>, already: Vec<(PathBuf, PathBuf)>) -> Outcome {
+    run_jobs_with_mkdir(p, tracker, threads, journal, already, |d| std::fs::create_dir(exact(d)))
+}
+
+fn run_jobs_with_mkdir(
+    mut p: Plan,
+    tracker: &Tracker,
+    threads: usize,
+    mut journal: Option<(&Jr, Vec<usize>)>,
+    already: Vec<(PathBuf, PathBuf)>,
+    mkdir: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Outcome {
+    let (failed_dir_paths, blocked) = make_dirs(&p.dirs, mkdir);
+    let mut failed_dirs = prune_failed_dirs(&mut p, &failed_dir_paths, &mut journal);
+    failed_dirs.append(&mut p.apart);
+    if let Some((jr, _)) = journal.as_ref().filter(|_| !p.dirs.is_empty()) {
+        jr.begin();
     }
     let jobs = std::mem::take(&mut p.jobs);
     let tag = journal.as_ref().and_then(|(jr, _)| jr.path.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| std::process::id().to_string());
@@ -873,7 +1038,7 @@ fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr
     let cancelled = run.cancelled();
     // folder attributes (hidden, read-only, …) once their contents are in
     for (src, dst) in &p.new_dirs {
-        if let Ok(m) = std::fs::metadata(src) {
+        if let Ok(m) = std::fs::metadata(exact(src)) {
             use std::os::windows::fs::MetadataExt;
             let w = long_path(dst);
             unsafe {
@@ -885,7 +1050,7 @@ fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr
         .into_inner()
         .unwrap()
         .into_iter()
-        .filter_map(|i| jobs[i].dst.parent().map(|d| (jobs[i].src.clone(), d.to_path_buf())))
+        .map(|i| (jobs[i].src.clone(), jobs[i].dst.clone()))
         .collect();
     let done_indices = done.into_inner().unwrap();
     let done_pairs: HashSet<(&Path, &Path)> = done_indices.iter().map(|&i| (jobs[i].src.as_path(), jobs[i].dst.as_path())).collect();
@@ -901,9 +1066,10 @@ fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr
             }
         })
         .collect();
+    let before_resume = already.len();
     let mut copied = already;
     copied.extend(done_indices.into_iter().filter(|&i| jobs[i].op == Op::Copy).map(|i| (jobs[i].src.clone(), jobs[i].dst.clone())));
-    Outcome { undo, failed, whole: p.whole, copied, src_dirs: p.src_dirs, cancelled }
+    Outcome { undo, failed, failed_dirs, whole: p.whole, copied, before_resume, src_dirs: p.src_dirs, new_dirs: p.new_dirs, cancelled, blocked }
 }
 
 /// Tells the shell once about each folder a transfer changed: the sources' folders, then the destination. Once per folder, not per
@@ -929,39 +1095,77 @@ pub fn copy(sources: &[PathBuf], dest_dir: &Path, tracker: &Tracker, threads: us
     out
 }
 
+/// `paths` with each item's own name written out where it is given in its short form; the folder part stays as it was given.
+fn own_names(paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .zip(crate::wide::long_names(paths))
+        .map(|(s, long)| match long.file_name() {
+            Some(name) if s.file_name() != Some(name) => s.with_file_name(name),
+            _ => s.clone(),
+        })
+        .collect()
+}
+
+/// A destination that is gone is made again: Undo of a move that merged folders moves files back into the source folder the
+/// merge removed once it was empty (issue 1632: "Undo fails after a folder-merge Move"). Nothing else asks for a folder that
+/// does not exist; one the user cannot write to still fails afterwards, as before.
+pub(crate) fn make_again(dest_dir: &Path) {
+    if on_a_drive(dest_dir) && !exact(dest_dir).exists() {
+        let _ = std::fs::create_dir_all(exact(dest_dir));
+    }
+}
+
+/// Whether `p` is a whole path on a drive or a network share. (A phone's or a server's folder has a name of the shell's, `::{…}\…`,
+/// whose second letter is a colon too.)
+fn on_a_drive(p: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    p.is_absolute() && matches!(p.components().next(), Some(Component::Prefix(d)) if matches!(d.kind(), Prefix::Disk(_) | Prefix::UNC(..)))
+}
+
 /// Copy or move with our engine where it can, the shell engine for the rest. Returns like
 /// `fileops::transfer_tracked`; undo pairs land in `tracker.results`. A verification failure
 /// is an `Err` (the copies stay).
 pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+    // an item arrives under the last part of its path: that has to be its own name, not its short one (issue 4924). Its folder stays
+    // as the caller wrote it: it is compared with the destination, and the names asked for are found by the path
+    let sources: &[PathBuf] = &own_names(sources);
+    // the names a conflict answer gave are keyed by the items as the caller named them: their keys get the same own names, or
+    // "Keep both" and "Rename" lost their new names where an item was given in its short form (CI's run of #5683)
+    {
+        let mut names = tracker.names.lock().unwrap();
+        if !names.is_empty() {
+            let (keys, values): (Vec<_>, Vec<_>) = names.drain().unzip();
+            names.extend(own_names(&keys).into_iter().zip(values));
+        }
+    }
     // A folder into itself or one of its own subfolders is refused here, before the destination is made or a byte is read (issue 3283):
     // the plan below only compared names, and what it let through reached an engine that walks what it has just written.
     crate::fileops::refuse_into_own_folder(sources, dest_dir)?;
     let _watch_guard = (kind == Transfer::Move).then(|| crate::watch::suspend_under(sources));
-    // A destination that is gone is made again: Undo of a move that merged folders moves files back into the source folder the
-    // merge removed once it was empty (issue 1632: "Undo fails after a folder-merge Move"). Nothing else asks for a folder that
-    // does not exist; one the user cannot write to still fails below, as before.
-    if !dest_dir.exists() && local_fs(dest_dir) {
-        let _ = std::fs::create_dir_all(dest_dir);
-    }
+    make_again(dest_dir);
     // pasting where the items already are ("x - Copy"), and anything not on a plain file
     // system path: the shell's way
     let same_dir = sources.iter().all(|s| s.parent() == Some(dest_dir));
     if same_dir || !local_fs(dest_dir) || !sources.iter().all(|s| local_fs(s)) {
         return crate::fileops::transfer_tracked(kind, sources, dest_dir, tracker);
     }
-    let (here, there): (Vec<PathBuf>, Vec<PathBuf>) = sources.iter().cloned().partition(|s| kind == Transfer::Move && same_volume(s, dest_dir));
+    let (here, there) = if kind == Transfer::Move { by_volume(sources, dest_dir) } else { (Vec::new(), sources.to_vec()) };
     let mut ok = true;
+    // Cancel at a question (a taken name, no room) is an answer to one part only; it is meant for the whole move
+    let mut cancelled = false;
     if !here.is_empty() {
         // one thread: renames into one folder from several threads at once wait on each other in NTFS (2,000 files from a folder
         // of 50,000 into its subfolder: 42.7 s on 4 threads, 0.59 s on 1, where a plain loop of renames takes 0.61 s)
         let (out, jr) = execute(Transfer::Move, &here, dest_dir, &tracker, 1, true);
+        cancelled = out.cancelled;
         let r = finish(Transfer::Move, &here, dest_dir, &tracker, out);
         if let Some(j) = jr {
             j.close();
         }
         ok &= r?;
     }
-    if !there.is_empty() && !tracker.cancel.load(Ordering::Relaxed) {
+    if !there.is_empty() && !cancelled && !tracker.cancel.load(Ordering::Relaxed) {
         let threads = threads_for(&there, dest_dir);
         let (out, jr) = execute(kind, &there, dest_dir, &tracker, threads, false);
         let r = finish(kind, &there, dest_dir, &tracker, out);
@@ -977,6 +1181,24 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: A
 /// After our engine: the shell for the leftovers, verification, and for moves the removal of
 /// what was moved.
 fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tracker>, out: Outcome) -> anyhow::Result<bool> {
+    // A move between drives has only copied so far: the originals go at the end, below. Whatever ends it before that (Cancel, a drive
+    // that went away) leaves copies, and Undo has to know: taken for moved items, they were moved back onto their own originals, with
+    // a question about each or a "(2)" beside it.
+    if kind == Transfer::Move {
+        let copied: HashSet<&Path> = out.copied.iter().flat_map(|(_, to)| to.ancestors().take_while(|a| *a != dest_dir)).collect();
+        // (a folder with something in it that the shell is about to move is no plain copy)
+        let left = out.failed.iter().map(|(_, to)| to).chain(out.failed_dirs.iter().map(|f| &f.dst));
+        let left: HashSet<&Path> = if out.cancelled { HashSet::new() } else { left.flat_map(|to| to.ancestors()).collect() };
+        let made = out.undo.iter().map(|(_, to)| to).filter(|to| copied.contains(to.as_path()) && !left.contains(to.as_path()));
+        tracker.copies.lock().unwrap().extend(made.cloned());
+    }
+    // Kept out by Windows' ransomware protection: said here, before the leftovers go to the shell's engine. That one runs in this
+    // program too, so it is refused as well, and its window blames another program for it ("Folder In Use", issue 5494). An empty
+    // folder left nothing over at all, and the card said that it was copied. The sources stay as they are.
+    if !out.cancelled && (out.blocked || ((!out.failed.is_empty() || !out.failed_dirs.is_empty() || !out.whole.is_empty()) && crate::protected::refuses(dest_dir))) {
+        tracker.results.lock().unwrap().extend(out.undo.iter().filter(|(_, to)| exact(to).exists()).cloned());
+        return Err(crate::protected::Blocked.into());
+    }
     tracker.results.lock().unwrap().extend(out.undo.iter().cloned());
     if out.cancelled || tracker.cancel.load(Ordering::Relaxed) {
         return Ok(false);
@@ -993,16 +1215,55 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
     if !out.whole.is_empty() {
         ok &= absorb_no_shell(crate::fileops::transfer_tracked(kind, &out.whole, dest_dir, tracker.clone()), out.whole.len(), &mut left)?;
     }
-    // failed single files: one shell call per destination folder
-    let mut by_dir: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
-    for (f, d) in &out.failed {
-        match by_dir.iter_mut().find(|(x, _)| x == d) {
-            Some((_, v)) => v.push(f.clone()),
-            None => by_dir.push((d.clone(), vec![f.clone()])),
+    // failed folders (mkdir refused): one shell call per existing destination parent (issue 3637)
+    let mut dirs_by_parent: Vec<(PathBuf, Vec<&DirFallback>)> = Vec::new();
+    for f in &out.failed_dirs {
+        match dirs_by_parent.iter_mut().find(|(p, _)| p == &f.parent) {
+            Some((_, v)) => v.push(f),
+            None => dirs_by_parent.push((f.parent.clone(), vec![f])),
         }
     }
-    for (d, fs) in by_dir {
+    let mut files = out.failed.clone();
+    for (parent, group) in dirs_by_parent {
         let t = leftover_tracker(tracker);
+        let mut srcs = Vec::with_capacity(group.len());
+        for f in &group {
+            srcs.push(f.src.clone());
+            leftover_name(&t, &f.src, &f.dst);
+        }
+        // the files refused beside them go in the same call: a folder and a file pasted together into Program Files asked for
+        // administrator rights twice (issue 5899)
+        files.retain(|(f, to)| {
+            let beside = to.parent() == Some(parent.as_path());
+            if beside {
+                srcs.push(f.clone());
+                leftover_name(&t, f, to);
+            }
+            !beside
+        });
+        ok &= absorb_no_shell(crate::fileops::transfer_tracked(kind, &srcs, &parent, t.clone()), srcs.len(), &mut left)?;
+        // a new folder's own undo covers what lands inside it. Asked of the planned parent, not of the paths the shell reports: those
+        // are long names, and a destination given in its short form would never match
+        if !out.undo.iter().any(|(_, made)| crate::fileops::name_inside(&parent, made)) {
+            tracker.results.lock().unwrap().append(&mut t.results.lock().unwrap());
+        }
+    }
+    // the other failed files: one shell call per destination folder
+    let mut by_dir: Vec<(PathBuf, Vec<(PathBuf, PathBuf)>)> = Vec::new();
+    for (f, to) in &files {
+        let Some(d) = to.parent() else { continue };
+        match by_dir.iter_mut().find(|(x, _)| x == d) {
+            Some((_, v)) => v.push((f.clone(), to.clone())),
+            None => by_dir.push((d.to_path_buf(), vec![(f.clone(), to.clone())])),
+        }
+    }
+    for (d, files) in by_dir {
+        let t = leftover_tracker(tracker);
+        // under the name the plan gave each: "Keep both" had picked a free one, and the shell got the plain name, the taken one
+        for (f, to) in &files {
+            leftover_name(&t, f, to);
+        }
+        let fs: Vec<PathBuf> = files.into_iter().map(|(f, _)| f).collect();
         ok &= absorb_no_shell(crate::fileops::transfer_tracked(kind, &fs, &d, t), fs.len(), &mut left)?;
     }
     // checks: asked for, or a move about to delete its sources
@@ -1010,24 +1271,44 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
         (Verify::Off, Transfer::Move) => Verify::Quick,
         (m, _) => m,
     };
-    let bad = check(&out.copied, mode, tracker);
-    if tracker.cancel.load(Ordering::Relaxed) {
+    // The journal says a copy finished (#864), but either file could have changed while
+    // the app was closed. Size and date alone cannot justify removing that original.
+    let bad = if kind == Transfer::Move && mode == Verify::Quick && out.before_resume != 0 {
+        let (earlier, now) = out.copied.split_at(out.before_resume);
+        let mut bad = check(kind, earlier, Verify::Full, tracker);
+        bad.extend(check(kind, now, mode, tracker));
+        bad
+    } else {
+        check(kind, &out.copied, mode, tracker)
+    };
+    // Pause on the last verification update must still hold the removal of the originals (#322).
+    if tracker.stopped() {
         return Ok(false);
     }
     if kind == Transfer::Move {
         // only sources whose copy checked out go; skipped and failed ones stay
         let bad_set: HashSet<&PathBuf> = bad.iter().collect();
-        let files: Vec<PathBuf> = out.copied.iter().filter(|(s, _)| !bad_set.contains(s)).map(|(s, _)| s.clone()).collect();
+        let moved: Vec<&(PathBuf, PathBuf)> = out.copied.iter().filter(|(s, _)| !bad_set.contains(s)).collect();
+        // (the last moment for it: the date goes with the originals)
+        keep_created_dates(&moved.iter().copied().chain(&out.new_dirs).collect::<Vec<_>>(), tracker);
+        let files: Vec<PathBuf> = moved.iter().map(|(s, _)| s.clone()).collect();
         // folders emptied by the move: merged ones, and whole ones copied across volumes
         let mut dirs: Vec<PathBuf> = out.src_dirs.clone();
         for (s, _) in &out.undo {
-            if s.is_dir() && sources.iter().any(|t| s.starts_with(t)) {
+            if exact(s).is_dir() && sources.iter().any(|t| s.starts_with(t)) {
                 walk_dirs(s, &mut dirs);
             }
         }
+        dirs.retain(|d| !out.failed_dirs.iter().any(|f| d.starts_with(&f.src)));
         dirs.sort_by_key(|d| d.components().count());
         dirs.dedup();
-        if !crate::fastdelete::remove_verified(&files, &dirs) {
+        // from here on originals go: what did not check out keeps its own
+        let kept: HashSet<&PathBuf> = out.copied.iter().filter(|(s, _)| bad_set.contains(s)).map(|(_, to)| to).collect();
+        tracker.copies.lock().unwrap().retain(|to| kept.contains(to));
+        if !crate::fastdelete::remove_verified_until(&files, &dirs, || tracker.stopped()) {
+            if tracker.cancel.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
             log::info!("fastcopy: some sources stay (skipped, failed or changed meanwhile)");
         }
     }
@@ -1050,7 +1331,21 @@ fn leftover_tracker(main: &Arc<Tracker>) -> Arc<Tracker> {
     let to = main.clone();
     let mut t = Tracker::new(Box::new(move |total, done, name| (to.on_progress)(total, done, name)), main.cancel.clone());
     t.paused = main.paused.clone();
+    *t.names.get_mut().unwrap() = main.names.lock().unwrap().clone();
     Arc::new(t)
+}
+
+/// The name the plan gave `src`'s copy at `dst`, for the shell's engine: its own name needs none.
+fn leftover_name(t: &Tracker, src: &Path, dst: &Path) {
+    let mut names = t.names.lock().unwrap();
+    match (dst.file_name(), src.file_name()) {
+        (Some(new), Some(own)) if new != own => {
+            names.insert(src.to_path_buf(), new.to_os_string());
+        }
+        _ => {
+            names.remove(src);
+        }
+    }
 }
 
 /// The answer of a leftover hand-over to the shell's engine, with "no shell is running" turned into a count of items left (`false`: not
@@ -1104,6 +1399,12 @@ impl Jr {
     fn sync(&self) {
         let _ = self.w.lock().unwrap().0.sync();
     }
+    /// The first file is about to be copied: making many folders can take a while, and the journal's date tells when it was at work
+    /// ([`Written`]).
+    fn begin(&self) {
+        let _ = self.w.lock().unwrap().0.record(&["T"]);
+        self.sync();
+    }
     /// The job ended (done, failed or cancelled by the user): nothing to resume.
     fn close(self) {
         let Jr { w, path } = self;
@@ -1138,6 +1439,9 @@ fn journal_start(kind: Transfer, rename: bool, verify: Verify, sources: &[PathBu
         }
         for x in &p.whole {
             w.record(&["W", &ps(x)])?;
+        }
+        for f in &p.apart {
+            w.record(&["A", &ps(&f.src), &ps(&f.dst)])?;
         }
         for j in &p.jobs {
             w.record(&["J", if j.op == Op::Copy { "c" } else { "r" }, b(j.replace), &j.size.to_string(), &ps(&j.src), &ps(&j.dst)])?;
@@ -1222,18 +1526,181 @@ pub fn discard(journal: &Path) {
     let _ = std::fs::remove_file(journal);
 }
 
+/// An interrupted job whose source is not there now (a camera card or a stick that is not plugged in, a share that is away). Nothing
+/// was changed and the job is kept, so that it can be carried on once the source is back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceAway {
+    /// The outermost folder (or the drive) that is missing.
+    pub at: PathBuf,
+}
+
+impl std::fmt::Display for SourceAway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is not there; the job is kept", self.at.display())
+    }
+}
+
+impl std::error::Error for SourceAway {}
+
+/// An interrupted job was carried on, but some of its items had been removed from the source in the meantime. The rest was done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemsGone {
+    pub kind: Transfer,
+    /// What could not be copied or moved: files, or a whole source when all of it is gone.
+    pub items: Vec<PathBuf>,
+    /// Of those files, the ones with something at the destination under their name. It may be the copy the cut left behind: Windows
+    /// reserves the full size before it copies, so a partial file looks complete.
+    pub maybe_cut: Vec<PathBuf>,
+}
+
+impl std::fmt::Display for ItemsGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} items are no longer at the source, the rest was done", self.items.len())
+    }
+}
+
+impl std::error::Error for ItemsGone {}
+
+/// Whether something is at `p` (a link counts, wherever it leads).
+fn there(p: &Path) -> bool {
+    std::fs::symlink_metadata(exact(p)).is_ok()
+}
+
+/// What an interrupted job still needs and does not find. `Err`: the source as a whole is away, so nothing should be touched.
+/// `finished`: the jobs the journal says were done. Shell items that a move already took are dropped from `p`.
+///
+/// WHY: every job without a source counted as "a move that already deleted it". Resumed with the camera card unplugged, a copy
+/// did nothing, said nothing and removed its journal, and the file it was cut off in stayed behind at its full size.
+fn items_gone(info: &Interrupted, p: &mut Plan, jobs: &[Job], finished: &HashSet<usize>) -> Result<ItemsGone, SourceAway> {
+    let gone_sources: HashSet<&Path> = info.sources.iter().map(PathBuf::as_path).filter(|s| !there(s)).collect();
+    // the source `p` belongs to, when all of it is gone: its files need no look of their own (each can take seconds on a dead share)
+    let gone_source = |p: &Path| p.ancestors().find(|a| gone_sources.contains(a)).map(Path::to_path_buf);
+    let mut out = ItemsGone { kind: info.kind, items: Vec::new(), maybe_cut: Vec::new() };
+    let mut any_there = false;
+    let mut first = None;
+    // `true`: `src` is needed and not there
+    let mut look = |src: &Path, done: &dyn Fn() -> bool| {
+        let whole = gone_source(src);
+        if whole.is_none() && there(src) {
+            any_there = true;
+            return false;
+        }
+        if done() {
+            return false;
+        }
+        first.get_or_insert_with(|| src.to_path_buf());
+        let item = whole.unwrap_or_else(|| src.to_path_buf());
+        if out.items.last() != Some(&item) {
+            out.items.push(item);
+        }
+        true
+    };
+    let mut cut = Vec::new();
+    for (i, j) in jobs.iter().enumerate() {
+        let missing = look(&j.src, &|| match j.op {
+            // a rename is done in one step: what is at the destination is the whole item
+            Op::Rename => finished.contains(&i) || there(&j.dst),
+            // A move deletes its sources only after every copy was recorded and checked, so without the record nobody knows
+            // whether the copy is whole.
+            Op::Copy => finished.contains(&i) && (info.kind == Transfer::Move || there(&j.dst)),
+        });
+        // (a replaced file is written under a temporary name, so the one at the destination is whole)
+        if missing && j.op == Op::Copy && !j.replace && there(&j.dst) {
+            cut.push(j.dst.clone());
+        }
+    }
+    // The shell's part is not in the journal item by item. It moves an item away only once it is all at the destination.
+    let mut shell = |src: &Path, dst: &Path| {
+        let missing = look(src, &|| info.kind == Transfer::Move && there(dst));
+        if missing && there(dst) {
+            cut.push(dst.to_path_buf());
+        }
+    };
+    for s in &p.whole {
+        shell(s, &info.dest.join(s.file_name().unwrap_or_default()));
+    }
+    for f in &p.apart {
+        shell(&f.src, &f.dst);
+    }
+    p.whole.retain(|s| !gone_sources.contains(s.as_path()));
+    p.apart.retain(|f| there(&f.src));
+    out.maybe_cut = cut;
+    let mut seen = HashSet::new();
+    out.items.retain(|i| seen.insert(i.clone()));
+    // Away, not removed: not even the folder a source was in is there, or nothing of the job is.
+    let away = out.items.iter().find(|i| gone_sources.contains(i.as_path()) && !i.parent().is_some_and(there)).cloned();
+    if let Some(away) = away.or(first.filter(|_| !any_there)) {
+        let at = away.ancestors().take_while(|a| !a.as_os_str().is_empty() && !there(a)).last().unwrap_or(&away).to_path_buf();
+        return Err(SourceAway { at });
+    }
+    Ok(out)
+}
+
+/// When an interrupted job wrote its files: from its start, which its journal's name tells, to the last record in it. A file is
+/// begun right after the record of the one before it, so what the cut left half done was made in this time too.
+struct Written {
+    from: SystemTime,
+    to: SystemTime,
+}
+
+impl Written {
+    fn of(journal: &Path, dest: &Path) -> Option<Written> {
+        // (a server's clock can be off by more; here the last records may have been lost with the program, a quarter of a second's worth)
+        let slack = Duration::from_secs(if crate::drives::is_network_path(dest) { 120 } else { 10 });
+        let started: u64 = journal.file_stem()?.to_str()?.split('-').nth(1)?.parse().ok()?;
+        let to = std::fs::metadata(journal).and_then(|m| m.modified()).ok()?;
+        Some(Written { from: SystemTime::UNIX_EPOCH + Duration::from_millis(started) - slack, to: to + slack })
+    }
+
+    /// The question about what is at `j`'s destination when this job did not put it there: a file made there by hand before the job
+    /// was carried on, or one on another stick that has the same letter now. It was taken for a partial copy and written over.
+    /// `None`: nothing there, a partial copy of this job, or the file the user already chose to replace, as it was then.
+    fn stranger(&self, kind: Transfer, j: &Job) -> Option<Conflict> {
+        let dst = std::fs::symlink_metadata(exact(&j.dst)).ok()?;
+        let src = std::fs::symlink_metadata(exact(&j.src)).ok()?;
+        if src.is_dir() && dst.is_dir() {
+            // (a folder that is only renamed: Windows refuses to put one over another, and the shell's engine merges the two)
+            return None;
+        }
+        let ours = if j.replace {
+            // (written beside it, under a temporary name: the file itself still has the date it was asked about with)
+            dst.modified().is_ok_and(|t| t <= self.to)
+        } else {
+            dst.created().is_ok_and(|t| self.from <= t && t <= self.to)
+        };
+        // (a finished copy whose record was lost, with dates of the source's)
+        if ours || (src.is_file() && same_meta(kind, &j.src, &j.dst)) {
+            return None;
+        }
+        Some(Conflict {
+            src: j.src.clone(),
+            dst: j.dst.clone(),
+            src_dir: src.is_dir(),
+            dst_dir: dst.is_dir(),
+            src_size: if src.is_dir() { 0 } else { src.len() },
+            dst_size: if dst.is_dir() { 0 } else { dst.len() },
+            src_time: src.modified().ok(),
+            dst_time: dst.modified().ok(),
+        })
+    }
+}
+
 /// Carries an interrupted job on with its original plan: no conflict is asked again. A file is
 /// skipped only when the journal says it finished (and its copy is checked in `finish` for every
 /// file, skipped or not). Anything else at a destination is a partial copy from the cut, and is
-/// replaced (through a temporary name, as always). Moves delete sources only after the check.
+/// replaced (through a temporary name, as always), or a file that came there since, which is asked
+/// about ([`Written::stranger`]). Moves delete sources only after the check.
+/// A source that is away ends in [`SourceAway`] with the journal kept, items removed from it in [`ItemsGone`].
 pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
-    let Some(l) = load(journal) else {
+    let Some(mut l) = load(journal) else {
         discard(journal);
         return Ok(true);
     };
     let tag = journal.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let mut p = Plan::default();
     let mut finished: HashSet<usize> = HashSet::new();
+    // answered with "skip" when the job was carried on before
+    let mut skipped: HashSet<usize> = HashSet::new();
     let mut jobs: Vec<Job> = Vec::new();
     for r in &l.records {
         match (r[0].as_str(), r.len()) {
@@ -1241,6 +1708,10 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
             ("N", 3) => p.new_dirs.push((PathBuf::from(&r[1]), PathBuf::from(&r[2]))),
             ("S", 2) => p.src_dirs.push(PathBuf::from(&r[1])),
             ("W", 2) => p.whole.push(PathBuf::from(&r[1])),
+            ("A", 3) => {
+                let dst = PathBuf::from(&r[2]);
+                p.apart.push(DirFallback { src: PathBuf::from(&r[1]), parent: dst.parent().unwrap_or(Path::new("")).to_path_buf(), dst });
+            }
             ("J", 6) => jobs.push(Job {
                 op: if r[1] == "r" { Op::Rename } else { Op::Copy },
                 replace: r[2] == "1",
@@ -1254,36 +1725,82 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
                     finished.insert(i);
                 }
             }
+            ("X", 2) => {
+                if let Ok(i) = r[1].parse() {
+                    skipped.insert(i);
+                }
+            }
             _ => {}
         }
     }
+    // before anything is changed: a job whose source is away stays exactly as it is
+    let gone = items_gone(&l.info, &mut p, &jobs, &(&finished | &skipped))?;
+    let written = Written::of(journal, &l.info.dest);
+    let (at, strangers): (Vec<usize>, Vec<Conflict>) =
+        jobs.iter().enumerate().filter(|(i, _)| !finished.contains(i) && !skipped.contains(i)).filter_map(|(i, j)| Some((i, written.as_ref()?.stranger(l.info.kind, j)?))).unzip();
+    let answers = match &tracker.ask {
+        _ if strangers.is_empty() => Some(Vec::new()),
+        Some(ask) => ask(&strangers),
+        None => Some(vec![Resolve::KeepBoth; strangers.len()]),
+    };
+    // (cancelled at the question: the job stays as it is, to be carried on later)
+    let Some(answers) = answers else { return Ok(false) };
+    p.taken = jobs.iter().map(|j| key(&j.dst)).collect();
+    // The answers go into the journal: cut off once more, the job goes on with them. Its last record is newer then, and a file that was
+    // asked about now would count as the job's own.
+    let mut plan_records: Vec<&mut Vec<String>> = l.records.iter_mut().filter(|r| r[0] == "J" && r.len() == 6).collect();
+    for ((i, c), answer) in at.into_iter().zip(&strangers).zip(answers) {
+        let j = &mut jobs[i];
+        match answer {
+            Resolve::Skip => {
+                skipped.insert(i);
+            }
+            Resolve::Replace if !c.mismatched() => j.replace = true,
+            other => {
+                let wanted = match other {
+                    Resolve::As(name) if plain_name(&name) => c.dst.with_file_name(name),
+                    _ => c.dst.clone(),
+                };
+                j.dst = if p.taken.contains(&key(&wanted)) || there(&wanted) { p.free_name(&wanted, c.src_dir) } else { wanted };
+                j.replace = false;
+                p.taken.insert(key(&j.dst));
+            }
+        }
+        plan_records[i][2] = if j.replace { "1" } else { "0" }.to_string();
+        plan_records[i][5] = ps(&j.dst);
+    }
+    l.records.retain(|r| r[0] != "X");
+    l.records.extend(skipped.iter().map(|i| vec!["X".to_string(), i.to_string()]));
     let mut already = Vec::new();
     let mut index = Vec::new();
     for (i, mut j) in jobs.into_iter().enumerate() {
-        let src_there = std::fs::symlink_metadata(&j.src).is_ok();
-        let dst_there = std::fs::symlink_metadata(&j.dst).is_ok();
+        if skipped.contains(&i) {
+            continue;
+        }
+        let src_there = std::fs::symlink_metadata(exact(&j.src)).is_ok();
+        let dst_there = std::fs::symlink_metadata(exact(&j.dst)).is_ok();
         match j.op {
             Op::Rename => {
                 if !src_there {
-                    continue; // renamed before the cut
+                    continue; // renamed before the cut, or in `gone`
                 }
             }
             Op::Copy => {
                 let tmp = part_name(&j.dst, &tag);
                 if !src_there {
-                    let _ = std::fs::remove_file(&tmp);
-                    continue; // a move that already deleted it: its copy checked out then
+                    let _ = std::fs::remove_file(exact(&tmp));
+                    continue; // a move that already deleted it (its copy checked out then), or in `gone`
                 }
                 if dst_there && finished.contains(&i) {
-                    let _ = std::fs::remove_file(&tmp);
+                    let _ = std::fs::remove_file(exact(&tmp));
                     already.push((j.src.clone(), j.dst.clone()));
                     continue;
                 }
-                if copies_restartably(true, j.size, &j.src, &j.dst) && (if j.replace { std::fs::symlink_metadata(&tmp).is_ok() } else { dst_there }) {
+                if copies_restartably(true, j.size, &j.src, &j.dst) && (if j.replace { std::fs::symlink_metadata(exact(&tmp)).is_ok() } else { dst_there }) {
                     // a restartable copy cut off mid-way: it carries on where it stopped
                     j.resume = true;
                 } else {
-                    let _ = std::fs::remove_file(&tmp);
+                    let _ = std::fs::remove_file(exact(&tmp));
                     // Replace a partial copy or the file the plan already meant to replace.
                     j.replace = j.replace || dst_there;
                 }
@@ -1294,7 +1811,7 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     }
     if !l.rename && l.info.kind == Transfer::Move {
         for s in &l.info.sources {
-            if s.is_dir() && !p.whole.contains(s) {
+            if exact(s).is_dir() && !p.whole.contains(s) {
                 walk_dirs(s, &mut p.src_dirs);
             }
         }
@@ -1310,6 +1827,13 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     // done, failed or cancelled by the user: either way nothing is left to resume
     jr.close();
     notify_folders(l.info.sources.iter().filter_map(|s| s.parent()), &l.info.dest);
+    for i in &gone.items {
+        log::warn!("fastcopy: {} is no longer there, left out", i.display());
+    }
+    // (cancelled, or failed for another reason: that is what the user is told)
+    if matches!(r, Ok(true)) && !gone.items.is_empty() {
+        return Err(gone.into());
+    }
     r
 }
 
@@ -1322,10 +1846,10 @@ pub const VERIFYING: &str = "Doğrulanıyor…";
 fn walk_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        if let Ok(rd) = std::fs::read_dir(&d) {
+        if let Ok(rd) = std::fs::read_dir(exact(&d)) {
             for e in rd.flatten() {
                 if e.file_type().is_ok_and(|t| t.is_dir()) {
-                    stack.push(e.path());
+                    stack.push(d.join(e.file_name()));
                 }
             }
         }
@@ -1333,8 +1857,51 @@ fn walk_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Gives `made` the created date of `from`, a file's or a folder's.
+///
+/// WHY: a move to another drive copies, and Windows gives every copy the moment it was made as its created date. With the original
+/// deleted, the real one was gone for good. Explorer keeps it when it moves (a copy that stays a copy is a new file there too).
+pub(crate) fn keep_created_date(from: &Path, made: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    // (a folder opens too; and a link itself, not the file it points at, which is somebody else's)
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let created = std::fs::symlink_metadata(exact(from))?.created()?;
+    let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    let f = std::fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).share_mode(7).custom_flags(flags).open(exact(made))?;
+    f.set_times(std::fs::FileTimes::new().set_created(created))
+}
+
+/// [`keep_created_date`] for all of a move, as many at once as it copied. A date that cannot be set (a share or a file system that
+/// takes none) holds nothing up: the item is moved all the same.
+fn keep_created_dates(pairs: &[&(PathBuf, PathBuf)], tracker: &Tracker) {
+    let Some((from, made)) = pairs.first() else { return };
+    let (next, failed) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    std::thread::scope(|s| {
+        for _ in 0..threads_for(std::slice::from_ref(from), made).min(pairs.len()) {
+            s.spawn(|| {
+                while let Some((from, made)) = pairs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if tracker.stopped() {
+                        return;
+                    }
+                    if let Err(e) = keep_created_date(from, made)
+                        && failed.fetch_add(1, Ordering::Relaxed) == 0
+                    {
+                        log::info!("move: {} keeps its new created date ({e})", made.display());
+                    }
+                }
+            });
+        }
+    });
+    let failed = failed.into_inner();
+    if failed > 1 {
+        log::info!("move: {failed} items keep their new created date");
+    }
+}
+
 /// Sources whose copy doesn't match.
-fn check(pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &Tracker) -> Vec<PathBuf> {
+fn check(kind: Transfer, pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &Tracker) -> Vec<PathBuf> {
     if mode == Verify::Off || pairs.is_empty() {
         return Vec::new();
     }
@@ -1348,16 +1915,30 @@ fn check(pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &Tracker) -> Vec<P
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {
+                // A folder can be on a different volume from its drive letter. Check each folder once per worker.
+                let mut exfat = HashMap::new();
                 loop {
-                    if tracker.cancel.load(Ordering::Relaxed) {
+                    if tracker.stopped() {
                         return;
                     }
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some((a, b)) = pairs.get(i) else { return };
+                    let is_exfat = || *exfat.entry(b.parent()).or_insert_with(|| on_exfat(b));
                     let same = match mode {
-                        Verify::Quick => same_meta(a, b),
-                        _ => same_meta(a, b) && same_bytes(a, b).unwrap_or(false),
+                        Verify::Quick if same_meta_on(kind, a, b, is_exfat) => true,
+                        // (a drive that gives the copy a date of its own, such as a cloud drive: then the bytes decide, or a move
+                        // there would keep every source)
+                        Verify::Quick => {
+                            if same_len(a, b) {
+                                (tracker.on_progress)(1000, (i * 1000 / pairs.len()) as u32, Some(VERIFYING.to_string()));
+                            }
+                            same_len(a, b) && same_bytes(a, b, tracker).unwrap_or(false)
+                        }
+                        _ => same_len(a, b) && same_bytes(a, b, tracker).unwrap_or(false),
                     };
+                    if tracker.cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
                     if !same {
                         log::warn!("fastcopy: {} does not match {}", b.display(), a.display());
                         bad.lock().unwrap().push(a.clone());
@@ -1372,20 +1953,48 @@ fn check(pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &Tracker) -> Vec<P
     bad.into_inner().unwrap()
 }
 
-/// Same size and modification time (CopyFile2 keeps it; 2 s of slack for FAT/exFAT sticks).
-fn same_meta(a: &Path, b: &Path) -> bool {
-    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
+/// If Windows can't identify the volume, compare the contents before removing the original.
+fn on_exfat(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+    let Ok(file) = std::fs::OpenOptions::new().access_mode(0).share_mode(7).open(exact(path)) else { return false };
+    let mut fs = [0u16; 261];
+    unsafe { GetVolumeInformationByHandleW(HANDLE(file.as_raw_handle()), None, None, None, None, Some(&mut fs)) }.is_ok()
+        && crate::wide::from_wide(&fs).eq_ignore_ascii_case("exFAT")
+}
+
+fn same_meta(kind: Transfer, a: &Path, b: &Path) -> bool {
+    same_meta_on(kind, a, b, || on_exfat(b))
+}
+
+/// exFAT rounds modification times to 10 ms. On other volumes even a smaller difference
+/// can mean someone edited the file (#7400).
+fn same_meta_on(kind: Transfer, a: &Path, b: &Path, exfat: impl FnOnce() -> bool) -> bool {
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(exact(a)), std::fs::metadata(exact(b))) else { return false };
     if ma.len() != mb.len() {
         return false;
     }
     match (ma.modified(), mb.modified()) {
-        (Ok(x), Ok(y)) => x.duration_since(y).or_else(|_| y.duration_since(x)).is_ok_and(|d| d <= Duration::from_secs(2)),
+        (Ok(x), Ok(y)) if x == y => true,
+        (Ok(x), Ok(y)) => x.duration_since(y).or_else(|_| y.duration_since(x)).is_ok_and(|d| match kind {
+            Transfer::Copy => d <= Duration::from_secs(2),
+            Transfer::Move => d <= Duration::from_millis(10) && exfat(),
+        }),
         _ => false,
     }
 }
 
-fn same_readers(fa: &mut impl std::io::Read, fb: &mut impl std::io::Read, ba: &mut [u8], bb: &mut [u8]) -> std::io::Result<bool> {
+fn same_len(a: &Path, b: &Path) -> bool {
+    matches!((std::fs::metadata(exact(a)), std::fs::metadata(exact(b))), (Ok(x), Ok(y)) if x.len() == y.len())
+}
+
+fn same_readers(fa: &mut impl std::io::Read, fb: &mut impl std::io::Read, ba: &mut [u8], bb: &mut [u8], tracker: &Tracker) -> std::io::Result<bool> {
     loop {
+        if tracker.stopped() {
+            return Ok(false);
+        }
         let n = fb.read(bb)?;
         if n == 0 {
             return Ok(fa.read(&mut ba[..1])? == 0);
@@ -1406,7 +2015,7 @@ fn same_readers(fa: &mut impl std::io::Read, fb: &mut impl std::io::Read, ba: &m
 
 /// Same bytes; the copy is read past the cache (what the disk holds, not what was just
 /// written to memory).
-fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+fn same_bytes(a: &Path, b: &Path, tracker: &Tracker) -> std::io::Result<bool> {
     use std::os::windows::fs::OpenOptionsExt;
     const CHUNK: usize = 1 << 20;
     const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
@@ -1417,8 +2026,12 @@ fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
             unsafe { std::alloc::dealloc(self.0, self.1) }
         }
     }
-    let mut fa = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_SEQUENTIAL_SCAN).open(a)?;
-    let mut fb = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_NO_BUFFERING).open(b)?;
+    let mut fa = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_SEQUENTIAL_SCAN).open(exact(a))?;
+    // (a cloud's own file system may not take the unbuffered open; read through the cache then)
+    let mut fb = match std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_NO_BUFFERING).open(exact(b)) {
+        Ok(f) => f,
+        Err(_) => std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_SEQUENTIAL_SCAN).open(exact(b))?,
+    };
     // unbuffered reads need a sector-aligned buffer
     let layout = std::alloc::Layout::from_size_align(CHUNK, 4096).expect("layout");
     let buf = Aligned(unsafe { std::alloc::alloc(layout) }, layout);
@@ -1427,7 +2040,7 @@ fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
     }
     let bb = unsafe { std::slice::from_raw_parts_mut(buf.0, CHUNK) };
     let mut ba = vec![0u8; CHUNK];
-    same_readers(&mut fa, &mut fb, &mut ba, bb)
+    same_readers(&mut fa, &mut fb, &mut ba, bb, tracker)
 }
 
 /// `inner` is `outer` or inside it, comparing like Windows does (case-insensitive, either
@@ -1438,8 +2051,43 @@ fn inside(inner: &Path, outer: &Path) -> bool {
     i == o || i.strip_prefix(&o).is_some_and(|rest| rest.starts_with('\\'))
 }
 
-/// Same drive letter or same `\\server\share`: a move there is a rename.
+/// The sources on the volume of `dir` (a move of them is a rename), and the others.
+fn by_volume(sources: &[PathBuf], dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    // asked once per folder: thousands of items usually come from one
+    let mut asked: HashMap<&Path, bool> = HashMap::new();
+    let (mut here, mut there) = (Vec::new(), Vec::new());
+    for s in sources {
+        // the folder, not the item: a link is moved itself, wherever it points
+        let from = s.parent().unwrap_or(s);
+        let same = *asked.entry(from).or_insert_with(|| same_volume(from, dir));
+        if same { &mut here } else { &mut there }.push(s.clone());
+    }
+    (here, there)
+}
+
+/// Whether two folders are on one volume: the same drive letter or `\\server\share`, and no junction or mounted folder on the way
+/// that leads to another disk. By the letter alone, a move from C: into a folder of C: that is a junction to D: was planned as
+/// renames; they all failed, and the shell's engine copied the files with a percentage that stood near 99 from early on.
 fn same_volume(a: &Path, b: &Path) -> bool {
+    // (a folder that cannot be asked counts by its letter)
+    same_root(a, b) && !matches!((volume_serial(a), volume_serial(b)), (Some(x), Some(y)) if x != y)
+}
+
+/// The serial number of the volume a folder is really on, links followed.
+fn volume_serial(dir: &Path) -> Option<u32> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let f = std::fs::OpenOptions::new().access_mode(0).share_mode(7).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(exact(dir)).ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info) }.ok()?;
+    Some(info.dwVolumeSerialNumber)
+}
+
+/// Same drive letter or same `\\server\share`, by the paths alone.
+fn same_root(a: &Path, b: &Path) -> bool {
     use std::path::Component;
     let root = |p: &Path| match p.components().next() {
         Some(Component::Prefix(x)) => Some(x.as_os_str().to_string_lossy().to_lowercase()),
@@ -1551,12 +2199,43 @@ mod tests {
         let big = super::RESTARTABLE_MIN;
         let local = std::env::temp_dir().join("big.bin");
         assert!(super::copies_restartably(true, big, &local, &local));
+        // (between two NVMe drives such a file goes past the cache instead: never both, so a resume knows which one was cut off)
+        assert!(!super::past_cache(big, &local, &local), "inside one drive: through the cache");
+        for other in ('C'..='Z').map(|l| std::path::PathBuf::from(format!(r"{l}:\big.bin"))) {
+            assert!(!super::past_cache(super::PAST_CACHE_MIN - 1, &local, &other), "under 2 GB: through the cache");
+            assert_ne!(super::copies_restartably(true, big, &local, &other), super::past_cache(big, &local, &other) || crate::drives::is_network_path(&other));
+        }
+        let gone = Path::new(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\big.bin");
+        assert!(!super::past_cache(big, gone, &local) && !super::past_cache(big, &local, gone), "a disk that does not say what it is");
+        assert!(super::copies_restartably(true, big, gone, &local), "stays restartable");
         assert!(!super::copies_restartably(true, big - 1, &local, &local), "under 2 GB: plain");
         assert!(!super::copies_restartably(false, big, &local, &local), "no journal: plain");
         for network in [Path::new(r"\\server\share\big.bin"), Path::new(r"\\?\UNC\server\share\big.bin")] {
             assert!(!super::copies_restartably(true, big, network, &local));
             assert!(!super::copies_restartably(true, big, &local, network));
+            assert!(!super::past_cache(big, network, &local) && !super::past_cache(big, &local, network));
         }
+    }
+
+    /// A file above the size for big blocks arrives whole, whether this disk gets them or not, an odd length included.
+    #[test]
+    fn a_file_copied_in_big_blocks_is_the_same_file() {
+        let dir = std::env::temp_dir().join(format!("rf-bigblock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("to")).unwrap();
+        let (src, dst) = (dir.join("a.bin"), dir.join("to").join("a.bin"));
+        let data: Vec<u8> = (0..(70usize << 20) + 4321).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        std::fs::write(&src, &data).unwrap();
+        assert!(!super::big_blocks((64 << 20) - 1, &src, &dst), "a small file: Windows' own blocks");
+        let network = Path::new(r"\\server\share\a.bin");
+        assert!(!super::big_blocks(1 << 32, network, &dst) && !super::big_blocks(1 << 32, &src, network));
+        let go = || {
+            let tracker = Arc::new(Tracker::new(Box::new(|_, _, _| {}), Arc::new(AtomicBool::new(false))));
+            super::transfer(Transfer::Copy, &[src.clone()], &dir.join("to"), tracker)
+        };
+        go().unwrap();
+        assert!(std::fs::read(&dst).unwrap() == data);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Issue 608: while a file is copied it can't be deleted or renamed away, and can still be read and copied.
@@ -1651,7 +2330,7 @@ mod tests {
         for i in 0..130 {
             std::fs::write(dst.join(format!("kaynak/alt/eski {i}.txt")), b"eski").unwrap();
         }
-        let p = plan(&[src.clone()], &dst, false);
+        let p = plan(&[src.clone()], &dst, false, &Names::new());
         let mut asked: Vec<PathBuf> = p.conflicts.iter().map(|c| c.0.dst.clone()).collect();
         let mut want: Vec<PathBuf> = ["farklı.txt", "Harf.txt", "alt/başka.txt"].iter().map(|n| dst.join("kaynak").join(n)).collect();
         asked.sort();
@@ -1688,7 +2367,7 @@ mod tests {
         std::fs::write(dst.join("kaynak/kök.txt"), b"eski").unwrap();
         set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
         let t = answering(Resolve::Replace);
-        let mut p = plan(std::slice::from_ref(&src), &dst, false);
+        let mut p = plan(std::slice::from_ref(&src), &dst, false, &Names::new());
         let list: Vec<Conflict> = p.conflicts.iter().map(|c| c.0.clone()).collect();
         p.resolve(&vec![Resolve::Replace; list.len()]);
         p.jobs = order(std::mem::take(&mut p.jobs));
@@ -1728,6 +2407,188 @@ mod tests {
         let _ = std::fs::remove_dir_all(&b);
     }
 
+    /// A job of three files, cut off in the second: the first is copied and recorded, the second has its full size and only half of
+    /// its bytes (what CopyFile2 leaves, it reserves the size first), the third was not begun. Its journal, as the crash leaves it.
+    fn cut_job(base: &Path, kind: Transfer) -> (PathBuf, PathBuf, PathBuf) {
+        let (src, dst) = (base.join("card").join("DCIM"), base.join("Photos"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        for n in 1..=3 {
+            std::fs::write(src.join(format!("{n}.jpg")), [n; 4096]).unwrap();
+        }
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let mut p = plan(std::slice::from_ref(&src), &dst, false, &Names::new());
+        p.jobs.sort_by(|a, b| a.src.cmp(&b.src));
+        let jr = journal_start(kind, false, Verify::Off, std::slice::from_ref(&src), &dst, &p).expect("journal");
+        let to = dst.join("DCIM");
+        std::fs::create_dir(&to).unwrap();
+        std::fs::copy(src.join("1.jpg"), to.join("1.jpg")).unwrap();
+        jr.done(0);
+        jr.sync();
+        std::fs::write(to.join("2.jpg"), [[2u8; 2048], [0; 2048]].concat()).unwrap();
+        (src, to, jr.path.clone())
+    }
+
+    /// The card is unplugged, or another one is in the reader: the job is not "done". It stays, nothing is touched, and it is carried
+    /// on once the source is back.
+    #[test]
+    fn a_job_whose_source_is_away_is_kept_until_it_is_back() {
+        for kind in [Transfer::Copy, Transfer::Move] {
+            let base = base("resume-away");
+            let (src, to, journal) = cut_job(&base, kind);
+            let (card, drawer) = (base.join("card"), base.join("drawer"));
+            for another in [false, true] {
+                std::fs::rename(&card, &drawer).unwrap();
+                if another {
+                    std::fs::create_dir_all(&src).unwrap();
+                }
+                let e = resume(&journal, Arc::new(tracker())).expect_err("nothing was copied");
+                let at = if another { src.join("2.jpg") } else { card.clone() };
+                assert_eq!(e.downcast_ref::<SourceAway>(), Some(&SourceAway { at }), "{kind:?}: {e:#}");
+                assert!(journal.exists(), "{kind:?}: the job is kept");
+                assert_eq!(std::fs::read(to.join("2.jpg")).unwrap()[2048..], [0; 2048], "nothing is touched");
+                if another {
+                    std::fs::remove_dir_all(&card).unwrap();
+                }
+                std::fs::rename(&drawer, &card).unwrap();
+            }
+            assert!(resume(&journal, Arc::new(tracker())).unwrap());
+            for n in 1..=3 {
+                assert_eq!(std::fs::read(to.join(format!("{n}.jpg"))).unwrap(), [n; 4096]);
+            }
+            assert_eq!(src.exists(), kind == Transfer::Copy);
+            assert!(!journal.exists());
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// Between the cut and "Continue" (the question can be put off for days) a file came to the destination by another way: it was
+    /// taken for a partial copy and written over.
+    #[test]
+    fn a_resumed_job_asks_about_a_file_that_came_since() {
+        let answers = [(Resolve::Skip, true, None), (Resolve::KeepBoth, true, Some("3 (2).jpg")), (Resolve::Replace, false, Some("3.jpg"))];
+        for (kind, (answer, own, copy)) in [Transfer::Move, Transfer::Copy].into_iter().flat_map(|k| answers.clone().map(|a| (k, a))) {
+            let b = base("resume-stranger");
+            let (src, to, journal) = cut_job(&b, kind);
+            std::fs::write(to.join("3.jpg"), b"edited by hand").unwrap();
+            // (made a minute after the cut)
+            let later = SystemTime::now() + Duration::from_secs(60);
+            let times = std::fs::FileTimes::new().set_modified(later);
+            let times = std::os::windows::fs::FileTimesExt::set_created(times, later);
+            std::fs::File::options().write(true).open(to.join("3.jpg")).unwrap().set_times(times).unwrap();
+
+            // cancelled at the question: nothing changed, and the job is still there
+            let mut t = tracker();
+            t.ask = Some(Box::new(|_| None));
+            assert!(!resume(&journal, Arc::new(t)).unwrap());
+            assert!(journal.exists() && src.join("1.jpg").exists());
+
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let (list, reply) = (asked.clone(), answer.clone());
+            // (the journal as it is while the job runs, for a second cut)
+            let (running, saved, once) = (journal.clone(), b.join("saved"), std::sync::Once::new());
+            let keep = saved.clone();
+            let mut t = Tracker::new(Box::new(move |_, _, _| once.call_once(|| drop(std::fs::copy(&running, &keep)))), Default::default());
+            t.ask = Some(Box::new(move |c| {
+                list.lock().unwrap().extend(c.iter().map(|c| c.dst.clone()));
+                Some(vec![reply.clone(); c.len()])
+            }));
+            resume(&journal, Arc::new(t)).unwrap();
+            let check = || {
+                assert_eq!(std::fs::read(to.join("2.jpg")).unwrap(), [2; 4096]);
+                assert_eq!(std::fs::read(to.join("3.jpg")).unwrap() == b"edited by hand", own, "{answer:?}");
+                if let Some(name) = copy {
+                    assert_eq!(std::fs::read(to.join(name)).unwrap(), [3; 4096], "{answer:?}");
+                }
+                assert_eq!(std::fs::read_dir(&to).unwrap().count(), if answer == Resolve::KeepBoth { 4 } else { 3 }, "{answer:?}");
+                assert!(!journal.exists());
+            };
+            // only about that one: 2.jpg is this job's own partial copy
+            assert_eq!(*asked.lock().unwrap(), [to.join("3.jpg")]);
+            check();
+            // a file that was not moved keeps its original
+            assert_eq!(src.join("3.jpg").exists(), kind == Transfer::Copy || copy.is_none(), "{answer:?}");
+
+            // cut off again a day later, when the file made by hand is older than the last record: the answer holds
+            if kind == Transfer::Copy {
+                std::fs::rename(&saved, &journal).unwrap();
+                std::fs::File::options().write(true).open(&journal).unwrap().set_modified(later + Duration::from_secs(24 * 3600)).unwrap();
+                let mut t = tracker();
+                t.ask = Some(Box::new(|_| panic!("answered already")));
+                resume(&journal, Arc::new(t)).unwrap();
+                check();
+            }
+            let _ = std::fs::remove_dir_all(&b);
+        }
+    }
+
+    /// A folder that was to be moved by a rename, and one of its name made at the destination since: neither loses anything.
+    #[test]
+    fn a_resumed_rename_never_puts_a_folder_over_another() {
+        let b = base("resume-folder");
+        let (src, dst) = (b.join("card").join("DCIM"), b.join("Photos"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("1.jpg"), b"from the card").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let p = plan(std::slice::from_ref(&src), &dst, true, &Names::new());
+        let jr = journal_start(Transfer::Move, true, Verify::Off, std::slice::from_ref(&src), &dst, &p).expect("journal");
+        jr.sync();
+        let journal = jr.path.clone();
+        drop(jr);
+        let to = dst.join("DCIM");
+        std::fs::create_dir(&to).unwrap();
+        std::fs::write(to.join("1.jpg"), b"made by hand").unwrap();
+        // (with the shell its engine merges the two and asks about 1.jpg; without it the user is told that an item is left)
+        let r = crate::engine_guard::with_no_shell(|| resume(&journal, Arc::new(tracker())));
+        assert!(r.is_err_and(|e| e.is::<crate::engine_guard::PartlyDone>()));
+        assert_eq!(std::fs::read(src.join("1.jpg")).unwrap(), b"from the card");
+        assert_eq!(std::fs::read(to.join("1.jpg")).unwrap(), b"made by hand");
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// Files removed from the source since the cut are named, the rest is copied, and the job is over: it would ask at every start
+    /// otherwise. The half copy of one of them stays (it could be the only whole one) and is named too.
+    #[test]
+    fn a_resumed_job_names_the_files_removed_from_the_source() {
+        for kind in [Transfer::Copy, Transfer::Move] {
+            let base = base("resume-removed");
+            let (src, to, journal) = cut_job(&base, kind);
+            std::fs::remove_file(src.join("2.jpg")).unwrap();
+            let e = resume(&journal, Arc::new(tracker())).expect_err("one file is missing");
+            let gone = ItemsGone { kind, items: vec![src.join("2.jpg")], maybe_cut: vec![to.join("2.jpg")] };
+            assert_eq!(e.downcast_ref::<ItemsGone>(), Some(&gone), "{kind:?}: {e:#}");
+            assert_eq!(std::fs::read(to.join("3.jpg")).unwrap(), [3; 4096], "the rest is copied");
+            assert_eq!(src.join("3.jpg").exists(), kind == Transfer::Copy);
+            assert!(!journal.exists(), "{kind:?}: the job is over");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// A move cut off while it deleted its originals: they are gone because their copies were recorded and checked.
+    #[test]
+    fn a_move_cut_off_after_its_originals_went_is_done() {
+        let base = base("resume-moved");
+        let (src, dst) = (base.join("DCIM"), base.join("Photos"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("1.jpg"), b"one").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let p = plan(std::slice::from_ref(&src), &dst, false, &Names::new());
+        let jr = journal_start(Transfer::Move, false, Verify::Off, std::slice::from_ref(&src), &dst, &p).expect("journal");
+        std::fs::create_dir(dst.join("DCIM")).unwrap();
+        std::fs::rename(src.join("1.jpg"), dst.join("DCIM/1.jpg")).unwrap();
+        jr.done(0);
+        jr.sync();
+        std::fs::remove_dir(&src).unwrap();
+        let journal = jr.path.clone();
+        drop(jr);
+        assert!(resume(&journal, Arc::new(tracker())).unwrap());
+        assert_eq!(std::fs::read(dst.join("DCIM/1.jpg")).unwrap(), b"one");
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     fn answering(r: Resolve) -> Tracker {
         let mut t = tracker();
         t.ask = Some(Box::new(move |c| Some(vec![r.clone(); c.len()])));
@@ -1762,7 +2623,8 @@ mod tests {
         let b = std::env::temp_dir().join(format!("rf-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&b);
         std::fs::create_dir_all(&b).unwrap();
-        b
+        // (the temp folder in its long form: a runner's is C:\Users\RUNNER~1, and what the engine reports is long)
+        crate::wide::long_names(&[b]).remove(0)
     }
 
     fn tree(root: &Path) {
@@ -1866,6 +2728,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Issue 5266: an item can arrive under another name than its own, by a rename as by a copy; a name that is taken is asked about.
+    #[test]
+    fn an_item_arrives_under_the_name_asked_for() {
+        let b = base("names5266");
+        let (src, dst) = (b.join("src"), b.join("dst"));
+        std::fs::create_dir_all(src.join("album (2)")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("album (2)").join("in.txt"), b"in").unwrap();
+        let named = |mut t: Tracker, list: &[(&str, &str)]| {
+            *t.names.get_mut().unwrap() = list.iter().map(|(from, to)| (src.join(from), OsString::from(to))).collect();
+            Arc::new(t)
+        };
+        for kind in [Transfer::Copy, Transfer::Move] {
+            std::fs::write(src.join("photo (2).jpg"), b"mine").unwrap();
+            std::fs::write(src.join("other.jpg"), b"other").unwrap();
+            let t = named(tracker(), &[("photo (2).jpg", "photo.jpg"), ("album (2)", "album")]);
+            let items = [src.join("photo (2).jpg"), src.join("album (2)"), src.join("other.jpg")];
+            assert!(transfer(kind, &items, &dst, t.clone()).unwrap());
+            assert_eq!(std::fs::read(dst.join("photo.jpg")).unwrap(), b"mine", "{kind:?}");
+            assert_eq!(std::fs::read(dst.join("album").join("in.txt")).unwrap(), b"in", "{kind:?}");
+            assert!(dst.join("other.jpg").exists() && !dst.join("photo (2).jpg").exists(), "{kind:?}");
+            assert!(t.results.lock().unwrap().contains(&(src.join("photo (2).jpg"), dst.join("photo.jpg"))), "{kind:?}");
+            assert_eq!(src.join("photo (2).jpg").exists(), kind == Transfer::Copy);
+            std::fs::remove_dir_all(&dst).unwrap();
+            std::fs::create_dir_all(&dst).unwrap();
+        }
+        // the name was taken meanwhile: nothing is written over unless the answer says so
+        std::fs::write(src.join("photo (2).jpg"), b"mine").unwrap();
+        std::fs::write(dst.join("photo.jpg"), b"new").unwrap();
+        transfer(Transfer::Move, &[src.join("photo (2).jpg")], &dst, named(answering(Resolve::Skip), &[("photo (2).jpg", "photo.jpg")])).unwrap();
+        assert_eq!(std::fs::read(dst.join("photo.jpg")).unwrap(), b"new");
+        assert_eq!(std::fs::read(src.join("photo (2).jpg")).unwrap(), b"mine");
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
     #[test]
     fn conflicts_replace_skip_keep_both() {
         let base = base("conflicts");
@@ -1942,7 +2839,7 @@ mod tests {
             std::fs::write(src.join(f), [0; 10]).unwrap();
             std::fs::write(dst.join(f), [0; 7]).unwrap();
         }
-        let mut p = plan(&[src.join("a"), src.join("b")], &dst, false);
+        let mut p = plan(&[src.join("a"), src.join("b")], &dst, false, &Names::new());
         p.resolve(&[Resolve::Replace, Resolve::KeepBoth]);
         assert_eq!(p.replaced, 7);
         // (from another disk: on one ReFS disk a copy takes no room)
@@ -1981,7 +2878,7 @@ mod tests {
         std::fs::write(a.join("rapor.txt"), b"birinci").unwrap();
         std::fs::write(b.join("rapor.txt"), b"ikinci").unwrap();
         std::fs::write(dst.join("rapor.txt"), b"eski").unwrap();
-        let mut p = plan(&[a.join("rapor.txt"), b.join("rapor.txt")], &dst, false);
+        let mut p = plan(&[a.join("rapor.txt"), b.join("rapor.txt")], &dst, false, &Names::new());
         let n = p.conflicts.len();
         assert_eq!(n, 2, "both sources clash with the file there");
         p.resolve(&vec![Resolve::Replace; n]);
@@ -2039,6 +2936,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Issue 4924: the shell's drag object names an item past 260 characters in its short form (`AAAAAA~1`), and the item arrived
+    /// under that name.
+    #[test]
+    fn an_item_named_in_its_short_form_keeps_its_own_name() {
+        let base = base("short-name");
+        let (from, dst) = (base.join("a folder with a long name"), base.join("hedef"));
+        std::fs::create_dir_all(&dst).unwrap();
+        for (kind, name) in [(Transfer::Move, "a moved folder - Copy (6)"), (Transfer::Copy, "a copied folder - Copy (7)")] {
+            let src = from.join(name);
+            std::fs::create_dir_all(src.join("inner")).unwrap();
+            let w = long_path(&src);
+            let mut buf = vec![0u16; 1024];
+            let n = unsafe { windows::Win32::Storage::FileSystem::GetShortPathNameW(PCWSTR(w.as_ptr()), Some(&mut buf)) } as usize;
+            let short = PathBuf::from(String::from_utf16_lossy(&buf[..n]).trim_start_matches(r"\\?\"));
+            if short.file_name() == src.file_name() {
+                continue; // a drive with short names turned off
+            }
+            let t = Arc::new(tracker());
+            assert!(transfer(kind, &[short.clone()], &dst, t.clone()).unwrap());
+            let names: Vec<_> = std::fs::read_dir(&dst).unwrap().flatten().map(|e| e.file_name()).collect();
+            assert!(names.iter().any(|n| n == name), "{short:?} arrived as {names:?}");
+            assert!(dst.join(name).join("inner").is_dir());
+            assert_eq!(src.exists(), kind == Transfer::Copy);
+            assert_eq!(*t.results.lock().unwrap(), [(short.with_file_name(name), dst.join(name))], "undo knows the real name");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn undo_moves_back_into_a_folder_the_merge_removed() {
         // issue 1632: a merge move deletes the emptied source folder; Undo then moves the files back into a folder that is gone
@@ -2049,6 +2974,19 @@ mod tests {
         assert!(transfer(Transfer::Move, &[dst.join("resim.jpg")], &gone, Arc::new(tracker())).unwrap());
         assert_eq!(std::fs::read(gone.join("resim.jpg")).unwrap(), b"jpg");
         assert!(!dst.join("resim.jpg").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn only_a_folder_on_a_drive_is_made_again() {
+        for shell in [r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\x", r"\\?\usb#vid_04e8\x", r"C:x", "x"] {
+            assert!(!on_a_drive(Path::new(shell)), "{shell}");
+        }
+        assert!(on_a_drive(Path::new(r"\\nas\photos\x")));
+        let base = base("made-again");
+        let gone = base.join("one").join("two");
+        make_again(&gone);
+        assert!(gone.is_dir());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2074,6 +3012,240 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Sets the created date of a file or a folder, a read-only one too.
+    fn set_created(p: &Path, at: SystemTime) {
+        use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+        let f = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(p).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_created(at)).unwrap();
+    }
+
+    fn created(p: &Path) -> SystemTime {
+        std::fs::metadata(p).unwrap().created().unwrap()
+    }
+
+    /// To another drive a move copies and deletes. The copies got the date of the move as their created date, and the real one was
+    /// gone with the originals. Explorer keeps it.
+    #[test]
+    fn a_move_to_another_drive_keeps_the_created_dates() {
+        let base = base("move-created");
+        let (from, to) = (base.join("from"), base.join("to"));
+        for d in ["Photos/2014", "Photos/empty", "Photos/locked"] {
+            std::fs::create_dir_all(from.join(d)).unwrap();
+        }
+        std::fs::create_dir_all(&to).unwrap();
+        for f in ["lone.txt", "Photos/a.jpg", "Photos/2014/b.jpg", "Photos/2014/read-only.jpg", "Photos/2014/nothing.txt"] {
+            std::fs::write(from.join(f), if f.ends_with("nothing.txt") { "" } else { f }).unwrap();
+        }
+        // (one that is held while it is copied, see `HOLD_MIN`)
+        std::fs::write(from.join("Photos/film.mp4"), vec![7u8; 3 << 20]).unwrap();
+        let items = [
+            "lone.txt", "Photos/a.jpg", "Photos/film.mp4", "Photos/2014/b.jpg", "Photos/2014/read-only.jpg", "Photos/2014/nothing.txt", "Photos/2014",
+            "Photos/empty", "Photos/locked", "Photos",
+        ];
+        for p in ["Photos/2014/read-only.jpg", "Photos/locked"] {
+            let mut rights = std::fs::metadata(from.join(p)).unwrap().permissions();
+            rights.set_readonly(true);
+            std::fs::set_permissions(from.join(p), rights).unwrap();
+        }
+        // (a date of its own for each: 2014, a day apart)
+        let day = |i: usize| SystemTime::UNIX_EPOCH + Duration::from_secs(1_400_000_000 + i as u64 * 86_400);
+        for (i, p) in items.iter().enumerate() {
+            set_created(&from.join(p), day(i));
+        }
+        let go = |kind, from: &Path, to: &Path| {
+            // the cross-volume path, exercised on one volume
+            let (t, sources) = (Arc::new(tracker()), [from.join("Photos"), from.join("lone.txt")]);
+            let (out, jr) = execute(kind, &sources, to, &t, 4, false);
+            assert!(finish(kind, &sources, to, &t, out).unwrap());
+            if let Some(j) = jr {
+                j.close();
+            }
+        };
+        let wrong = |root: &Path| items.iter().enumerate().filter(|(i, p)| created(&root.join(p)) != day(*i)).map(|x| *x.1).collect::<Vec<_>>();
+        // a copy is a new file, as in Explorer
+        let copy = base.join("copy");
+        std::fs::create_dir(&copy).unwrap();
+        go(Transfer::Copy, &from, &copy);
+        assert_eq!(wrong(&copy), items);
+        go(Transfer::Move, &from, &to);
+        assert!(!from.join("Photos").exists() && !from.join("lone.txt").exists());
+        assert_eq!(wrong(&to), [""; 0], "these lost their created date");
+        assert!(std::fs::metadata(to.join("Photos/2014/read-only.jpg")).unwrap().permissions().readonly());
+        // and back, as Undo does it
+        go(Transfer::Move, &to, &from);
+        assert_eq!(wrong(&from), [""; 0], "these lost it on the way back");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The same for a move that was cut off and carried on later: for the file copied before the cut too.
+    #[test]
+    fn a_resumed_move_keeps_the_created_dates() {
+        let base = base("resume-created");
+        let (src, to, journal) = cut_job(&base, Transfer::Move);
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_400_000_000);
+        let names = ["1.jpg", "2.jpg", "3.jpg", ""];
+        for n in names {
+            set_created(&src.join(n), old);
+        }
+        assert!(resume(&journal, Arc::new(tracker())).unwrap());
+        assert!(!src.exists());
+        let wrong: Vec<&str> = names.into_iter().filter(|n| created(&to.join(n)) != old).collect();
+        assert_eq!(wrong, [""; 0], "these lost their created date");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A copy of `Studio Inc.` had the content of `Studio Inc`, and a move to another drive took `Studio Inc` away.
+    #[test]
+    fn a_name_with_a_dot_or_a_space_at_its_end_is_copied_and_moved_and_not_the_one_beside_it() {
+        use crate::wide::twins::{Twins, content, verbatim};
+        // (a move within a drive renames; to another drive it copies and deletes, exercised on one)
+        for (kind, rename) in [(Transfer::Copy, false), (Transfer::Move, true), (Transfer::Move, false)] {
+            Twins::each(&format!("{kind:?}-{rename}"), |t| {
+                let (to, sources) = (t.dir.join("to"), [t.picked.clone()]);
+                // (one that waits there under the plain name is no clash, and is not written over)
+                std::fs::write(to.join("Studio Inc"), "there before").unwrap();
+                let tr = Arc::new(tracker());
+                let (out, jr) = execute(kind, &sources, &to, &tr, 2, rename);
+                assert!(finish(kind, &sources, &to, &tr, out).unwrap());
+                if let Some(j) = jr {
+                    j.close();
+                }
+                let made = to.join(t.picked.file_name().unwrap());
+                assert_eq!(content(&made), "picked");
+                assert_eq!(content(&to.join("Studio Inc")), "there before");
+                assert_eq!(content(&t.picked), if kind == Transfer::Copy { "picked" } else { "" });
+                assert_eq!(*tr.results.lock().unwrap(), [(t.picked.clone(), made)], "Ctrl+Z gets the plain paths");
+            });
+        }
+        // the same two inside a folder that goes to another drive
+        Twins::each("move-in", |t| {
+            let (from, to) = (t.dir.join("Clients"), t.dir.join("to"));
+            std::fs::create_dir(&from).unwrap();
+            for p in [&t.picked, &t.beside] {
+                crate::fileops::rename_no_replace(p, &from.join(p.file_name().unwrap())).unwrap();
+            }
+            let (tr, sources) = (Arc::new(tracker()), [from.clone()]);
+            let (out, jr) = execute(Transfer::Move, &sources, &to, &tr, 2, false);
+            assert!(finish(Transfer::Move, &sources, &to, &tr, out).unwrap());
+            if let Some(j) = jr {
+                j.close();
+            }
+            assert!(!verbatim(&from).exists());
+            for (p, text) in [(&t.picked, "picked"), (&t.beside, "beside")] {
+                assert_eq!(content(&to.join("Clients").join(p.file_name().unwrap())), text);
+                crate::fileops::rename_no_replace(&to.join("Clients").join(p.file_name().unwrap()), p).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn moves_allow_for_ten_milliseconds_of_rounding_only_on_exfat() {
+        let base = base("move-rounded");
+        let (src, dst) = (base.join("source"), base.join("copy"));
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let write = |path: &Path, bytes: &[u8], ms| {
+            std::fs::write(path, bytes).unwrap();
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(time + Duration::from_millis(ms)).unwrap();
+        };
+        write(&dst, b"old!", 0);
+        write(&src, b"old!", 0);
+        assert!(same_meta_on(Transfer::Move, &src, &dst, || panic!("Equal dates need no volume check")));
+        for ms in [1, 10] {
+            write(&src, b"new!", ms);
+            assert!(!same_meta_on(Transfer::Move, &src, &dst, || false));
+            assert!(!same_meta_on(Transfer::Move, &dst, &src, || false));
+            assert!(same_meta_on(Transfer::Copy, &src, &dst, || panic!("A copy needs no volume check")));
+            write(&src, b"old!", ms);
+            assert!(same_meta_on(Transfer::Move, &src, &dst, || true));
+        }
+        write(&src, b"old!", 11);
+        assert!(!same_meta_on(Transfer::Move, &src, &dst, || panic!("An 11 ms difference always needs a comparison")));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_move_keeps_a_file_edited_one_second_after_it_was_copied() {
+        let base = base("move-close-dates");
+        for mode in [Verify::Off, Verify::Quick, Verify::Full] {
+            let dir = base.join(format!("{mode:?}"));
+            std::fs::create_dir(&dir).unwrap();
+            let sources = ["source.txt", "copy.txt", "rounded.txt"].map(|name| base.join(name));
+            for path in &sources {
+                std::fs::write(path, b"old!").unwrap();
+            }
+            let t = Arc::new(tracker());
+            t.set_verify(mode);
+            let (out, jr) = execute(Transfer::Move, &sources, &dir, &t, 1, false);
+            // Two same-size edits while other files are being moved. The third copy only has a rounded date.
+            let save_later = |path: &Path, bytes: &[u8]| {
+                let time = std::fs::metadata(path).unwrap().modified().unwrap();
+                std::fs::write(path, bytes).unwrap();
+                std::fs::File::options().write(true).open(path).unwrap().set_modified(time + Duration::from_secs(1)).unwrap();
+            };
+            save_later(&sources[0], b"new!");
+            save_later(&dir.join("copy.txt"), b"new!");
+            save_later(&dir.join("rounded.txt"), b"old!");
+            assert!(same_meta(Transfer::Copy, &sources[2], &dir.join("rounded.txt")));
+            assert!(!same_meta(Transfer::Move, &sources[2], &dir.join("rounded.txt")));
+            let result = finish(Transfer::Move, &sources, &dir, &t, out);
+            if let Some(j) = jr { j.close(); }
+            assert!(sources[0].exists() && sources[1].exists(), "{mode:?}: {result:?}");
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("source.txt") && err.contains("copy.txt"));
+            assert_eq!(std::fs::read(&sources[0]).unwrap(), b"new!");
+            assert_eq!(std::fs::read(dir.join("source.txt")).unwrap(), b"old!");
+            assert_eq!(std::fs::read(&sources[1]).unwrap(), b"old!");
+            assert_eq!(std::fs::read(dir.join("copy.txt")).unwrap(), b"new!");
+            assert!(!sources[2].exists());
+            assert_eq!(std::fs::read(dir.join("rounded.txt")).unwrap(), b"old!");
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn pausing_a_move_at_verification_keeps_the_original_until_resume() {
+        use std::sync::mpsc;
+        let base = base("move-pause-check");
+        for cancel in [false, true] {
+            let (src, dst) = (base.join(format!("file-{cancel}")), base.join(format!("to-{cancel}")));
+            std::fs::create_dir(&dst).unwrap();
+            std::fs::write(&src, b"original").unwrap();
+            let (tx, rx) = mpsc::channel();
+            let pause = Arc::new(AtomicBool::new(false));
+            let p = pause.clone();
+            let mut t = Tracker::new(Box::new(move |_, _, name| {
+                if name.as_deref() == Some(VERIFYING) {
+                    p.store(true, Ordering::Relaxed);
+                    tx.send(()).unwrap();
+                }
+            }), Arc::new(AtomicBool::new(false)));
+            t.paused = pause;
+            t.set_verify(Verify::Full);
+            let t = Arc::new(t);
+            let (worker, sources, to) = (t.clone(), [src.clone()], dst.clone());
+            let work = std::thread::spawn(move || {
+                // The cross-volume path on one disk.
+                let (out, jr) = execute(Transfer::Move, &sources, &to, &worker, 1, false);
+                let result = finish(Transfer::Move, &sources, &to, &worker, out);
+                if let Some(j) = jr { j.close(); }
+                result.unwrap()
+            });
+            rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!work.is_finished());
+            assert_eq!(std::fs::read(&src).unwrap(), b"original");
+            if cancel {
+                t.cancel.store(true, Ordering::Relaxed);
+            } else {
+                t.paused.store(false, Ordering::Relaxed);
+            }
+            assert_eq!(work.join().unwrap(), !cancel);
+            assert_eq!(src.exists(), cancel);
+            assert_eq!(std::fs::read(dst.join(src.file_name().unwrap())).unwrap(), b"original");
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn verify_catches_a_changed_copy() {
         let base = base("verify");
@@ -2084,7 +3256,7 @@ mod tests {
         t.set_verify(Verify::Full);
         assert!(transfer(Transfer::Copy, &[src.clone()], &dst, Arc::new(t)).unwrap(), "a clean copy verifies");
         let pairs = vec![(src.join("a/b/büyük.bin"), dst.join("kaynak/a/b/büyük.bin"))];
-        assert!(check(&pairs, Verify::Full, &tracker()).is_empty());
+        assert!(check(Transfer::Copy, &pairs, Verify::Full, &tracker()).is_empty());
         // flip one byte in the middle, keep size and time
         let f = dst.join("kaynak/a/b/büyük.bin");
         let time = std::fs::metadata(&f).unwrap().modified().unwrap();
@@ -2092,8 +3264,34 @@ mod tests {
         bytes[1_500_000] ^= 0xFF;
         std::fs::write(&f, &bytes).unwrap();
         std::fs::File::options().write(true).open(&f).unwrap().set_modified(time).unwrap();
-        assert!(check(&pairs, Verify::Quick, &tracker()).is_empty(), "size and time still match");
-        assert_eq!(check(&pairs, Verify::Full, &tracker()), vec![src.join("a/b/büyük.bin")]);
+        assert!(check(Transfer::Copy, &pairs, Verify::Quick, &tracker()).is_empty(), "size and time still match");
+        assert_eq!(check(Transfer::Copy, &pairs, Verify::Full, &tracker()), vec![src.join("a/b/büyük.bin")]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A cloud drive can give the copy a date of its own (Discord: a file cut to a pCloud drive stayed where it was). Then the bytes
+    /// decide: an equal copy lets a move delete the source, a changed one does not.
+    #[test]
+    fn a_copy_with_another_date_is_compared_byte_by_byte() {
+        let base = base("otherdate");
+        let (src, dst) = (base.join("a.bin"), base.join("b.bin"));
+        let bytes: Vec<u8> = (0..1_500_001u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src, &bytes).unwrap();
+        std::fs::write(&dst, &bytes).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(86_400);
+        std::fs::File::options().write(true).open(&src).unwrap().set_modified(old).unwrap();
+        let pairs = vec![(src.clone(), dst.clone())];
+        for mode in [Verify::Quick, Verify::Full] {
+            assert!(check(Transfer::Copy, &pairs, mode, &tracker()).is_empty(), "the same bytes, only the date differs");
+        }
+        let mut other = bytes.clone();
+        other[700_000] ^= 1;
+        std::fs::write(&dst, &other).unwrap();
+        for mode in [Verify::Quick, Verify::Full] {
+            assert_eq!(check(Transfer::Copy, &pairs, mode, &tracker()), vec![src.clone()], "one byte differs");
+        }
+        std::fs::write(&dst, &bytes[..1_000_000]).unwrap();
+        assert_eq!(check(Transfer::Copy, &pairs, Verify::Quick, &tracker()), vec![src.clone()], "cut short");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2140,6 +3338,37 @@ mod tests {
         assert!(!inside(Path::new(r"C:\ab"), Path::new(r"C:\a")));
     }
 
+    /// A folder of this drive that is a junction to another drive is on that drive: nothing can be renamed into it.
+    #[test]
+    fn a_junction_to_another_drive_is_not_this_volume() {
+        let b = base("fastjunction");
+        let (from, near) = (b.join("from"), b.join("near"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&near).unwrap();
+        let link = |name: &str, to: &Path| {
+            let at = b.join(name);
+            std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&at).arg(to).output().is_ok_and(|o| o.status.success()).then_some(at)
+        };
+        let item = from.join("a.txt");
+        if let Some(at) = link("same", &near) {
+            assert!(same_volume(&from, &at), "a junction within the drive");
+            std::fs::remove_dir(&at).unwrap();
+        }
+        // (nothing is written to the other drive; a PC with one drive has only the part above)
+        let own = volume_serial(&b);
+        let far = ('C'..='Z').map(|l| PathBuf::from(format!("{l}:\\"))).find(|d| volume_serial(d).is_some_and(|s| Some(s) != own));
+        if let Some(at) = far.and_then(|far| link("other", &far)) {
+            assert!(!same_volume(&from, &at));
+            assert!(!same_volume(&at, &from), "and back, as Undo does");
+            assert_eq!(by_volume(&[item.clone()], &at), (vec![], vec![item.clone()]));
+            // the junction itself lies in this drive's folder: it is renamed
+            assert_eq!(by_volume(&[at.clone()], &from), (vec![at.clone()], vec![]));
+            std::fs::remove_dir(&at).unwrap();
+        }
+        assert_eq!(by_volume(&[item.clone()], &near), (vec![item], vec![]));
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
     #[test]
     fn volumes_and_self_nesting() {
         assert!(same_volume(Path::new(r"C:\a"), Path::new(r"c:\b\c")));
@@ -2180,6 +3409,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// "Keep both" for a folder that can no longer be read (its share went away while the question was open): the shell gets it, where it
+    /// was left out before and the copy called complete. It is in a merged folder here, so its place is not the destination itself.
+    #[test]
+    fn a_folder_kept_beside_that_cannot_be_listed_goes_to_the_shell_whole() {
+        let base = base("keep-both-gone");
+        let (pack, dst) = (base.join("src").join("Pack"), base.join("dst"));
+        let (src, merged) = (pack.join("sub"), dst.join("Pack"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&merged).unwrap();
+        std::fs::write(merged.join("sub"), b"a file of that name").unwrap();
+        let mut p = plan(std::slice::from_ref(&pack), &dst, false, &Names::new());
+        assert_eq!(p.conflicts.len(), 1);
+        std::fs::remove_dir_all(&src).unwrap();
+        p.resolve(&[Resolve::KeepBoth]);
+        assert_eq!(p.apart, [DirFallback { src, parent: merged.clone(), dst: merged.join("sub (2)") }]);
+        assert!(p.whole.is_empty() && p.jobs.is_empty() && p.dirs.is_empty() && p.new_dirs.is_empty() && p.undo.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A job cut off before the shell got such a folder still hands it over when it is resumed, into its own place and under its new name.
+    #[test]
+    fn a_resumed_job_still_hands_over_a_folder_kept_beside() {
+        if crate::engine_guard::not_run_without_shell("fastcopy::tests::a_resumed_job_still_hands_over_a_folder_kept_beside") {
+            return;
+        }
+        for kind in [Transfer::Copy, Transfer::Move] {
+            let base = base("keep-both-resumed");
+            let (pack, dst) = (base.join("src").join("Pack"), base.join("dst"));
+            let (sub, merged) = (pack.join("sub"), dst.join("Pack"));
+            std::fs::create_dir_all(sub.join("empty")).unwrap();
+            std::fs::create_dir_all(&merged).unwrap();
+            std::fs::write(sub.join("f.txt"), b"data").unwrap();
+            std::fs::write(merged.join("sub"), b"a file of that name").unwrap();
+            set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+            let p = Plan { apart: vec![DirFallback { src: sub.clone(), parent: merged.clone(), dst: merged.join("sub (2)") }], ..Default::default() };
+            let jr = journal_start(kind, false, Verify::Off, std::slice::from_ref(&pack), &dst, &p).expect("journal");
+            let journal = jr.path.clone();
+            drop(jr);
+            assert!(resume(&journal, Arc::new(tracker())).unwrap());
+            assert_eq!(std::fs::read(merged.join("sub (2)/f.txt")).unwrap(), b"data");
+            assert!(merged.join("sub (2)/empty").is_dir());
+            assert_eq!(std::fs::read(merged.join("sub")).unwrap(), b"a file of that name");
+            assert_eq!(sub.exists(), kind == Transfer::Copy);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
     /// Our engine has done its part; what it could not do goes to the shell's engine, and with no shell that is refused. The user must
     /// then be told what is true: the rest WAS done.
     fn done_by_us(base: &Path) -> (PathBuf, PathBuf, Outcome) {
@@ -2192,11 +3468,15 @@ mod tests {
         let pair = (src.join("done.txt"), dst.join("done.txt"));
         let out = Outcome {
             undo: vec![pair.clone()],
-            failed: vec![(src.join("locked.txt"), dst.clone())],
+            failed: vec![(src.join("locked.txt"), dst.join("locked.txt"))],
+            failed_dirs: Vec::new(),
             whole: vec![src.join("tree")],
             copied: vec![pair],
+            before_resume: 0,
             src_dirs: Vec::new(),
+            new_dirs: Vec::new(),
             cancelled: false,
+            blocked: false,
         };
         (src, dst, out)
     }
@@ -2242,6 +3522,65 @@ mod tests {
         assert_eq!(left, 3);
     }
 
+    /// Items of two drives moved together go in two parts. Cancel at the first one's question left the second to go on.
+    #[test]
+    fn cancel_at_the_question_stops_the_items_of_the_other_drive_too() {
+        let b = base("fastcopy-cancel-two-drives");
+        let (from, dst) = (b.join("from"), b.join("to"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(from.join("a.txt"), b"new").unwrap();
+        std::fs::write(dst.join("a.txt"), b"old").unwrap();
+        // (never there: when its part is reached all the same, it goes to the shell, which refuses here)
+        let letter = if volume_key(&b) == "Q:" { "R" } else { "Q" };
+        let other = PathBuf::from(format!("{letter}:\\rf-no-such-folder\\b.txt"));
+        let mut t = tracker();
+        t.ask = Some(Box::new(|_| None));
+        let r = crate::engine_guard::with_no_shell(|| transfer(Transfer::Move, &[from.join("a.txt"), other], &dst, Arc::new(t)));
+        assert!(matches!(r, Ok(false)), "{r:?}");
+        assert_eq!(std::fs::read(from.join("a.txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"old");
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// Between drives a move copies first. One that ends before the originals go has made copies, and says so; one that is over has
+    /// not. A folder with a file in it that the shell gets is no plain copy: what the shell moved has no original any more.
+    #[test]
+    fn a_move_that_ends_early_says_what_it_only_copied() {
+        let b = base("fastcopy-move-copies");
+        for (name, cancel, lost) in [("cancelled", true, false), ("over", false, false), ("shell", false, true), ("shell, cancelled", true, true)] {
+            let (src, dst) = (b.join(name).join("from"), b.join(name).join("to"));
+            std::fs::create_dir_all(src.join("Folder/sub")).unwrap();
+            std::fs::create_dir_all(&dst).unwrap();
+            for f in ["one.txt", "Folder/two.txt", "Folder/sub/three.txt"] {
+                std::fs::write(src.join(f), f).unwrap();
+            }
+            let sources = [src.join("one.txt"), src.join("Folder")];
+            let t = Arc::new(tracker());
+            // (as between two drives)
+            let (mut out, _) = execute(Transfer::Move, &sources, &dst, &t, 1, false);
+            if lost {
+                out.failed.push((src.join("Folder/gone.txt"), dst.join("Folder/gone.txt")));
+            }
+            t.cancel.store(cancel, Ordering::Relaxed);
+            let r = crate::engine_guard::with_no_shell(|| finish(Transfer::Move, &sources, &dst, &t, out));
+            let copies = t.copies.lock().unwrap().clone();
+            assert_eq!(t.results.lock().unwrap().len(), 2, "{name}");
+            if cancel {
+                assert!(!r.unwrap());
+                let mut want = HashSet::from([dst.join("one.txt")]);
+                if !lost {
+                    want.insert(dst.join("Folder"));
+                }
+                assert!(copies == want, "{name}: {copies:?}");
+                assert!(src.join("one.txt").exists() && src.join("Folder/sub/three.txt").exists());
+            } else {
+                assert!(copies.is_empty() && !src.join("one.txt").exists(), "{name}: {copies:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
     #[test]
     fn cancelled_replace_does_not_record_untouched_undo() {
         let base = base("fastcopy-cancel-replace-undo");
@@ -2274,7 +3613,7 @@ mod tests {
         std::fs::File::options().write(true).open(&dst_file).unwrap().set_modified(mtime).unwrap();
 
         set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
-        let mut p = plan(std::slice::from_ref(&src_file), &dst, false);
+        let mut p = plan(std::slice::from_ref(&src_file), &dst, false, &Names::new());
         let len = p.conflicts.len();
         p.resolve(&vec![Resolve::Replace; len]);
         let jr = journal_start(Transfer::Move, false, Verify::Quick, std::slice::from_ref(&src_file), &dst, &p).expect("journal");
@@ -2288,6 +3627,36 @@ mod tests {
     }
 
     #[test]
+    fn a_resumed_move_keeps_an_edited_original_even_if_size_and_date_match() {
+        let base = base("resume-edited");
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        for mode in [Verify::Off, Verify::Quick] {
+            let src = base.join("a.txt");
+            let dir = base.join(format!("{mode:?}"));
+            let dst = dir.join("a.txt");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(&src, b"old!").unwrap();
+            let sources = std::slice::from_ref(&src);
+            let p = plan(sources, &dir, false, &Names::new());
+            let jr = journal_start(Transfer::Move, false, mode, sources, &dir, &p).unwrap();
+            std::fs::copy(&src, &dst).unwrap();
+            jr.done(0);
+            jr.sync();
+            let journal = jr.path.clone();
+            drop(jr);
+
+            let time = std::fs::metadata(&dst).unwrap().modified().unwrap();
+            std::fs::write(&src, b"new!").unwrap();
+            std::fs::File::options().write(true).open(&src).unwrap().set_modified(time).unwrap();
+            assert!(same_meta(Transfer::Move, &src, &dst));
+            assert!(resume(&journal, Arc::new(tracker())).unwrap_err().to_string().contains("a.txt"));
+            assert_eq!(std::fs::read(&src).unwrap(), b"new!");
+            assert_eq!(std::fs::read(&dst).unwrap(), b"old!");
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn resume_cross_volume_move_removes_empty_source_dirs() {
         let base = base("fastcopy-resume-dirs");
         let (src, dst) = (base.join("kaynak"), base.join("hedef"));
@@ -2296,7 +3665,7 @@ mod tests {
         std::fs::write(src.join("sub/f.txt"), b"data").unwrap();
 
         set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
-        let p = plan(std::slice::from_ref(&src), &dst, false);
+        let p = plan(std::slice::from_ref(&src), &dst, false, &Names::new());
         let jr = journal_start(Transfer::Move, false, Verify::Quick, std::slice::from_ref(&src), &dst, &p).expect("journal");
         let journal = jr.path.clone();
         drop(jr);
@@ -2327,9 +3696,222 @@ mod tests {
         let mut ba = [0u8; 64];
         let mut bb = [0u8; 64];
 
-        assert!(same_readers(&mut ShortReader { data: &a, step: 7 }, &mut ShortReader { data: &a, step: 13 }, &mut ba, &mut bb).unwrap());
-        assert!(!same_readers(&mut ShortReader { data: &a, step: 7 }, &mut ShortReader { data: &b_diff, step: 13 }, &mut ba, &mut bb).unwrap());
-        assert!(!same_readers(&mut ShortReader { data: &a, step: 7 }, &mut ShortReader { data: &a[..99], step: 13 }, &mut ba, &mut bb).unwrap());
-        assert!(!same_readers(&mut ShortReader { data: &a[..99], step: 7 }, &mut ShortReader { data: &a, step: 13 }, &mut ba, &mut bb).unwrap());
+        let t = tracker();
+        assert!(same_readers(&mut ShortReader { data: &a, step: 7 }, &mut ShortReader { data: &a, step: 13 }, &mut ba, &mut bb, &t).unwrap());
+        assert!(!same_readers(&mut ShortReader { data: &a, step: 7 }, &mut ShortReader { data: &b_diff, step: 13 }, &mut ba, &mut bb, &t).unwrap());
+        assert!(!same_readers(&mut ShortReader { data: &a, step: 7 }, &mut ShortReader { data: &a[..99], step: 13 }, &mut ba, &mut bb, &t).unwrap());
+        assert!(!same_readers(&mut ShortReader { data: &a[..99], step: 7 }, &mut ShortReader { data: &a, step: 13 }, &mut ba, &mut bb, &t).unwrap());
+    }
+
+    /// Issue 3637: when mkdir fails for a top-level folder (e.g. into Program Files), it is handed
+    /// off whole to the shell in its existing parent and its child jobs are pruned instead of
+    /// failing against a non-existent destination folder.
+    #[test]
+    fn failed_top_level_dir_mkdir_hands_off_folder_and_prunes_children() {
+        let base = base("mkdir-top-3637");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let profiles = src.join("Profiles");
+        std::fs::create_dir_all(profiles.join("nested")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(profiles.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(profiles.join("nested/b.txt"), b"beta").unwrap();
+        let sibling = src.join("sibling.txt");
+        std::fs::write(&sibling, b"ok").unwrap();
+
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let mut p = plan(&[profiles.clone(), sibling.clone()], &dst, false, &Names::new());
+        p.jobs = order(std::mem::take(&mut p.jobs));
+        let jr = journal_start(Transfer::Copy, false, Verify::Off, &[profiles.clone(), sibling.clone()], &dst, &p).expect("journal");
+        let n = p.jobs.len();
+        let sibling_ix = p.jobs.iter().position(|j| j.src == sibling).expect("sibling job");
+
+        let denied = dst.join("Profiles");
+        let out = run_jobs_with_mkdir(p, &tracker(), 2, Some((&jr, (0..n).collect())), Vec::new(), |d| {
+            if d == denied {
+                Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))
+            } else {
+                std::fs::create_dir(d)
+            }
+        });
+        let jpath = jr.path.clone();
+        drop(jr);
+
+        assert_eq!(out.failed_dirs, vec![DirFallback { src: profiles.clone(), parent: dst.clone(), dst: denied }]);
+        assert!(out.failed.is_empty(), "pruned child jobs must not land in failed single files");
+        assert_eq!(out.copied, vec![(sibling.clone(), dst.join("sibling.txt"))]);
+        assert_eq!(out.undo, vec![(sibling.clone(), dst.join("sibling.txt"))]);
+
+        let records = crate::journal::read(&jpath).unwrap();
+        let finished: Vec<usize> = records.iter().filter(|r| r[0] == "F").map(|r| r[1].parse().unwrap()).collect();
+        assert_eq!(finished, vec![sibling_ix], "journal indices must stay aligned after pruning");
+        let _ = std::fs::remove_file(&jpath);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue 3637: an empty folder whose mkdir fails must still be handed off rather than silently dropped.
+    #[test]
+    fn failed_empty_dir_mkdir_is_not_silently_dropped() {
+        let base = base("mkdir-empty-3637");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let empty = src.join("Empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        let p = plan(std::slice::from_ref(&empty), &dst, false, &Names::new());
+        let out = run_jobs_with_mkdir(p, &tracker(), 1, None, Vec::new(), |_| {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))
+        });
+
+        assert_eq!(out.failed_dirs, vec![DirFallback { src: empty, parent: dst.clone(), dst: dst.join("Empty") }]);
+        assert!(out.undo.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue 3637: when only a nested subfolder's mkdir fails, sibling files copy normally and only
+    /// the outermost failed subfolder is handed off.
+    #[test]
+    fn failed_nested_dir_mkdir_keeps_siblings_and_hands_off_outermost_failed() {
+        let base = base("mkdir-nested-3637");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let root = src.join("Root");
+        std::fs::create_dir_all(root.join("Locked/Deep")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(root.join("ok.txt"), b"ok").unwrap();
+        std::fs::write(root.join("Locked/Deep/in.txt"), b"secret").unwrap();
+
+        let p = plan(std::slice::from_ref(&root), &dst, false, &Names::new());
+        let locked_dst = dst.join("Root/Locked");
+        let out = run_jobs_with_mkdir(p, &tracker(), 2, None, Vec::new(), |d| {
+            if d == locked_dst {
+                Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))
+            } else {
+                std::fs::create_dir(d)
+            }
+        });
+
+        assert_eq!(out.copied, vec![(root.join("ok.txt"), dst.join("Root/ok.txt"))]);
+        assert!(out.failed.is_empty());
+        assert_eq!(out.failed_dirs, vec![DirFallback { src: root.join("Locked"), parent: dst.join("Root"), dst: locked_dst }]);
+        assert_eq!(out.undo, vec![(root.clone(), dst.join("Root"))]);
+
+        // the folder's own undo covers what the shell put inside it
+        let t = Arc::new(tracker());
+        assert!(finish(Transfer::Copy, std::slice::from_ref(&root), &dst, &t, out).unwrap());
+        assert_eq!(std::fs::read(dst.join("Root/Locked/Deep/in.txt")).unwrap(), b"secret");
+        assert_eq!(*t.results.lock().unwrap(), vec![(root, dst.join("Root"))]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue 3637: a conflict-renamed folder whose mkdir failed keeps its resolved name when handed
+    /// off through `finish()` to the shell engine, and records undo.
+    #[test]
+    fn failed_renamed_dir_mkdir_hands_off_with_resolved_name() {
+        let base = base("mkdir-rename-3637");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let folder = src.join("Profiles");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(folder.join("cfg.ini"), b"v=1").unwrap();
+        std::fs::write(dst.join("Profiles"), b"existing file").unwrap();
+
+        let mut p = plan(std::slice::from_ref(&folder), &dst, false, &Names::new());
+        let n = p.conflicts.len();
+        p.resolve(&vec![Resolve::KeepBoth; n]);
+        let renamed_dst = dst.join("Profiles (2)");
+        let out = run_jobs_with_mkdir(p, &tracker(), 1, None, Vec::new(), |_| {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))
+        });
+        assert_eq!(out.failed_dirs, vec![DirFallback { src: folder.clone(), parent: dst.clone(), dst: renamed_dst.clone() }]);
+
+        let t = Arc::new(tracker());
+        let ok = finish(Transfer::Copy, std::slice::from_ref(&folder), &dst, &t, out).unwrap();
+        assert!(ok);
+        assert_eq!(std::fs::read(renamed_dst.join("cfg.ini")).unwrap(), b"v=1");
+        assert!(t.results.lock().unwrap().iter().any(|(s, d)| s == &folder && d == &renamed_dst));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue 5899: a folder and a file refused by one destination go to the shell in one call (one question for administrator rights),
+    /// and Undo knows both; the file keeps the free name "Keep both" picked; a file refused in another folder still arrives there.
+    #[test]
+    fn a_file_refused_beside_a_folder_goes_to_the_shell_with_it() {
+        let base = base("mkdir-beside-5899");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let (folder, file, other) = (src.join("Pack"), src.join("loose.txt"), src.join("other.txt"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(dst.join("sub")).unwrap();
+        std::fs::write(folder.join("item.txt"), b"in").unwrap();
+        std::fs::write(&file, b"loose").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        std::fs::write(dst.join("loose.txt"), b"old").unwrap();
+        let out = Outcome {
+            failed: vec![(file.clone(), dst.join("loose (2).txt")), (other.clone(), dst.join("sub/other.txt"))],
+            failed_dirs: vec![DirFallback { src: folder.clone(), parent: dst.clone(), dst: dst.join("Pack") }],
+            ..Default::default()
+        };
+        let t = Arc::new(tracker());
+        assert!(finish(Transfer::Copy, &[folder.clone(), file.clone(), other], &dst, &t, out).unwrap());
+        assert_eq!(std::fs::read(dst.join("Pack/item.txt")).unwrap(), b"in");
+        assert_eq!(std::fs::read(dst.join("loose.txt")).unwrap(), b"old");
+        assert_eq!(std::fs::read(dst.join("loose (2).txt")).unwrap(), b"loose");
+        assert_eq!(std::fs::read(dst.join("sub/other.txt")).unwrap(), b"other");
+        let made = t.results.lock().unwrap().clone();
+        assert!(made.contains(&(folder, dst.join("Pack"))) && made.contains(&(file, dst.join("loose (2).txt"))), "one call has both: {made:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A file our engine could not copy goes to the shell's one under the free name "Keep both" picked, not under its own, taken one.
+    #[test]
+    fn a_failed_file_keeps_its_new_name_on_the_way_through_the_shell() {
+        let base = base("leftover-name");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a.txt"), b"new").unwrap();
+        std::fs::write(src.join("b.txt"), b"plain").unwrap();
+        std::fs::write(dst.join("a.txt"), b"old").unwrap();
+        let out = Outcome {
+            undo: Vec::new(),
+            failed: vec![(src.join("a.txt"), dst.join("a (2).txt")), (src.join("b.txt"), dst.join("b.txt"))],
+            failed_dirs: Vec::new(),
+            whole: Vec::new(),
+            copied: Vec::new(),
+            before_resume: 0,
+            src_dirs: Vec::new(),
+            new_dirs: Vec::new(),
+            cancelled: false,
+            blocked: false,
+        };
+        let t = Arc::new(tracker());
+        assert!(finish(Transfer::Copy, &[src.join("a.txt"), src.join("b.txt")], &dst, &t, out).unwrap());
+        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"old", "the file that was there stays as it was");
+        assert_eq!(std::fs::read(dst.join("a (2).txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read(dst.join("b.txt")).unwrap(), b"plain");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue 3637: a cross-volume move whose folder mkdir failed hands the folder to the shell via
+    /// `finish()`, removing the source only via the shell move and preserving sibling undo/cleanup.
+    #[test]
+    fn failed_dir_move_hands_off_through_finish() {
+        let base = base("mkdir-move-3637");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let folder = src.join("Pack");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(folder.join("item.txt"), b"moved").unwrap();
+
+        let p = plan(std::slice::from_ref(&folder), &dst, false, &Names::new());
+        let out = run_jobs_with_mkdir(p, &tracker(), 1, None, Vec::new(), |_| {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))
+        });
+
+        let t = Arc::new(tracker());
+        let ok = finish(Transfer::Move, std::slice::from_ref(&folder), &dst, &t, out).unwrap();
+        assert!(ok);
+        assert!(!folder.exists(), "shell move must relocate the source folder");
+        assert_eq!(std::fs::read(dst.join("Pack/item.txt")).unwrap(), b"moved");
+        assert!(t.results.lock().unwrap().iter().any(|(s, d)| s == &folder && d == &dst.join("Pack")));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

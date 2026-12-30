@@ -6,12 +6,15 @@ pub mod accent;
 pub mod activate;
 pub mod appvolume;
 pub mod tr;
+pub mod userenv;
 pub mod apppkg;
 pub mod apps;
+pub mod assoc_watch;
 pub mod package;
 pub mod autoplay;
 pub mod datefmt;
 pub mod folder_procs;
+pub mod helper;
 pub mod share;
 pub mod apps_direct;
 pub mod bench;
@@ -26,6 +29,7 @@ pub mod cursor_blur;
 pub mod extpin;
 pub mod memory;
 pub mod menu_theme;
+pub mod menuskip;
 pub mod default_fm;
 pub mod default_fm_undo;
 pub mod desktop;
@@ -33,19 +37,24 @@ pub mod desktop_dblclick;
 pub mod design;
 pub mod psd_thumb;
 pub mod dc_thumb;
+mod dng_exif;
 pub mod embedded_thumb;
+pub mod dialog_jump;
 pub mod dialog_reg;
 pub mod dialogs;
 pub mod smart_app_control;
 pub mod diskusage;
 pub mod duplicates;
-pub mod elf;
+pub use rf_core::elf;
 pub mod dnd;
 pub mod lockers;
 pub mod dock;
+mod desktop_peek;
 pub mod docs;
 pub mod drives;
 pub mod encoding;
+#[cfg(windows)]
+pub mod emoji;
 pub mod engine_guard;
 pub mod fastcopy;
 pub mod fastdelete;
@@ -58,11 +67,14 @@ pub mod sysparams;
 pub mod overlays;
 pub mod press_activate;
 pub mod syncroots;
+pub mod syncstatus;
 pub mod git;
+pub mod grant_access;
 pub mod git_program;
 pub mod wt_profiles;
 /// The glass backdrop lives in its own crate (rf-glass) so the HyperTask add-on can use it without the rest of rf-win.
 pub use rf_glass as glass;
+mod double_ctrl;
 pub mod hotkey;
 pub mod hash;
 pub mod indexer;
@@ -82,6 +94,7 @@ pub mod nameindex;
 pub mod netprobe;
 pub mod organize;
 pub mod osver;
+pub mod vblank;
 pub mod pkgverbs;
 pub mod portable;
 pub mod neighbours;
@@ -91,6 +104,7 @@ pub mod ownfolder;
 pub mod picker_uia;
 pub mod taskbar_autohide;
 pub mod taskbar_hide;
+pub mod taskbar_pin;
 pub mod taskbar_progress;
 pub mod timestamps;
 pub mod usn;
@@ -116,6 +130,7 @@ pub mod jumplists;
 pub mod wsearch;
 pub mod preview_host;
 pub mod props;
+pub mod protected;
 pub mod propcols;
 pub mod recycle;
 pub mod recycle_settings;
@@ -123,9 +138,11 @@ pub mod search;
 pub mod runcmd;
 pub mod runfind;
 pub mod settingscat;
+pub mod stdhandles;
 pub mod shell;
 pub mod shellfolder;
 pub mod sysstatus;
+pub mod junction;
 pub mod shortcut;
 pub mod internet_shortcut;
 pub mod app_icon;
@@ -152,6 +169,7 @@ pub mod holders;
 pub mod removal;
 pub mod pane_picture;
 pub mod rotate;
+pub mod text_mask;
 pub mod thumb_disk;
 mod thumb_limit;
 pub mod thumbs;
@@ -166,6 +184,7 @@ pub mod window;
 pub mod winkey;
 pub mod volume;
 pub mod tasklist;
+pub mod teracopy;
 // (not called `notify`: that is the name of a crate this one uses)
 pub mod sound;
 pub mod toast_post;
@@ -209,5 +228,31 @@ pub fn process_age_ms() -> u64 {
         let now = GetSystemTimePreciseAsFileTime();
         let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
         t(now).saturating_sub(t(created)) / 10_000
+    }
+}
+
+/// Loads one of Windows' own DLLs from System32 and nowhere else. By a bare name Windows looks beside our program first, and a DLL
+/// put there under that name would run inside rustyfiles.
+///
+/// # Safety
+/// As `LoadLibraryW`: the DLL's start code runs.
+pub(crate) unsafe fn load_system_dll(name: windows::core::PCWSTR) -> windows::core::Result<windows::Win32::Foundation::HMODULE> {
+    use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    unsafe { LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn windows_own_dlls_load_and_their_calls_are_found() {
+        use windows::Win32::System::LibraryLoader::GetProcAddress;
+        use windows::core::{s, w};
+        unsafe {
+            let mpr = super::load_system_dll(w!("mpr.dll")).unwrap();
+            assert!(GetProcAddress(mpr, s!("WNetRestoreSingleConnectionW")).is_some());
+            let power = super::load_system_dll(w!("powrprof.dll")).unwrap();
+            assert!(GetProcAddress(power, s!("PowerGetEffectiveOverlayScheme")).is_some());
+            assert!(super::load_system_dll(w!("rf-no-such-library.dll")).is_err());
+        }
     }
 }

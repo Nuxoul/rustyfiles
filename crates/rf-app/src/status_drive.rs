@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::h_flex;
-use gpui_kit::*;
+use rf_ui::h_flex;
+use gpui::*;
 use rf_core::format;
 use rf_core::history::Location;
 use rf_win::drives::Drive;
@@ -370,7 +370,7 @@ fn render_pill(
         .cursor_pointer()
         .hover(|s| s.bg(p.hover))
         .active(|s| s.bg(p.pressed))
-        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+        .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
         .on_click(move |_, window, cx| {
             if let Some(ws) = ws.upgrade() {
                 ws.update(cx, |ws, cx| {

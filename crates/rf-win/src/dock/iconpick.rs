@@ -101,6 +101,30 @@ pub fn parse_asset(file_name: &str, stem: &str, ext: &str, base_px: u32) -> Opti
     Some(AssetVariant { px, unplated })
 }
 
+/// A package's logo files among the `names` in its folder, for a taskbar in the light theme (`light`) or the dark one. A package can
+/// have a second set of transparent files, `altform-lightunplated`, for the light theme: on a light Dock the ordinary ones of some
+/// apps are white on white. In the light theme that set replaces the ordinary one; a package without it keeps the ordinary one.
+pub fn logo_files(names: impl IntoIterator<Item = String>, stem: &str, ext: &str, base_px: u32, light: bool) -> Vec<(String, AssetVariant)> {
+    const LIGHT: &str = "altform-lightunplated";
+    let (mut files, mut for_light) = (Vec::new(), Vec::new());
+    for name in names {
+        let lower = name.to_ascii_lowercase();
+        if let Some(v) = parse_asset(&name, stem, ext, base_px) {
+            files.push((name, v));
+        } else if light
+            && lower.contains(LIGHT)
+            && let Some(v) = parse_asset(&lower.replace(LIGHT, "altform-unplated"), stem, ext, base_px)
+        {
+            for_light.push((name, v));
+        }
+    }
+    if !for_light.is_empty() {
+        files.retain(|(_, v)| !v.unplated);
+        files.extend(for_light);
+    }
+    files
+}
+
 /// How many px the unplated files of a package must reach for the dock to take the unplated form: what a package made for the
 /// taskbar ships (256) is far above it, and it covers every size the dock draws at 200 % with the default dock size. A fixed number,
 /// not the size needed now, so that the form (a glyph on a transparent ground, or the coloured plate) does not change when the dock's
@@ -293,6 +317,29 @@ mod tests {
         assert_eq!(p("Square44x44Logo..png"), None);
         // a logo of another base size
         assert_eq!(parse_asset("Square150x150Logo.scale-200.png", "Square150x150Logo", "png", 150), v(300, false));
+    }
+
+    #[test]
+    fn the_light_theme_takes_the_logo_files_made_for_it() {
+        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let pick = |list: &[&str], light: bool| {
+            let files = logo_files(names(list), "StoreAppList", "png", 44, light);
+            let variants: Vec<AssetVariant> = files.iter().map(|(_, v)| v.clone()).collect();
+            files[choose_asset(&variants, 69).unwrap()].0.clone()
+        };
+        let both = [
+            "StoreAppList.scale-200.png",
+            "StoreAppList.targetsize-256_altform-unplated.png",
+            "StoreAppList.targetsize-256_altform-lightunplated.png",
+            "StoreAppList.targetsize-256_altform-lightunplated_contrast-white.png",
+        ];
+        assert_eq!(pick(&both, false), both[1]);
+        assert_eq!(pick(&both, true), both[2]);
+        assert_eq!(pick(&["STOREAPPLIST.ALTFORM-LIGHTUNPLATED_TARGETSIZE-256.PNG", both[1]], true), "STOREAPPLIST.ALTFORM-LIGHTUNPLATED_TARGETSIZE-256.PNG");
+        assert_eq!(pick(&both[..2], true), both[1], "a package without files for the light theme keeps its ordinary ones");
+        assert_eq!(pick(&[both[0], both[2]], false), both[0], "the dark theme never takes a file made for the light one");
+        let small = ["StoreAppList.scale-400.png", both[1], "StoreAppList.targetsize-24_altform-lightunplated.png"];
+        assert_eq!(pick(&small, true), small[0], "too small a light file gives way to the logo on its plate, not to the white one");
     }
 
     fn av(px: u32, unplated: bool) -> AssetVariant {

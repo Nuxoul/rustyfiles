@@ -1,3 +1,5 @@
+> **Historical note.** The Dock now has [six separate switches](../../crates/rf-app/src/dock/parts.rs) under the main switch.
+
 # The dock (experimental)
 
 `rustyfiles.exe --dock` puts three floating "islands" above the bottom of the primary monitor (and, with "Dock'u her ekranda göster", of every other monitor: see "A dock on every monitor"), in the spirit of a taskbar of our
@@ -20,6 +22,16 @@ it exits.
 
 A dot under an app means it is running; the app in front has a wider dot.
 
+## The one Dock (setting "Dock tarzı" / Dock style, "Tek ada" / One island)
+
+The fourth choice of the Dock style pick (Settings, Dock page, GENEL; issues 1864 and 3385: "unify the three islands", "merge side panels into the center dock"): the three islands are drawn as ONE Dock, one continuous glass pill behind them, while each island keeps its own settings, contents and behaviour exactly as it has them.
+
+* HOW. One glass, drawn by the backdrop window (`band_backdrop.rs`, the window the one bar uses) whose shape is the BOUNDING RECTANGLE of the three islands' glasses (`rf_win::dock::band_backdrop::union_rects`), at the Dock's corner radius, with its rim all round: it grows out of the middle island's own pill (`unified_frame`; the one bar's `merge_bar_frame` instead dissolves the rim and the radius as it fills the whole edge). The window is the pill itself, not a band: nothing of the screen is taken. The islands hand their own glass over as they do for the one bar (`pill_wipe_effects`, `IslandGlass::set_merged`), so there is no seam and no double glass.
+* JOINED. The side islands stand against the middle one with nothing between them (`rf_win::dock::layout::joined_centred`): the parts keep their own width, and the pill as a whole is centred on the edge (along the edge, so a right-edge dock joins one under the other). The room between them was the middle's to widen into, so it has none now (`growth_room` is 0) and the magnified icons make room among themselves instead.
+* NOTHING IS IMPOSED. The pill follows the islands as they are drawn now: a taller side island (`dock_side_tall`), independent side sizes, a thin middle, the dock on the right edge or another monitor. Their heights, panels, magnification, clicks and every setting stay theirs (the left island's own place settings have nothing left to move, since it stands against the middle).
+* WHEN IT STANDS. It is a look at rest: it needs no reserved band and no maximised window (`wanted_unified`), and hides only with the Dock (a full-screen program, auto hide). It writes `dock_unified` and turns the one bar's fields off (`dock_backdrop_always`, `dock_maximized_backdrop`).
+* START WITH THE APPS. One island draws Start, search and the rest of the left island in the middle island's window, before the apps, so they share its magnification. The setting "Merge the left island into the middle island" (`dock_merge_left`, issue 1939) does the same with the right island left where it was; it has no effect in the one bar.
+
 **The Start button** (`start_button.rs`). The logo is four squares (8 px, 1.5 px apart, 1.2 px corners) filled with one diagonal gradient, light sky
 blue (`GRADIENT_FROM`, 0x7FDBFF) at the top left to a deeper blue (`GRADIENT_TO`, 0x0A84E0) at the bottom right; both colours live in that file only.
 The toolkit fills one shape with one gradient, so each square has the piece of the big gradient its place has (`square_stops`; its two ends sit a corner
@@ -33,6 +45,14 @@ pointer is followed by a probe on mouse moves, not by the toolkit's hover callba
 the same press and release once; one opened by a press on the logo does not play it twice. With animations off (the app's setting or Windows') every
 state changes at once. The states are a pure function of the events and the time (`StartButton`, tested); a frame is asked for only while something
 moves, so the button at rest costs nothing.
+
+**The network's speed** (setting "Ağ hızını göster" / Show the network speed, `dock_network_speed`, off by default; `net_speed.rs`,
+`rf_win::sysstatus::netspeed`). The network button gets the download and upload speed in two lines beside its symbol. Windows has no
+event for it, so the adapters' counters (`GetIfTable2`) are read once a second on a background thread, and not at all while the setting
+is off, the dock is away (auto-hide, a full-screen program) or the button is hidden. Only the network cards in the PC are counted: a
+VPN's traffic goes through one of them too. The button is as wide as the widest speed, so the island stands still while the numbers
+change, and it is the plain symbol while there is no speed to show. On a dock at the screen's side the speed is in the tooltip only,
+which names the connection and its state with the setting off too.
 
 ## Magnification (the middle island)
 
@@ -148,8 +168,13 @@ input (not built).
 A click in the very bottom-left corner of a screen does what the Start button does, one in the very bottom-right corner shows the
 desktop (and the next brings the windows back), as with Windows' taskbar (issue 313). On every monitor that has a Dock, also while the
 Dock is auto-hidden (it comes up for Start). Only while the Dock has hidden Windows' taskbar, whose own corners are there otherwise,
-and not under a full-screen program. No setting; the "Show desktop strip" switch does not matter. A right click in a corner does
-nothing.
+and not under a full-screen program. No setting. A right click in a corner does nothing.
+
+With the "Show desktop strip" on, the bottom-right corner is larger (issue 3286): all the room from the end of the right island's glass,
+where the strip is, to the screen's edge, as high as the glass and down to the bottom edge (`corners::beside_strip`; on a Dock at the
+right, the room under the island). Only on the monitor with the strip, and only while the Dock is on show and "Reserve room" is on:
+with it off a maximized window lies there for good, and its scroll bar would lose its clicks. An auto-hidden Dock keeps no room, but
+has the larger corner while it is out, since it is over the window then anyway. Else it is the small square.
 
 The side islands stand in from the edges and their windows are clipped to the glass, so each corner is a window of its own: a square of
 6 logical px (the monitor's scale, not the Dock's size), topmost, never activated, a tool window, layered with alpha 1 (alpha 0 or
@@ -255,7 +280,7 @@ about the glass that IS seen but is not the window the user works in: a window b
 the other monitor. Each such window is owed one of three things (`rest::Care`), worked out by the engine on every turn from facts it
 can read without a timer of its own (`Engine::update_care`: `GetForegroundWindow`, `GetCursorPos` + `WindowFromPoint`, and the root
 owner of each window, a few syscalls a turn). The turn itself does not wait for a clock to learn that something changed: a change of
-the foreground window is an event (`glass/watch.rs`, a WinEvent hook on a thread of its own that only puts `Cmd::CareChanged` in the
+the foreground window is an event (`crates/rf-glass/src/watch.rs`, a WinEvent hook on a thread of its own that only puts `Cmd::CareChanged` in the
 engine's channel; one tiny message per change, nothing between), and the pointer coming over one of the app's main windows is another
 (`glass::pointer_over`, called from the window's own hover event, one call on entering; nothing is sent for a window that is in front
 already). Both end the engine's wait like any command. What has no event: a window that another program moves or resizes (it is seen
@@ -427,18 +452,16 @@ side: `dock/thin.rs`.
   and then it is the dock above: the bell, the previews, the menus. It floats over the maximised window. The pointer gone and nothing
   open (`panel::is_open`, `app_menu::is_open`, `hover_preview::is_shown`): it goes thin at that moment, in ONE motion with the
   magnification going out (it waited 400 ms until a user saw the dock shrink in two steps: the bell first, then a pause, then the
-  glass; while the pointer is at the dock the cursor is read every 16 ms so that the two start within a frame). A window that has just been maximised makes the dock thin AT ONCE too (`SEEN_MS` and `SETTLE_THIN_MS` are 0), and its band with it,
+  glass; while the pointer is at the dock the cursor is read every 16 ms so that the two start within a frame). A window that has just been maximised makes the dock thin AT ONCE too (`SEEN_MS` is 0),
   while the system's own maximize animation still runs: with the waits there were (400 and 600 ms) the user saw the window finish
-  maximizing, then the dock shrink, then the window grow once more into the room the dock gave up. Only the band's way back to full
-  waits (600 ms after the last maximised window went, and the hold of 2 s between two changes). The Start panel opened by the Windows key, and any panel opened by the keyboard, is an open
+  maximizing, then the dock shrink, then the window grow once more into the room the dock gave up. The Start panel opened by the Windows key, and any panel opened by the keyboard, is an open
   panel: the dock is grown while it is open (seen at the next look, 60 ms at the most).
-* THE BAND (`BandSettle`). The band the dock reserves (the application desktop toolbar, or the work area the host sets itself while it has
+* THE BAND (`BandRule`). The band the dock reserves (the application desktop toolbar, or the work area the host sets itself while it has
   hidden Explorer's taskbar: both come through `host::apply_reserve` -> `system.reserve` and `taskbar_hide::band_changed`) is the
-  thin one, 68 units (the thin glass and 10 above and below) instead of 92, from the moment a maximised window is there (it waited 600 ms until the user asked for one motion; the numbers here are the old margins' and are 56 and 80 now); so the
-  maximised window gains 24 units. It follows the WINDOW and never the pointer: the dock grown under the pointer floats over the
-  window and the work area stays where it is, so nothing resizes under the user's hand. It changes at most once in 2 s (a window
-  maximised and restored in quick succession changes nothing; the story test plays that), and never while a panel is open (a change
-  of the band is a `LayoutChanged`, which closes panels; the look at what is open goes on until the change is made). With Explorer's
+  thin one, 56 units instead of 80, for as long as the setting is on, whatever the windows and the pointer do. It used to follow the
+  maximised windows, but a window is maximised INTO the work area of that moment: it stopped at the full band's edge and had to be
+  moved a second time when the band went thin. The dock grown under the pointer, and the full dock with no window on the band, float
+  over the lowest 24 units of the work area, so nothing resizes under the user's hand. With Explorer's
   taskbar hidden by the host, the work area follows every change of the band: a set that follows the dock's own word does not count
   against the host's limit of four sets a minute (`tbctl::Controller::band_owed`; that limit is for Explorer taking the work area
   back, and it still applies to that). Switching the setting off gives the full band back at once. With
@@ -1057,7 +1080,8 @@ setting switched on while the dock runs needs no special case.
   month before and after (a click on the name goes back to today), the month grid, the time WITH SECONDS in the user's own time
   pattern, and "Tarih ve saat ayarları" (opens `ms-settings:dateandtime`).
 * The grid is always six rows of seven (the panel does not change its height from month to month). The week starts on the user's own
-  first day (`GetLocaleInfoEx(LOCALE_IFIRSTDAYOFWEEK)`); week numbers are off. Today is filled with the accent colour, the days of the
+  first day (`GetLocaleInfoEx(LOCALE_IFIRSTDAYOFWEEK)`). The optional `dock_calendar_weeks` switch (off by default)
+  adds the ISO week number of each row's Thursday before the seven days. Today is filled with the accent colour, the days of the
   neighbouring months are dimmed, the chosen day (the keyboard's) has a ring. A click on a day chooses it; on a dimmed day, moves to
   its month. The years are 1900 to 2100; the month buttons stop at the ends.
 * Keys: the arrows move the chosen day (left and right a day, up and down a week: the day above or below in the grid), Page Up and Page
@@ -1185,6 +1209,15 @@ An app is found again among the pins by its AppUserModelID, then its program, th
 dock already shows it as pinned (a second build of the same app with the same name is not "pinned"). Not yet done: dragging to reorder
 or to pin.
 
+A PIN OF ONE SCREEN (issue 3636). With more than one dock, the app's menu offers "Yalnızca bu ekrana sabitle" / "Her ekrana sabitle":
+the pin gets the monitor's device path (`OwnPin::screen`, left out of the file for a pin of every dock) and only that monitor's dock
+holds it; on the others its app is a running app like any other. It stays one list in one order. A pin whose monitor has no dock of
+its own (not connected, the main one, or the other monitors' docks are off) stands on the main dock and goes back when the monitor
+does. The row acts on the pin that surely is the app's (`ownpins::sure_in`), never on another pin of the same program. A launcher
+of the left island is given to a screen by the same row, and a pin that moves between the left island and the middle keeps its screen.
+With "Sabit uygulamalar yalnızca ana ekranda" on (`dock_pins_main_only`, issue 1644) that setting says where the pins are: all of them
+stand on the main dock, the ones given to another screen too, and the two rows are not offered; the screens stay in the file.
+
 ### The hover previews (setting "Simge üzerinde pencere önizlemesi", on by default for the dock; the dock itself is opt-in)
 
 The pointer resting on a RUNNING app's icon for 400 ms opens a small glass preview above it: one card per window of the app (up to 6
@@ -1252,6 +1285,7 @@ release the icon answers by what the click did (`feedback::answer`, from `model:
 | not running, a start pending | answered, NOT started a second time | one pulse (10 % bigger and back, 240 ms) |
 | running, not in front | bring its last window forward | the same single pulse |
 | in front | minimise | a dip (4 units down and back, 220 ms) |
+| in front with other windows, `dock_click_next_window` on | bring the one used longest ago forward | the same single pulse |
 | a start that failed | | one shake (3 swings dying away, 360 ms), and a red mark under the icon for 1.6 s (all that is left with animations off) |
 
 The starting mark ends when the app's first window is in the task list (`MiddleIsland::apply` looks at it each time the items change),
@@ -1411,22 +1445,21 @@ dock floats over Explorer's).
   `Keys::shell` in `control.rs` is `parts::run_flags`, so the one switch reaches the running dock at once.
 * OFF: none of them run. The switch going off ends the dock process (`shutdown`: the keyboard hook first of all, a few milliseconds,
   then the taskbar and the work area, then the tray window and the desktop). For a part whose own value changes while the dock runs
-  (several at once with "Hepsini aç") `apply_reloaded` hides the taskbar LAST, after the tray window and the hook are in place, and
+  (several at once in a file edited by hand) `apply_reloaded` hides the taskbar LAST, after the tray window and the hook are in place, and
   shows it FIRST (`taskbar_hide::goes_first`), the mirror of the start-up order.
 * FILES FROM BEFORE: the old defaults were false, but a file only holds `= false` when it was written whole; since the settings are
-  saved key by key (`settings_merge.rs`) an older file that had the dock turned on later holds `dock_enabled = true` and no part at all.
+  saved key by key (`crates/rf-settings/src/merge.rs`) an older file that had the dock turned on later holds `dock_enabled = true` and no part at all.
   So the file cannot tell "chosen" from "old default", and nobody is given a keyboard hook or a hidden taskbar by an update: a false
   is held off, and so is a part that a file with the dock on does not name while the file has no `dock_one_switch` marker
   (`Settings::migrate`, fed by `parse_lenient`; the first save writes the marker together with the held values, so the hold outlives the
-  marker). While the switch is on the page shows ONE line under the switch naming the parts the file holds off (`parts::held_off_line`)
-  with the button "Hepsini aç" (`parts::clear_overrides`, which sets every own value to true and does not touch the dock switch). A file
+  marker). A part held off shows its own switch off: each part has one on the page of what it replaces, and the Dock page mirrors them
+  under the one switch as "What the Dock takes over". A file
   with the dock off, or a new install, gives every part when the dock is turned on. A part's own value that cannot be read is a false
   too (a typo must not install a keyboard hook); a wrong `dock_enabled` is off.
 * UNDER THE SWITCH the page prints the warnings the risky parts carried (the keyboard hook looks at the Windows key and Alt+Tab and,
   while the switcher is open, Tab, the arrows, Enter, Esc and the Alt release, and sends one invisible key that does nothing; Win+E and
   Win+D when Explorer is not the shell; the taskbar comes back when the dock stops, no Windows taskbar setting is changed, and the
-  guard program brings it back if the dock dies), the "never run on a PC" line (red, until the real path has been run; remove
-  `parts::untried_line` then) and, in red, a part that could not
+  guard program brings it back if the dock dies) and, in red, a part that could not
   start (the guard missing or not confirming or lost, the record not written, the hook refused, the tray window or a part not started),
   each with "the other parts keep running". The dock process writes the faults it knows to `dock-parts.txt` in the settings folder
   (words only, every 3 s, only when the set changed; no fault, no file; the writes are numbered and an overtaken one writes nothing, and
@@ -1467,6 +1500,9 @@ dock floats over Explorer's).
   an icon shows nothing.
 * **Simge sağ tık menüsü** / Right-click menu on icons. On by default (`dock_app_menu`). Off: a right click on an icon does nothing, as
   before.
+* **Sağ tık menüsünde gösterilenler** / Shown in the right-click menu. One chip for each row of that menu; everything is shown by default
+  (`dock_app_menu_hidden`, the names of the hidden rows: `admin`, `location`, `dock_pin`, `start_pin`, `properties`, `monitor`, `fit`,
+  `end_task`, `close`). The app's name always stays, and so do the lines of its jump list. An app whose rows are all hidden keeps them.
 * **Adalar arasındaki boşlukta Dock menüsü** / Dock menu in the gap between islands. Off by default (`dock_gap_menu`). On: a right
   click between two islands, or between the dock and the edge it stands at, opens the Dock's menu instead of the desktop's (see "A
   right click between the islands").
@@ -1513,7 +1549,7 @@ The dock process is told to read the settings file again when any of these chang
 * Resource use: the middle island repaints only when what it shows changed (about 26 of 28 task-list events in a minute change
   nothing: a repaint asks for a frame, and a frame keeps GPUI's vsync thread following the display for a second). With the renderer
   setting on Auto the dock is kept on the graphics card (`settings::renderer_mode`), so a busy card cannot make it build a software
-  device; a user who chose the software renderer keeps it. The glass shaders are compiled when rustyfiles is built (`rf-win/build.rs`),
+  device; a user who chose the software renderer keeps it. The glass shaders are compiled when rustyfiles is built (`crates/rf-glass/build.rs`),
   not at the dock's start.
 * What the glass engine costs (`crates/rf-glass` (once `crates/rf-win/src/glass`), shared with the main window and the popups; measured windowless with
   `examples/glass_session_cost.rs`, `glass_cover_probe.rs`, `glass_capture_check.rs`):

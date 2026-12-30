@@ -126,6 +126,13 @@ extension AppSettings {
         set { store(newValue, "alternatingRows") }
     }
 
+    /// Settings › Appearance › Extend stripes to empty space: keeps alternating row stripes going
+    /// below the last item in Details, Columns and List views (issue 3600).
+    static var extendAlternatingRows: Bool {
+        get { flag("extendAlternatingRows", false) }
+        set { store(newValue, "extendAlternatingRows") }
+    }
+
     static var showCommandBar: Bool {
         get { flag("showCommandBar", true) }
         set { store(newValue, "showCommandBar") }
@@ -134,6 +141,12 @@ extension AppSettings {
     static var showStatusBar: Bool {
         get { flag("showStatusBar", true) }
         set { store(newValue, "showStatusBar") }
+    }
+
+    /// The free space of the folder's volume in the status bar, as Finder's shows it (issue 6074).
+    static var statusBarSpace: Bool {
+        get { flag("statusBarSpace", false) }
+        set { store(newValue, "statusBarSpace") }
     }
 
     /// The preview pane at the right of the list or under it.
@@ -205,6 +218,11 @@ extension AppSettings {
     static var treeFollows: Bool {
         get { d.object(forKey: "treeFollows") == nil ? true : d.bool(forKey: "treeFollows") }
         set { store(newValue, "treeFollows") }
+    }
+
+    static var treeFollowsPins: Bool {
+        get { flag("treeFollowsPins", false) }
+        set { store(newValue, "treeFollowsPins") }
     }
 
     /// Places hidden one by one from the sidebar ("Hide this place"): their paths.
@@ -345,6 +363,11 @@ extension SettingsContent {
                 icon: "rows-2",
                 control: .toggle(get: { AppSettings.alternatingRows }, set: { AppSettings.alternatingRows = $0 })),
             .card(
+                title: String(localized: "Extend stripes to empty space"),
+                detail: String(localized: "Fills the empty area below the last item in Details, Columns and List views when alternating row colors are on."),
+                icon: "rows-2",
+                control: .toggle(get: { AppSettings.extendAlternatingRows }, set: { AppSettings.extendAlternatingRows = $0 })),
+            .card(
                 title: String(localized: "Interface scale"),
                 detail: String(localized: "Everything in the window bigger or smaller: for a display set to a higher resolution than usual."),
                 icon: "zoom-in",
@@ -392,6 +415,10 @@ extension SettingsContent {
             .card(
                 title: String(localized: "Show the status bar"), detail: nil, icon: "panel-bottom",
                 control: .toggle(get: { AppSettings.showStatusBar }, set: { AppSettings.showStatusBar = $0 })),
+            .card(
+                title: String(localized: "Free space in the status bar"),
+                detail: String(localized: "How much room is left on the disk or network share the folder is on"), icon: "hard-drive",
+                control: .toggle(get: { AppSettings.statusBarSpace }, set: { AppSettings.statusBarSpace = $0 })),
             .card(
                 title: String(localized: "Preview pane position"), detail: nil, icon: "panel-right",
                 control: .choice(
@@ -443,6 +470,9 @@ extension SettingsContent {
             rows.append(.card(
                 title: String(localized: "Follow the open folder"), detail: String(localized: "The folder tree opens down to the folder shown."), icon: nil,
                 control: .toggle(get: { AppSettings.treeFollows }, set: { AppSettings.treeFollows = $0 })))
+            rows.append(.card(
+                title: String(localized: "Show pinned folders in the tree"), detail: String(localized: "When following the open folder, highlight its tree row and scroll it into view even if it is pinned."), icon: nil,
+                control: .toggle(get: { AppSettings.treeFollowsPins }, set: { AppSettings.treeFollowsPins = $0 })))
         }
         rows.append(.section(String(localized: "Home sections")))
         rows += AppSettings.HomeSection.allCases.filter { $0 != .tags || TagsSupport.ready }.map { s in

@@ -385,6 +385,18 @@ pub fn explorer_probe_tab(tab_hwnd: isize) -> crate::explorer_catch::ExplorerPro
     probe_entry(&browser, wb.as_ref())
 }
 
+/// What an Explorer window shows, as far as can be told now.
+pub enum ExplorerPlace {
+    /// Its view is not there yet (or the shell could not be asked): ask again a little later.
+    NotReady,
+    /// A place that is no file-system folder (This PC, Control Panel, a library's root): not for rustyfiles.
+    Elsewhere,
+    /// Windows Explorer's Home / Quick Access page.
+    Home,
+    /// A file-system folder, and the item selected in it.
+    Folder(crate::explorer_catch::Caught),
+}
+
 /// Probes an Explorer window's current view without conflating "still initializing" with "non-filesystem shell page"
 /// (This PC, Control Panel, Recycle Bin, Network). COM must be started on the calling thread.
 pub fn explorer_probe(hwnd: isize) -> crate::explorer_catch::ExplorerProbe {
@@ -394,10 +406,42 @@ pub fn explorer_probe(hwnd: isize) -> crate::explorer_catch::ExplorerProbe {
 /// The folder an Explorer window shows (a file-system folder only) and the item selected in it (issue 37). COM must be started
 /// on the calling thread.
 pub fn explorer_place(hwnd: isize) -> Option<crate::explorer_catch::Caught> {
-    match explorer_probe(hwnd) {
-        crate::explorer_catch::ExplorerProbe::FileSystem(c) => Some(c),
+    match explorer_place_now(hwnd) {
+        ExplorerPlace::Folder(c) => Some(c),
         _ => None,
     }
+}
+
+/// [`explorer_place`], telling "not ready" from "no folder of ours" (issue 781: a window hidden while it is read is shown again at
+/// once when it is the latter, not after the whole wait).
+pub fn explorer_place_now(hwnd: isize) -> ExplorerPlace {
+    use crate::explorer_catch::ExplorerProbe;
+    match explorer_probe(hwnd) {
+        ExplorerProbe::Pending => ExplorerPlace::NotReady,
+        ExplorerProbe::FileSystem(c) => ExplorerPlace::Folder(c),
+        ExplorerProbe::NonFileSystem(Some(s)) if is_explorer_home_parsing(&s) => ExplorerPlace::Home,
+        ExplorerProbe::NonFileSystem(_) => ExplorerPlace::Elsewhere,
+    }
+}
+
+pub(crate) fn is_explorer_home_parsing(s: &str) -> bool {
+    let s = s.trim().trim_end_matches('\\');
+    s.eq_ignore_ascii_case("::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}")
+        || s.eq_ignore_ascii_case("::{679f85cb-0220-4080-b29b-5540cc05aab6}")
+}
+
+/// The folder a new item goes to while the window `hwnd` is the one in front: the user's desktop, or what an Explorer window shows. None
+/// for a place that is no folder on a disk (This PC, the inside of a zip). Asks the shell: run off the UI thread.
+pub fn folder_of(kind: TargetKind, hwnd: isize) -> Option<PathBuf> {
+    match kind {
+        TargetKind::Desktop => crate::desktop::items::user_desktop_dir(),
+        TargetKind::Explorer => {
+            crate::shell::ensure_com();
+            explorer_place(hwnd).map(|c| c.folder)
+        }
+        _ => None,
+    }
+    .filter(|f| f.is_dir())
 }
 
 /// File-system folders currently open in Windows File Explorer windows / tabs (deduplicated).

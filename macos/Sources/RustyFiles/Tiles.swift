@@ -124,7 +124,7 @@ final class ThumbnailCache {
 
     /// Up to four direct children, by name, their thumbnails in one square: the listing is
     /// cut short after this many entries so a huge folder cannot stall it (issue 3249).
-    nonisolated static func folderCollage(_ path: String, side: CGFloat, scale: CGFloat) -> CGImage? {
+    nonisolated static func folderCollage(_ path: String, side: CGFloat, scale: CGFloat, onlineOnly: (String) -> Bool = FileListController.isOnlineOnly) -> CGImage? {
         // (scan cap, pictures taken) — bounds the work a folder tile can cause
         let scanCap = 64, take = 4
         guard let children = try? FileManager.default.contentsOfDirectory(atPath: path) else { return nil }
@@ -132,8 +132,14 @@ final class ThumbnailCache {
         for name in children.sorted().prefix(scanCap) {
             guard images.count < take else { break }
             let child = (path as NSString).appendingPathComponent(name)
-            // only plain files: a subfolder (or a package, which is a directory) is not pictured
-            guard (try? FileManager.default.attributesOfItem(atPath: child)[.type] as? FileAttributeType) == .typeRegular else { continue }
+            // only plain files: a subfolder (or a package, which is a directory) is not pictured.
+            // lstat instead of attributesOfItem, which also lists xattrs (issue 7622); not stat: a link to an online-only
+            // file would pass both checks, and opening it downloads the file.
+            var st = stat()
+            guard lstat(child, &st) == 0, st.st_mode & S_IFMT == S_IFREG else { continue }
+            // A dataless file is never opened for a collage: ImageIO or a thumbnail decode would
+            // make a provider that materializes on read download the whole file (issue 7622).
+            guard !onlineOnly(child) else { continue }
             guard let type = UTType(filenameExtension: (name as NSString).pathExtension),
                   type.conforms(to: .image) || type.conforms(to: .movie) else { continue }
             if let cg = childThumbnail(child, side: side, scale: scale) { images.append(cg) }
@@ -165,7 +171,8 @@ final class ThumbnailCache {
 
     /// One child's thumbnail: ImageIO for a still picture (no generator startup), Quick Look
     /// for what ImageIO cannot read (a video) — waited for here, on a background thread (issue 3249).
-    nonisolated static func childThumbnail(_ path: String, side: CGFloat, scale: CGFloat) -> CGImage? {
+    nonisolated static func childThumbnail(_ path: String, side: CGFloat, scale: CGFloat, onlineOnly: (String) -> Bool = FileListController.isOnlineOnly) -> CGImage? {
+        guard !onlineOnly(path) else { return nil } // issue 7622: opening a dataless child downloads it
         let maxPx = Int((side * scale).rounded())
         if let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) {
             let options = [kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -246,6 +253,9 @@ final class TileView: HoverView, NSViewToolTipOwner {
         picture.imageScaling = .scaleProportionallyUpOrDown
         picture.wantsLayer = true
         picture.layer?.masksToBounds = true
+        // an image view takes dragged pictures and files itself, so a drop on it never reached
+        // the folder under it (issue 3800); once taken off, a new picture does not put them back
+        picture.unregisterDraggedTypes()
         label.font = Metrics.textXs
         label.alignment = .center
         // two lines at most (Settings › Name lines in the grid), the last ending in "…"
@@ -263,6 +273,7 @@ final class TileView: HoverView, NSViewToolTipOwner {
             .withSymbolConfiguration(.init(paletteColors: [.white, NSColor.black.withAlphaComponent(0.55)]))
         badge.imageScaling = .scaleProportionallyUpOrDown
         badge.isHidden = true
+        badge.unregisterDraggedTypes()
         addSubview(badge)
     }
 
@@ -321,7 +332,8 @@ final class TileView: HoverView, NSViewToolTipOwner {
         let boxX = (bounds.width - box) / 2
         picture.frame = NSRect(x: boxX + 2, y: 4 + 2, width: TileMetrics.visual, height: TileMetrics.visual)
         let b = max(16, min(28, TileMetrics.visual / 4))
-        badge.frame = NSRect(x: picture.frame.minX + 4, y: picture.frame.maxY - b - 4, width: b, height: b)
+        // keep bottom-left free for the symlink arrow badge (issue 5449)
+        badge.frame = NSRect(x: picture.frame.maxX - b - 4, y: picture.frame.maxY - b - 4, width: b, height: b)
         let under: CGFloat = TileMetrics.compact ? 1 : 4
         let lw = bounds.width - 8
         if showsFullName && style == .tiles {
@@ -333,6 +345,12 @@ final class TileView: HoverView, NSViewToolTipOwner {
             label.maximumNumberOfLines = TileMetrics.nameLines
             label.frame = NSRect(x: 4, y: 4 + box + under, width: lw, height: bounds.height - (4 + box + under) - 4)
         }
+    }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .cell }
+    override func accessibilityLabel() -> String? {
+        facts.isHidden || facts.stringValue.isEmpty ? label.stringValue : "\(label.stringValue), \(facts.stringValue)"
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -391,6 +409,61 @@ final class TileItem: NSCollectionViewItem {
 @MainActor
 final class TileCollectionView: NSCollectionView, NSServicesMenuRequestor {
     weak var list: FileListController?
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        // Extend alternating row stripes below the last item line in List view (issue 3600).
+        guard AppSettings.alternatingRows && AppSettings.extendAlternatingRows,
+              let list, list.viewMode == .list, list.displayedFolder != nil,
+              let layout = collectionViewLayout else { return }
+        let rowH = ViewMode.list.cellSize.height
+        let pitch = rowH + TileMetrics.gap
+        let sections = numberOfSections
+        var existingCount = 0
+        var startY = TileMetrics.padY
+        if list.listByColumns {
+            let count = sections > 0 ? numberOfItems(inSection: 0) : 0
+            if count > 0, let first = layout.layoutAttributesForItem(at: IndexPath(item: 0, section: 0))?.frame {
+                // Only inspect items still positioned in column 0 during live resize (issue 3600).
+                var maxMinY = first.minY
+                for i in 1..<min(count, max(list.listRowsPerColumn, 1)) {
+                    if let f = layout.layoutAttributesForItem(at: IndexPath(item: i, section: 0))?.frame,
+                       abs(f.minX - first.minX) < 1 {
+                        maxMinY = max(maxMinY, f.minY)
+                    }
+                }
+                existingCount = Int(((maxMinY - first.minY) / pitch).rounded()) + 1
+                startY = first.minY + CGFloat(existingCount) * pitch
+            }
+        } else if let lastSection = (0..<sections).reversed().first(where: { numberOfItems(inSection: $0) > 0 }) {
+            let count = numberOfItems(inSection: lastSection)
+            if let first = layout.layoutAttributesForItem(at: IndexPath(item: 0, section: lastSection))?.frame,
+               let last = layout.layoutAttributesForItem(at: IndexPath(item: count - 1, section: lastSection))?.frame {
+                existingCount = Int((abs(last.minY - first.minY) / pitch).rounded()) + 1
+                startY = first.minY + CGFloat(existingCount) * pitch
+            }
+        }
+        let visible = enclosingScrollView?.contentView.bounds ?? bounds
+        let x = TileMetrics.padX
+        let width = max(max(bounds.maxX, visible.maxX) - 2 * TileMetrics.padX, 0)
+        let maxY = max(dirtyRect.maxY, visible.maxY)
+        let p = Palette.of(self)
+        for r in FileTableView.extraStripeRects(existingCount: existingCount, startY: startY, rowHeight: rowH, step: pitch, maxY: maxY, x: x, width: width)
+            where r.intersects(dirtyRect) {
+            Draw.roundedRect(r.insetBy(dx: 0.5, dy: 0.5), radius: Metrics.radius, fill: p.stripe)
+        }
+    }
+
+    // a drag that went elsewhere, or was given up, no longer opens the folder it last rested on
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        super.draggingExited(sender)
+        list?.cancelSpringLoad()
+    }
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        // (seen on macOS 27; where NSCollectionView does not have it, calling it would end the app)
+        if NSCollectionView.instancesRespond(to: #selector(NSDraggingDestination.draggingEnded(_:))) { super.draggingEnded(sender) }
+        list?.cancelSpringLoad()
+    }
 
     override func magnify(with event: NSEvent) { list?.pinched(event) }
     override func otherMouseUp(with event: NSEvent) {

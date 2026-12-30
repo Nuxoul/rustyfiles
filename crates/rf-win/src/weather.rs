@@ -44,7 +44,13 @@ pub struct Observation {
 impl Observation {
     /// "12°".
     pub fn text(&self) -> String {
-        temperature_text(self.temp_c)
+        self.text_in(false)
+    }
+
+    /// "12°" in Celsius or "54°" in Fahrenheit (issue 3632).
+    pub fn text_in(&self, fahrenheit: bool) -> String {
+        let t = if fahrenheit { self.temp_c * 9.0 / 5.0 + 32.0 } else { self.temp_c };
+        temperature_text(t)
     }
 
     /// The glyph for the condition, in Segoe Fluent Icons.
@@ -195,6 +201,16 @@ fn split_https(url: &str) -> Option<(&str, &str)> {
     Some((&rest[..slash], &rest[slash..]))
 }
 
+/// The host and the port of `host[:port]`; 443 when none is written. WinHTTP takes them apart and refuses "host:8443" as a name
+/// (issue 7618: a calendar on a server of one's own).
+fn host_and_port(authority: &str) -> Option<(&str, u16)> {
+    match authority.rsplit_once(':') {
+        // (the colons of "[::1]" are the address's own)
+        Some((host, port)) if !host.contains(':') || host.ends_with(']') => Some((host, if port.is_empty() { 443 } else { port.parse().ok()? })),
+        _ => Some((authority, 443)),
+    }
+}
+
 /// A closed-on-drop WinHTTP handle.
 struct Handle(*mut std::ffi::c_void);
 
@@ -227,7 +243,8 @@ pub fn http_get_limited(url: &str, timeout_ms: u32, max_body: usize) -> anyhow::
         WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
     };
     use windows::core::{PCWSTR, w};
-    let (host, path) = split_https(url).ok_or_else(|| anyhow::anyhow!("not an https URL: {url}"))?;
+    let (host, path) = split_https(url).and_then(|(authority, path)| Some((host_and_port(authority)?, path))).ok_or_else(|| anyhow::anyhow!("the address is not a usable https:// one"))?; // (never the address itself in a log: a calendar's can hold its key)
+    let (host, port) = host;
     let (host_w, path_w) = (crate::wide::wide(host), crate::wide::wide(path));
     let started = std::time::Instant::now();
     unsafe {
@@ -240,7 +257,7 @@ pub fn http_get_limited(url: &str, timeout_ms: u32, max_body: usize) -> anyhow::
         let session = nonnull(session, "WinHttpOpen")?;
         let t = timeout_ms.min(i32::MAX as u32) as i32;
         WinHttpSetTimeouts(session.0, t, t, t, t)?;
-        let connection = nonnull(WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), 443, 0), "WinHttpConnect")?;
+        let connection = nonnull(WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), port, 0), "WinHttpConnect")?;
         let request = nonnull(
             WinHttpOpenRequest(connection.0, w!("GET"), PCWSTR(path_w.as_ptr()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE),
             "WinHttpOpenRequest",
@@ -479,6 +496,11 @@ mod tests {
         );
         assert_eq!(split_https("https://api.open-meteo.com/v1/forecast?x=1"), Some(("api.open-meteo.com", "/v1/forecast?x=1")));
         assert_eq!(split_https("http://api.open-meteo.com/v1"), None);
+        assert_eq!(host_and_port("caldav.example.com"), Some(("caldav.example.com", 443)));
+        assert_eq!(host_and_port("caldav.example.com:18888"), Some(("caldav.example.com", 18888)));
+        assert_eq!(host_and_port("[::1]"), Some(("[::1]", 443)));
+        assert_eq!(host_and_port("[::1]:8443"), Some(("[::1]", 8443)));
+        assert_eq!(host_and_port("example.com:99999"), None);
     }
 
     #[test]
@@ -561,5 +583,16 @@ mod tests {
         assert!(http_get("http://api.open-meteo.com/v1/forecast", 100).is_err());
         assert!(http_get("ftp://x/y", 100).is_err());
         assert!(http_get("https://", 100).is_err());
+    }
+
+    #[test]
+    fn fahrenheit_conversion_rounds_and_formats() {
+        let o = |temp_c| Observation { temp_c, code: 0, is_day: true };
+        assert_eq!(o(0.0).text_in(false), "0°");
+        assert_eq!(o(0.0).text_in(true), "32°");
+        assert_eq!(o(100.0).text_in(true), "212°");
+        assert_eq!(o(-40.0).text_in(true), "-40°");
+        assert_eq!(o(20.0).text_in(true), "68°");
+        assert_eq!(o(-17.8).text_in(true), "0°");
     }
 }

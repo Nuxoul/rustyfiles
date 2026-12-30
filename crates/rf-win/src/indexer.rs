@@ -7,6 +7,10 @@
 //! each root collects changed folders; once a second they are listed again
 //! ([`crate::nameindex::Index::refresh_dirs`]). Indexes are saved after a build and at most every
 //! ten minutes while they change. [`stop`] ends it all.
+//!
+//! An index nobody searches for a while is let go of ([`SLEEP_AFTER`]): it is the biggest thing a rustyfiles in the background holds
+//! (about 70 MB for 2.7 million files). The saved file and the change journal bring it back at the next search, or already when
+//! HyperSearch opens ([`wake`]). Only where the volume has a journal: elsewhere what changed meanwhile would be missed.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -15,7 +19,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use notify::{RecursiveMode, Watcher};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock, RwLockReadGuard};
 
 use crate::nameindex::Index;
 
@@ -33,6 +37,10 @@ struct Slot {
     root: PathBuf,
     file: PathBuf,
     index: RwLock<Option<Index>>,
+    /// The index is let go of and comes back when it is asked for ([`doze`]). Set before the index goes, cleared after it is back.
+    asleep: AtomicBool,
+    /// How many entries it had then, for [`status`].
+    slept_entries: AtomicUsize,
     state: AtomicU8,
     dirty: Mutex<HashSet<PathBuf>>,
     changed_since_save: AtomicBool,
@@ -382,6 +390,7 @@ fn start_internal(roots: Vec<PathBuf>, dir: PathBuf, auto_unload: bool) {
     let _ = std::fs::create_dir_all(&dir);
     let cancel = Arc::new(AtomicBool::new(false));
     let mut slots = Vec::new();
+    wake();
     for root in roots {
         let journaled = crate::usn::query(&root).is_some();
         let spinning = crate::drives::seek_penalty(&root) == Some(true);
@@ -391,6 +400,8 @@ fn start_internal(roots: Vec<PathBuf>, dir: PathBuf, auto_unload: bool) {
             file: file_for(&dir, &root),
             root,
             index: RwLock::new(None),
+            asleep: AtomicBool::new(false),
+            slept_entries: AtomicUsize::new(0),
             state: AtomicU8::new(State::Building as u8),
             dirty: Mutex::new(HashSet::new()),
             changed_since_save: AtomicBool::new(false),
@@ -466,6 +477,54 @@ fn idle_watchdog(cancel: Arc<AtomicBool>) {
             return;
         }
     }
+}
+
+/// Throws away the saved indexes in `dir` that were made while other folders were left out than `left_out` (the user's choices:
+/// paths, and names that count on every drive), so that the next [`start`] walks those roots anew. A saved index is only brought up to date with what changed on the disk:
+/// it kept the contents of a folder left out since, and answered "nothing found" inside one let in again (issue 1230). The choices
+/// are kept beside the indexes, so one made while rustyfiles did not run, or while the index was off, counts too. Stops a running
+/// set when there is something to throw away: it would save its indexes again.
+pub fn forget_made_otherwise(dir: &Path, left_out: &[String]) {
+    let kept = dir.join("left-out.txt");
+    let mut now: Vec<String> = left_out.iter().map(|f| f.trim_end_matches('\\').to_lowercase()).collect();
+    now.sort();
+    now.dedup();
+    // (no file: a version before this one made the indexes, and may have missed every choice there is)
+    let text = std::fs::read_to_string(&kept).unwrap_or_default();
+    let before: Vec<&str> = text.lines().collect();
+    let gone = before.iter().copied().filter(|b| !now.iter().any(|n| n == b));
+    let changed: Vec<&str> = gone.chain(now.iter().map(String::as_str).filter(|n| !before.contains(n))).collect();
+    if changed.is_empty() {
+        return;
+    }
+    stop();
+    // (by the files' names, not by the roots of today: a drive that is not indexed now can be again later)
+    let mut files: HashSet<PathBuf> = changed.iter().flat_map(|c| Path::new(c).ancestors()).map(|root| file_for(dir, root)).collect();
+    if changed.iter().any(|c| !Path::new(c).is_absolute()) {
+        files.extend(std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|f| f.extension().is_some_and(|x| x == "rfidx")));
+    }
+    // (one that could not be removed: the choices are not noted, so the next start tries again)
+    if !files.iter().map(|f| remove_saved(f)).fold(true, |all, gone| all & gone) {
+        return;
+    }
+    let _ = std::fs::create_dir_all(dir);
+    if let Err(e) = std::fs::write(&kept, now.join("\n")) {
+        log::info!("indexer: writing {}: {e}", kept.display());
+    }
+}
+
+/// Whether the index file is gone.
+fn remove_saved(file: &Path) -> bool {
+    let _ = std::fs::remove_file(Index::position_file(file));
+    match std::fs::remove_file(file) {
+        Ok(()) => log::info!("indexer: {} is made again: other folders are left out now", file.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            log::info!("indexer: removing {}: {e}", file.display());
+            return false;
+        }
+    }
+    true
 }
 
 fn stop_service_only() {
@@ -761,6 +820,68 @@ fn follow(slot: Arc<Slot>, cancel: &Arc<AtomicBool>) {
 /// it far too long: the search then answers `None` (the disk is searched instead) rather than hang the search box with it.
 const SEARCH_WAIT: Duration = Duration::from_secs(2);
 
+/// How long an index stays in memory after the last search.
+const SLEEP_AFTER: Duration = Duration::from_secs(5 * 60);
+
+/// How often the change journal is looked at while the index is let go of.
+const JOURNAL_LOOK: Duration = Duration::from_secs(60);
+
+/// When the indexes were last asked for, and the bell that wakes the threads that let theirs go.
+static LAST_USE: Mutex<Option<Instant>> = Mutex::new(None);
+static BELL: Condvar = Condvar::new();
+
+/// The indexes are about to be searched (HyperSearch opened): one that was let go of is read again now, so that the first letters
+/// find it. Returns at once.
+pub fn wake() {
+    *LAST_USE.lock() = Some(Instant::now());
+    BELL.notify_all();
+}
+
+/// Whether nobody has searched for `after`.
+fn unused_for(after: Duration) -> bool {
+    LAST_USE.lock().is_none_or(|t| t.elapsed() >= after)
+}
+
+/// The index of a slot for a search, read again first when it was let go of. `None`: there is none, or it did not come in time.
+fn index_of(slot: &Slot) -> Option<RwLockReadGuard<'_, Option<Index>>> {
+    wake();
+    let until = Instant::now() + SEARCH_WAIT;
+    loop {
+        let g = slot.index.try_read_until(until)?;
+        if g.is_some() {
+            return Some(g);
+        }
+        drop(g);
+        if !slot.asleep.load(Ordering::Acquire) || Instant::now() >= until {
+            return None;
+        }
+        // (said again: it may have gone to sleep between the first call and now)
+        wake();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Saves the index and lets go of it. The journal position it is current with, or `None` when it could not be saved: then it stays.
+fn doze(slot: &Slot) -> Option<(u64, i64)> {
+    save(slot);
+    if slot.changed_since_save.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut g = slot.index.write();
+    let ix = g.as_ref()?;
+    let at = ix.journal()?;
+    slot.slept_entries.store(ix.live(), Ordering::Relaxed);
+    slot.asleep.store(true, Ordering::Release);
+    *g = None;
+    Some(at)
+}
+
+/// Whether a sleeping index saved at `at` has to be brought up to date now: half of what the journal holds has gone by since (once
+/// Windows drops records the index has not seen, only a walk of the whole drive helps), or it is another journal.
+fn journal_presses(j: Option<crate::usn::Journal>, at: (u64, i64)) -> bool {
+    j.is_some_and(|j| j.id != at.0 || at.1 < j.first || j.next - at.1 > j.max / 2)
+}
+
 /// Which of `roots` holds `under`, the most specific one (the longest) winning: a cloud folder's own index (`D:\Cloud`) answers
 /// for what is inside it, not the drive's (`D:\`), which may have been built while that folder was left out and so lacks it
 /// (issue 3245: `.find` took the first root that matched, and the drives come before the cloud folders in the list).
@@ -792,7 +913,7 @@ pub fn search(pattern: &str, under: &Path, include_hidden: bool, max: usize) -> 
     if slot.state.load(Ordering::Relaxed) != State::Ready as u8 {
         return None;
     }
-    let ix = slot.index.try_read_for(SEARCH_WAIT)?;
+    let ix = index_of(&slot)?;
     ix.as_ref()?.search(pattern, Some(under), include_hidden, max)
 }
 
@@ -813,8 +934,22 @@ pub fn search_ranked(pattern: &str, under: &Path, include_hidden: bool, max: usi
     if slot.state.load(Ordering::Relaxed) != State::Ready as u8 {
         return None;
     }
-    let ix = slot.index.try_read_for(SEARCH_WAIT)?;
+    let ix = index_of(&slot)?;
     ix.as_ref()?.search_ranked(pattern, Some(under), include_hidden, max, rank)
+}
+
+/// Every different name of the index of `under`, best first by `rank` ([`Index::search_every_name`]).
+pub fn search_every_name(under: &Path, include_hidden: bool, max: usize, rank: &(dyn Fn(&str) -> Option<i32> + Sync)) -> Option<Vec<(i32, PathBuf)>> {
+    let slot = {
+        let g = service().lock();
+        let s = g.as_ref()?;
+        s.slots.get(most_specific_root(s.slots.iter().map(|s| s.root.as_path()), under)?)?.clone()
+    };
+    if slot.state.load(Ordering::Relaxed) != State::Ready as u8 {
+        return None;
+    }
+    let ix = index_of(&slot)?;
+    ix.as_ref()?.search_every_name(Some(under), include_hidden, max, rank)
 }
 
 /// [`search_ranked`] with folder flags and optional folder-only filtering ([`Index::search_ranked_entries`]).
@@ -834,7 +969,7 @@ pub fn search_ranked_entries(
     if slot.state.load(Ordering::Relaxed) != State::Ready as u8 {
         return None;
     }
-    let ix = slot.index.try_read_for(SEARCH_WAIT)?;
+    let ix = index_of(&slot)?;
     ix.as_ref()?.search_ranked_entries(pattern, Some(under), include_hidden, dirs_only, max, rank)
 }
 
@@ -850,7 +985,8 @@ pub fn status() -> Vec<(PathBuf, State, usize, usize)> {
                 x if x == State::Failed as u8 => State::Failed,
                 _ => State::Building,
             };
-            let (live, mem) = slot.index.try_read().and_then(|i| i.as_ref().map(|i| (i.live(), i.memory()))).unwrap_or((0, 0));
+            let asleep = if slot.asleep.load(Ordering::Acquire) { slot.slept_entries.load(Ordering::Relaxed) } else { 0 };
+            let (live, mem) = slot.index.try_read().and_then(|i| i.as_ref().map(|i| (i.live(), i.memory()))).unwrap_or((asleep, 0));
             (slot.root.clone(), state, live, mem)
         })
         .collect()
@@ -864,17 +1000,6 @@ pub fn local_roots(hard_drives: bool) -> Vec<PathBuf> {
         .filter(indexed_by_itself)
         // hard drives only when asked for (Settings): walking one is minutes of seeking that can be heard; unknown counts as an SSD
         .filter(|d| hard_drives || crate::drives::seek_penalty(&d.root) != Some(true))
-        .map(|d| d.root)
-        .collect()
-}
-
-/// The mapped network drives worth indexing: reachable SMB shares (a drive whose server did not
-/// answer lists with an empty file system and is skipped — indexing it would only fail). There
-/// is no change journal over SMB, so these are walked and watched (see [`follow`]).
-pub fn network_roots() -> Vec<PathBuf> {
-    crate::drives::list_drives()
-        .into_iter()
-        .filter(|d| d.kind == crate::drives::DriveKind::Network && !d.fs.is_empty())
         .map(|d| d.root)
         .collect()
 }
@@ -938,11 +1063,55 @@ pub fn running() -> bool {
 /// again ([`Index::catch_up`]). When it can't tell (records dropped while the app was suspended,
 /// a reset journal, a flood of changes), the root is walked again.
 fn follow_journal(slot: &Slot, cancel: &AtomicBool) {
+    follow_journal_with(slot, cancel, SLEEP_AFTER);
+}
+
+fn follow_journal_with(slot: &Slot, cancel: &AtomicBool, sleep_after: Duration) {
     let mut last_save = Instant::now();
     let mut unreadable = 0;
+    // while the index is let go of: since when, the journal position it was saved at, and the last look at the journal
+    let mut nap: Option<(Instant, (u64, i64), Instant)> = None;
+    // (one that could not be saved is not tried again every second)
+    let mut no_nap_before = Instant::now();
     while !cancel.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_secs(1));
+        if let Some((since, at, looked)) = &mut nap {
+            let wanted = {
+                let mut used = LAST_USE.lock();
+                if used.is_none_or(|t| t <= *since) {
+                    BELL.wait_for(&mut used, Duration::from_secs(1));
+                }
+                used.is_some_and(|t| t > *since)
+            };
+            if !wanted {
+                if looked.elapsed() < JOURNAL_LOOK {
+                    continue;
+                }
+                *looked = Instant::now();
+                if !journal_presses(crate::usn::query(&slot.root), *at) {
+                    continue;
+                }
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let t = Instant::now();
+            match Index::load(&slot.file) {
+                Ok(ix) if ix.root() == slot.root => {
+                    log::info!("indexer: {} is back in {} ms", slot.root.display(), t.elapsed().as_millis());
+                    // (searched as it was saved until the catch-up right below is done)
+                    *slot.index.write() = Some(ix);
+                }
+                // the saved file is gone or damaged: the catch-up finds no index and walks the root again
+                _ => slot.state.store(State::Building as u8, Ordering::Relaxed),
+            }
+            slot.asleep.store(false, Ordering::Release);
+            nap = None;
+            last_save = Instant::now();
+        } else {
+            std::thread::sleep(Duration::from_secs(1));
+        }
         let r = crate::nameindex::catch_up_locked(&slot.index, cancel);
+        let current = r.is_ok();
         match r {
             Ok(0) => unreadable = 0,
             Ok(_) => {
@@ -963,9 +1132,21 @@ fn follow_journal(slot: &Slot, cancel: &AtomicBool) {
                     return;
                 }
                 *slot.index.write() = Some(fresh);
+                slot.state.store(State::Ready as u8, Ordering::Relaxed);
                 slot.changed_since_save.store(true, Ordering::Relaxed);
                 unreadable = 0;
             }
+        }
+        if current && unused_for(sleep_after) && Instant::now() >= no_nap_before {
+            match doze(slot) {
+                Some(at) => {
+                    let now = Instant::now();
+                    nap = Some((now, at, now));
+                    log::info!("indexer: {} let go of until the next search", slot.root.display());
+                }
+                None => no_nap_before = Instant::now() + POSITION_EVERY,
+            }
+            continue;
         }
         if !slot.changed_since_save.load(Ordering::Relaxed) && last_save.elapsed() > POSITION_EVERY {
             save(slot);
@@ -1039,6 +1220,8 @@ mod tests {
             root: root.to_path_buf(),
             file: file_for(dir, root),
             index: RwLock::new(None),
+            asleep: AtomicBool::new(false),
+            slept_entries: AtomicUsize::new(0),
             state: AtomicU8::new(State::Ready as u8),
             dirty: Mutex::new(HashSet::new()),
             changed_since_save: AtomicBool::new(false),
@@ -1052,6 +1235,58 @@ mod tests {
             progress: Arc::new(AtomicUsize::new(0)),
             save_lock: Mutex::new(()),
         })
+    }
+
+    #[test]
+    fn a_sleeping_index_is_brought_up_to_date_before_the_journal_drops_what_it_missed() {
+        let j = |id, first, next| Some(crate::usn::Journal { id, first, next, max: 1000 });
+        assert!(!journal_presses(j(7, 0, 600), (7, 100)), "exactly half went by");
+        assert!(journal_presses(j(7, 0, 601), (7, 100)));
+        assert!(journal_presses(j(7, 200, 300), (7, 100)), "records it has not seen are gone already");
+        assert!(journal_presses(j(8, 0, 100), (7, 100)), "another journal");
+        assert!(!journal_presses(None, (7, 100)), "cannot be read now: looked at again later");
+    }
+
+    /// An index nobody searches goes, its saved file and the journal bring it back at the next search, with what changed meanwhile.
+    #[test]
+    fn an_unused_index_is_let_go_of_and_the_next_search_finds_what_changed_meanwhile() {
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let base = PathBuf::from(base.to_string_lossy().trim_start_matches(r"\\?\").to_string()).join(format!("rf-indexer-nap-{}", std::process::id()));
+        let (root, dir) = (base.join("root"), base.join("saved"));
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(root.join("a").join("walnut.txt"), b"x").unwrap();
+        if crate::usn::query(&root).is_none() {
+            eprintln!("no change journal here, nothing to test");
+            return;
+        }
+        let slot = plain_slot(&root, &dir);
+        *slot.index.write() = Some(Index::build(&root, &AtomicBool::new(false)));
+        slot.changed_since_save.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let follower = {
+            let (slot, cancel) = (slot.clone(), cancel.clone());
+            std::thread::spawn(move || follow_journal_with(&slot, &cancel, Duration::from_millis(500)))
+        };
+        let within = |what: &str, ok: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !ok() {
+                assert!(t.elapsed() < Duration::from_secs(20), "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        within("it is let go of", &|| slot.asleep.load(Ordering::Acquire));
+        within("the memory is given back", &|| slot.index.read().is_none());
+        assert_eq!(slot.slept_entries.load(Ordering::Relaxed), 3);
+        std::fs::write(root.join("a").join("hazelnut.txt"), b"x").unwrap();
+        // the first search waits for it and answers from what was saved
+        let hits = index_of(&slot).expect("it comes back in time").as_ref().unwrap().search("walnut", None, false, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        within("the new file is found", &|| index_of(&slot).is_some_and(|g| g.as_ref().unwrap().search("hazelnut", None, false, 10).is_some_and(|h| h.len() == 1)));
+        cancel.store(true, Ordering::Relaxed);
+        wake();
+        follower.join().unwrap();
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Issue 622: the watcher on a root without a change journal holds the root open; let go of for an eject, the handle is gone.
@@ -1091,6 +1326,43 @@ mod tests {
         assert!(on_drive(Path::new(r"d:\photos"), 'D'));
         assert!(!on_drive(Path::new(r"E:\"), 'D'));
         assert!(!on_drive(Path::new(r"\\nas\share"), 'n'));
+    }
+
+    /// Issue 1230: a folder left out or let in again makes the saved indexes above it wrong, and only those.
+    #[test]
+    fn a_saved_index_is_kept_only_with_the_folders_it_was_made_with() {
+        let dir = std::env::temp_dir().join(format!("rf-indexer-forget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = [r"C:\", r"D:\", r"D:\Cloud", r"D:\Other"].map(|r| file_for(&dir, Path::new(r)));
+        let save = || {
+            for f in &roots {
+                std::fs::write(f, b"x").unwrap();
+                std::fs::write(Index::position_file(f), b"x").unwrap();
+            }
+        };
+        let there = || {
+            assert_eq!(roots.each_ref().map(|f| f.exists()), roots.each_ref().map(|f| Index::position_file(f).exists()));
+            roots.each_ref().map(|f| f.exists())
+        };
+        let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        save();
+        forget_made_otherwise(&dir, &[]);
+        assert_eq!(there(), [true; 4], "nothing was ever left out");
+        forget_made_otherwise(&dir, &list(&[r"D:\Cloud\Photos"]));
+        assert_eq!(there(), [true, false, false, true]);
+        save();
+        forget_made_otherwise(&dir, &list(&[r"d:\cloud\photos\"]));
+        assert_eq!(there(), [true; 4], "the same folder, written another way");
+        forget_made_otherwise(&dir, &list(&[r"D:\Cloud\Photos", r"C:\Old"]));
+        assert_eq!(there(), [false, true, true, true]);
+        save();
+        forget_made_otherwise(&dir, &[]);
+        assert_eq!(there(), [false, false, false, true], "let in again");
+        save();
+        forget_made_otherwise(&dir, &list(&["AppData"]));
+        assert_eq!(there(), [false; 4], "a name counts on every drive");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn drive(kind: crate::drives::DriveKind, fs: &str, external: bool) -> crate::drives::Drive {
@@ -1145,6 +1417,8 @@ mod tests {
             root: root.clone(),
             file: file.clone(),
             index: RwLock::new(None),
+            asleep: AtomicBool::new(false),
+            slept_entries: AtomicUsize::new(0),
             state: AtomicU8::new(State::Building as u8),
             dirty: Mutex::new(HashSet::new()),
             changed_since_save: AtomicBool::new(false),

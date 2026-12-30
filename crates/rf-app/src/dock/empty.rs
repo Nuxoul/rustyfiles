@@ -53,25 +53,32 @@ pub struct TrayShape {
 /// wider), the island's own `buttons` (network, volume, Windows Security, safe removal: as many as it shows now, whichever they are),
 /// the clock and the bell, in the order and at the distances `right.rs` builds them.
 pub fn right_controls(clock_width: f32, tray: Option<TrayShape>, tray_extra: f32, buttons: usize) -> Vec<Box4> {
+    right_controls_with(clock_width, tray, tray_extra, &vec![plan::BUTTON; buttons])
+}
+
+/// As [`right_controls`], with each of the island's own buttons as wide as `widths` says (the battery block's is wider).
+pub fn right_controls_with(clock_width: f32, tray: Option<TrayShape>, tray_extra: f32, widths: &[f32]) -> Vec<Box4> {
     let y = |h: f32| (SIDE_HEIGHT - h) / 2.0;
     let mut out = Vec::new();
     let mut x = plan::SIDE_PAD;
     if let Some(t) = tray {
         for j in 0..t.visible {
-            // (one or two rows: `ts::cell_box`, in a block `ts::strip_h()` high centred in the island)
-            let [bx, by, bw, bh] = ts::cell_box(j);
-            out.push([x + bx, y(ts::strip_h()) + by, bw, bh]);
+            // The hit cells include the padding around the visible icons.
+            let [bx, by, bw, bh] = ts::hit_cell_box_with_chevron(j, t.chevron);
+            out.push([x + bx, by, bw, bh]);
         }
         if t.chevron {
-            out.push([x + ts::chevron_x(t.visible), y(ts::CELL), ts::CHEVRON_W, ts::CELL]);
+            out.push([x + ts::chevron_x_for(t.visible, ts::chevron_left()), y(ts::CELL), ts::CHEVRON_W, ts::CELL]);
         }
         x += tray_extra;
     }
     // the island's own buttons, a gap between two of them, then (when there is any) the separator between its gaps: `right.rs`
-    for i in 0..buttons {
-        out.push([x + i as f32 * (plan::BUTTON + plan::RIGHT_GAP), y(plan::BUTTON), plan::BUTTON, plan::BUTTON]);
+    let mut at = x;
+    for w in widths {
+        out.push([at, y(plan::BUTTON), *w, plan::BUTTON]);
+        at += w + plan::RIGHT_GAP;
     }
-    let clock = x + plan::status_block(buttons);
+    let clock = x + plan::status_block_of(widths);
     let bell = clock + clock_width + plan::RIGHT_GAP;
     out.push([clock, y(plan::CLOCK_H), clock_width, plan::CLOCK_H]);
     out.push([bell, y(plan::BUTTON), plan::BUTTON, plan::BUTTON]);
@@ -116,35 +123,69 @@ pub fn middle_is_empty(glass: Box4, icons: &[IconBox], point: (f32, f32)) -> boo
     empty_spot::is_empty(glass, radius(), &wholes, point)
 }
 
-/// The icon whose running-mark strip `point` is on (not on its square, which has its own click): a right click there opens that icon's
-/// menu, as one on the icon does.
-pub fn mark_owner(icons: &[IconBox], point: (f32, f32)) -> Option<usize> {
-    icons.iter().find(|b| empty_spot::contains(b.mark, point)).map(|b| b.ix)
+/// How far the room of the icon at `i` reaches past its square on the left and on the right: half the gap to the next icon and, when the
+/// icon is drawn smaller than at rest, what it has shrunk by. In the thin Dock the icons get smaller and keep their centres, so the glass
+/// between two of them is much wider than the gap, and most of it was nobody's (issue 5796). Never past the middle to a neighbour: with
+/// "compact when thin" the icons stand closer together.
+fn room_sides(icons: &[IconBox], i: usize) -> (f32, f32) {
+    let (x, w) = (icons[i].icon[0], icons[i].icon[2]);
+    let want = rf_win::dock::layout::icon_gap() / 2.0 + shrunk_by(&icons[i]);
+    let left = i.checked_sub(1).map_or(want, |p| want.min((x - icons[p].icon[0] - icons[p].icon[2]) / 2.0));
+    let right = icons.get(i + 1).map_or(want, |n| want.min((n.icon[0] - x - w) / 2.0));
+    (left.max(0.0), right.max(0.0))
 }
 
-/// The part of each icon's hit area that reaches from the icon's bottom (including its running mark) to the window edge.
+/// What an icon has lost on each side against its size at rest.
+fn shrunk_by(icon: &IconBox) -> f32 {
+    ((rf_win::dock::layout::ICON_REST - icon.icon[2]) / 2.0).max(0.0)
+}
+
+/// The part of each icon's hit area that reaches from the icon's bottom (including its running mark) to the window edge. As wide
+/// as its room ([`cell_owner`]): under the glass only these boxes are in the window's region, so half a gap left out on each side
+/// stayed dead at the screen's edge although the click would have been the icon's (issue 5796).
 pub fn edge_boxes(icons: &[IconBox], edge: f32) -> Vec<Box4> {
     icons
         .iter()
-        .filter_map(|b| {
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let (left, right) = room_sides(icons, i);
             let bottom = b.icon[1] + b.icon[3];
             let height = edge - bottom;
-            (height.is_finite() && height > 0.0).then_some([b.icon[0], bottom, b.icon[2], height])
+            (height.is_finite() && height > 0.0).then_some([b.icon[0] - left, bottom, b.icon[2] + left + right, height])
         })
         .collect()
 }
 
-/// The item under the pointer between an icon's bottom (including its running mark) and the window edge; spaces between item spans remain empty.
-pub fn edge_owner(icons: &[IconBox], point: (f32, f32), edge: f32) -> Option<usize> {
-    icons.iter().find(|b| {
-        let bottom = b.icon[1] + b.icon[3];
-        point.0 >= b.icon[0] && point.0 < b.icon[0] + b.icon[2] && point.1 >= bottom && point.1 < edge
-    }).map(|b| b.ix)
+/// The item whose room `point` is in, its square aside (that has clicks of its own): from the glass's upper edge (`top`) down to the
+/// window edge, and half the gap to the next icon on each side, as a button of Windows' taskbar takes a click anywhere in its room
+/// (issue 5796). The glass at the row's ends and round a separator is nobody's. In the gap between two icons the double click and the
+/// dock's menu come first ([`in_gap`]).
+pub fn cell_owner(icons: &[IconBox], point: (f32, f32), top: f32, edge: f32) -> Option<usize> {
+    icons
+        .iter()
+        .enumerate()
+        .find(|(i, b)| {
+            let (left, right) = room_sides(icons, *i);
+            empty_spot::contains([b.icon[0] - left, top, b.icon[2] + left + right, edge - top], point)
+        })
+        .map(|(_, b)| b)
+        .filter(|b| !empty_spot::contains(b.icon, point))
+        .map(|b| b.ix)
 }
 
-/// The icon or its edge extension under the pointer; used to keep a press and release on the same item.
-pub fn item_at_edge(icons: &[IconBox], point: (f32, f32), edge: f32) -> Option<usize> {
-    edge_owner(icons, point, edge).or_else(|| icons.iter().find(|b| empty_spot::contains(b.whole(), point)).map(|b| b.ix))
+/// The empty glass beside the icons, not above or below one: a double click there shows the desktop and a right click opens the dock's
+/// menu, though a single click is the nearer icon's. Beside an icon that is drawn smaller than at rest, the place it has at rest is still
+/// the icon's: only what is a gap at rest is one here.
+pub fn in_gap(glass: Box4, icons: &[IconBox], point: (f32, f32)) -> bool {
+    middle_is_empty(glass, icons, point) && !icons.iter().any(|b| {
+        let more = shrunk_by(b);
+        point.0 >= b.icon[0] - more && point.0 < b.icon[0] + b.icon[2] + more
+    })
+}
+
+/// The item whose square or room is under the pointer; used to keep a press and release on the same item.
+pub fn item_at(icons: &[IconBox], point: (f32, f32), top: f32, edge: f32) -> Option<usize> {
+    icons.iter().find(|b| empty_spot::contains(b.icon, point)).map(|b| b.ix).or_else(|| cell_owner(icons, point, top, edge))
 }
 
 /// The boxes of the icons of a picture of the middle island, window coordinates in dock units (the icons stand on one baseline;
@@ -306,13 +347,13 @@ mod tests {
         for dy in [0.5, 3.0, 6.9] {
             let p = (first[0] + 20.0, bottom + dy);
             assert!(!middle_is_empty(glass, &boxes, p), "the mark under the icon is the icon's, +{dy}");
-            assert_eq!(mark_owner(&boxes, p), Some(0));
+            assert_eq!(cell_owner(&boxes, p, glass[1], 200.0), Some(0));
         }
         assert!(middle_is_empty(glass, &boxes, (first[0] + 20.0, bottom + 7.5)), "under the mark");
-        assert_eq!(mark_owner(&boxes, (first[0] + 20.0, bottom + 7.5)), None);
-        assert_eq!(mark_owner(&boxes, centre_of(first)), None, "the icon's own square has its own click");
-        assert_eq!(mark_owner(&boxes, (boxes[2].icon[0] + 1.0, bottom + 1.0)), Some(3), "the third icon is item 3");
-        assert_eq!(mark_owner(&boxes, (gap_x, bottom + 1.0)), None, "between two marks");
+        let owner = |p| cell_owner(&boxes, p, glass[1], 200.0);
+        assert_eq!(owner((first[0] + 20.0, bottom + 7.5)), Some(0), "under the mark is the icon's room too");
+        assert_eq!(owner(centre_of(first)), None, "the icon's own square has its own click");
+        assert_eq!(owner((boxes[2].icon[0] + 1.0, bottom + 1.0)), Some(3), "the third icon is item 3");
         let sep = pic.items[2];
         assert!(middle_is_empty(glass, &boxes, (sep.0 + 0.5, glass[1] + 36.0)), "the separator");
         // the margin of the window above the glass is nobody's
@@ -320,21 +361,59 @@ mod tests {
     }
 
     #[test]
+    fn an_icon_takes_clicks_in_the_whole_room_round_it() {
+        // two icons a gap apart, a separator's room, a third; the glass from 20 to 60, the window edge at 100
+        let icon = |ix, x| IconBox { ix, icon: [x, 30.0, 44.0, 20.0], mark: [x, 50.0, 44.0, 4.0] };
+        let icons = [icon(0, 10.0), icon(1, 64.0), icon(3, 129.0)];
+        let owner = |x, y| cell_owner(&icons, (x, y), 20.0, 100.0);
+        assert_eq!(owner(20.0, 21.0), Some(0), "above the icon");
+        assert_eq!(owner(20.0, 99.0), Some(0), "below it, to the window edge");
+        assert_eq!((owner(58.9, 40.0), owner(59.0, 40.0)), (Some(0), Some(1)), "the gap is shared, with nothing left between");
+        assert_eq!(owner(20.0, 40.0), None, "the icon's own square has its own click");
+        assert_eq!((owner(4.9, 40.0), owner(118.0, 40.0)), (None, None), "the row's end and the separator are the glass's");
+        assert_eq!((owner(20.0, 19.9), owner(20.0, 100.0)), (None, None), "off the glass and past the edge");
+        // between two icons the double click and the dock's menu stay the glass's; above, on and below an icon they are not
+        let gap = |x, y| in_gap([0.0, 20.0, 190.0, 40.0], &icons, (x, y));
+        assert!(gap(56.0, 40.0) && gap(62.0, 40.0) && gap(118.0, 40.0), "between the icons and round the separator");
+        assert!(!gap(20.0, 22.0) && !gap(20.0, 40.0) && !gap(20.0, 58.0), "above, on and below an icon");
+        assert!(!gap(59.0, 70.0), "under the glass");
+        // a press on the icon that is let go beside it stays on the same item
+        assert_eq!(item_at(&icons, (20.0, 40.0), 20.0, 100.0), Some(0));
+        assert_eq!(item_at(&icons, (56.0, 40.0), 20.0, 100.0), Some(0));
+    }
+
+    /// Issue 5796: the thin Dock draws its icons smaller round the same centres. Each keeps the room it has at rest.
+    #[test]
+    fn a_small_icon_of_the_thin_dock_keeps_its_whole_room() {
+        // the icons of the test above at half their size
+        let icon = |ix, x: f32| IconBox { ix, icon: [x + 11.0, 30.0, 22.0, 20.0], mark: [x + 11.0, 50.0, 22.0, 4.0] };
+        let icons = [icon(0, 10.0), icon(1, 64.0), icon(3, 129.0)];
+        let owner = |x| cell_owner(&icons, (x, 40.0), 20.0, 100.0);
+        assert_eq!((owner(5.0), owner(44.0), owner(58.9), owner(59.0), owner(74.0)), (Some(0), Some(0), Some(0), Some(1), Some(1)));
+        assert_eq!((owner(4.9), owner(118.0)), (None, None), "the row's end and the separator are still the glass's");
+        assert_eq!(edge_boxes(&icons, 100.0)[0], [5.0, 50.0, 54.0, 50.0], "and so down to the edge of the screen");
+        let gap = |x| in_gap([0.0, 20.0, 190.0, 40.0], &icons, (x, 40.0));
+        assert!(!gap(44.0) && gap(56.0) && gap(118.0), "a click beside a small icon does not wait for a second one");
+        // closer together, the rooms meet in the middle and do not lie over each other
+        let close = [icon(0, 10.0), icon(1, 40.0)];
+        let owner = |x| cell_owner(&close, (x, 40.0), 20.0, 100.0);
+        assert_eq!((owner(46.9), owner(47.0)), (Some(0), Some(1)));
+    }
+
+    #[test]
     fn the_screen_edge_strip_belongs_only_to_the_item_above_it() {
         let icons = [
-            IconBox { ix: 2, icon: [10.0, 30.0, 20.0, 20.0], mark: [10.0, 50.0, 20.0, 4.0] },
-            IconBox { ix: 5, icon: [40.0, 30.0, 20.0, 20.0], mark: [40.0, 50.0, 20.0, 4.0] },
+            IconBox { ix: 2, icon: [10.0, 30.0, 44.0, 20.0], mark: [10.0, 50.0, 44.0, 4.0] },
+            IconBox { ix: 5, icon: [104.0, 30.0, 44.0, 20.0], mark: [104.0, 50.0, 44.0, 4.0] },
         ];
-        assert_eq!(edge_owner(&icons, (15.0, 52.0), 100.0), Some(2), "the running-mark strip belongs to its item");
-        assert_eq!(item_at_edge(&icons, (15.0, 40.0), 100.0), Some(2), "release over the icon remains the same item");
-        assert_eq!(item_at_edge(&icons, (35.0, 80.0), 100.0), None, "a gap remains unowned");
+        assert_eq!(cell_owner(&icons, (15.0, 52.0), 20.0, 100.0), Some(2), "the running-mark strip belongs to its item");
+        let side = rf_win::dock::layout::icon_gap() / 2.0;
         let edge = edge_boxes(&icons, 100.0);
-        assert_eq!(edge, [[10.0, 50.0, 20.0, 50.0], [40.0, 50.0, 20.0, 50.0]]);
-        let region = rf_win::dock::hit::parts([0.0; 4], 0.0, &edge, 100, 100);
+        assert_eq!(edge, [[10.0 - side, 50.0, 44.0 + 2.0 * side, 50.0], [104.0 - side, 50.0, 44.0 + 2.0 * side, 50.0]]);
+        let region = rf_win::dock::hit::parts([0.0; 4], 0.0, &edge, 160, 100);
         assert!(rf_win::dock::hit::takes_pointer(&region, 15, 80));
-        assert!(!rf_win::dock::hit::takes_pointer(&region, 35, 80), "the gap stays click-through");
-        assert_eq!(edge_owner(&icons, (35.0, 80.0), 100.0), None, "the gap has no item owner");
-        assert_eq!(edge_owner(&icons, (15.0, 100.0), 100.0), None, "the edge is exclusive");
+        assert!(rf_win::dock::hit::takes_pointer(&region, 55, 80), "half the gap beside an icon is its room down to the edge");
+        assert!(!rf_win::dock::hit::takes_pointer(&region, 79, 80), "farther from any icon it stays click-through");
     }
 
     #[test]
@@ -376,6 +455,23 @@ mod tests {
         assert_eq!(plan::status_block(0), 0.0, "no button: no separator either");
         assert_eq!(plan::status_block(3) - plan::status_block(2), step);
         assert_eq!(plan::right_width(&lines), plan::right_width_for(&lines, 2), "the usual two");
+    }
+
+    /// The battery block's wider button: the buttons after it, the clock and the bell move by what it adds, and the island is that
+    /// much wider.
+    #[test]
+    fn a_wider_battery_button_moves_what_comes_after_it() {
+        let lines = ClockLines { time: "14:05".into(), date: "12.11.2026".into() };
+        let cw = plan::clock_width(&lines);
+        let extra = plan::BATTERY_BLOCK_BUTTON - plan::BUTTON;
+        let plain = right_controls(cw, None, 0.0, 3);
+        let wide = right_controls_with(cw, None, 0.0, &[plan::BUTTON, plan::BATTERY_BLOCK_BUTTON, plan::BUTTON]);
+        assert_eq!(wide[0], plain[0]);
+        assert_eq!((wide[1][0], wide[1][2]), (plain[1][0], plan::BATTERY_BLOCK_BUTTON));
+        for i in 2..5 {
+            assert_eq!(wide[i][0], plain[i][0] + extra, "box {i}");
+        }
+        assert_eq!(plan::right_width_with(&lines, &[plan::BUTTON, plan::BATTERY_BLOCK_BUTTON, plan::BUTTON]), plan::right_width_for(&lines, 3) + extra);
     }
 
     /// In a glass taller than the usual one the controls are centred all the same: a point that was on a control is on it half the

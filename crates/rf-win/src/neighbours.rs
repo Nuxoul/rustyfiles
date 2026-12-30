@@ -25,7 +25,7 @@ use crate::wide::{from_wide, wide};
 /// 0.9.4 opened it). Another packaged app may do anything with the launcher's activation, so it is started through the shell as
 /// before.
 pub fn opens_in_packaged_app(path: &Path) -> bool {
-    default_packaged_aumid(path).is_some_and(|id| walks_its_neighbours(&id))
+    default_packaged_aumid(path).is_some_and(|id| walks_its_neighbours(&id) && !needs_the_file_alone(&id, path))
 }
 
 /// The AppUserModelID of the packaged app Windows opens files of this kind with (`None` when that program is not a packaged one).
@@ -47,6 +47,49 @@ fn default_packaged_aumid(path: &Path) -> Option<String> {
 pub fn walks_its_neighbours(aumid: &str) -> bool {
     let family = aumid.split('!').next().unwrap_or("").to_ascii_lowercase();
     ["microsoft.windows.photos_", "microsoft.photoslegacy_", "microsoft.zunemusic_", "microsoft.zunevideo_"].iter().any(|f| family.starts_with(f))
+}
+
+/// Whether the app gets this file alone, although it is one of [`walks_its_neighbours`]: a video for Photos Legacy, the older version
+/// of Photos. Pure.
+///
+/// WHY (issue 4368, on 1.3.1): a video opened with a double click left Photos Legacy on a blank screen. It played from "Open with",
+/// and from a double click with `open_packaged_alone` on; both hand over the one file. Its pictures keep the folder, for Previous
+/// and Next.
+fn needs_the_file_alone(aumid: &str, path: &Path) -> bool {
+    let family = aumid.split('!').next().unwrap_or("").to_ascii_lowercase();
+    family.starts_with("microsoft.photoslegacy_")
+        && path.extension().and_then(|e| e.to_str()).and_then(rf_core::propcols::category_of_ext) == Some(rf_core::propcols::Category::Video)
+}
+
+/// Whether Windows opens files of this kind with Photos, which takes a descending order from the folder view the shell hands it
+/// (`openrules::open_in_order`).
+pub fn opens_in_photos(path: &Path) -> bool {
+    default_packaged_aumid(path).is_some_and(|id| follows_the_view(&id))
+}
+
+/// Photos, by the family of its AppUserModelID. Pure.
+///
+/// WHY only it (issue 2098): it is the app seen to walk a descending list backwards and to follow the view. Movies & TV needs the
+/// helper that stays alive ([`keeps_its_query`]), and Media Player was not tried this way; both keep [`launch`].
+pub fn follows_the_view(aumid: &str) -> bool {
+    let family = aumid.split('!').next().unwrap_or("").to_ascii_lowercase();
+    ["microsoft.windows.photos_", "microsoft.photoslegacy_"].iter().any(|f| family.starts_with(f))
+}
+
+/// Whether Windows opens files of this kind with Media Player, which plays several files given to it at once as a list
+/// (`openrules::open_many`).
+pub fn opens_in_media_player(path: &Path) -> bool {
+    default_packaged_aumid(path).is_some_and(|id| plays_a_selection(&id))
+}
+
+/// Media Player, by the family of its AppUserModelID. Pure.
+///
+/// WHY only it (issues 5142 and 5250): of four songs opened one by one, each with its folder, it started each and dropped it for the
+/// next, and one was left; the same four given to it together, as File Explorer does, were all in its play queue. Photos opens each
+/// picture with its folder on purpose (issue 2098), and Movies & TV was not tried with several files.
+pub fn plays_a_selection(aumid: &str) -> bool {
+    let family = aumid.split('!').next().unwrap_or("").to_ascii_lowercase();
+    family.starts_with("microsoft.zunemusic_")
 }
 
 /// The apps that read the folder through the launcher's query for as long as they play, and lose it when the process that made the
@@ -107,6 +150,9 @@ pub const ARG: &str = "--open-with-folder";
 /// packaged apps call the helper (`CoInitializeSecurity`) does not make the query readable. Open with › Photos does not ask.
 pub fn launch(path: &Path, property: &str, ascending: bool) -> anyhow::Result<()> {
     use std::os::windows::process::CommandExt;
+    // Issue 5076: WinRT's `StorageFile`/`StorageFolder` cannot open paths with trailing-dot/space components.
+    let path = crate::wide::openable_path(path)?;
+    let path = path.as_path();
     let exe = std::env::current_exe()?;
     // (only the file manager's exe answers the argument: DirectLook's would show a window)
     if !exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("rustyfiles.exe")) {
@@ -189,7 +235,8 @@ pub fn helper_main() -> i32 {
 
 /// The launch itself, from this process (its query lives here: see [`launch`]).
 pub fn launch_in_this_process(path: &Path, property: &str, ascending: bool) -> anyhow::Result<()> {
-    launch_and_hold(path, property, ascending, None)
+    let path = crate::wide::openable_path(path)?;
+    launch_and_hold(&path, property, ascending, None)
 }
 
 /// [`launch_in_this_process`]; with the package family of an app of [`keeps_its_query`], the query is then kept alive (and the
@@ -333,6 +380,35 @@ mod tests {
         assert!(walks_its_neighbours("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"));
         assert!(!walks_its_neighbours("57469Pictureflect.PictureflectPhotoViewer_xxxx!App"), "another app opens through the shell");
         assert!(!walks_its_neighbours(""));
+    }
+
+    #[test]
+    fn photos_legacy_gets_a_video_without_its_folder() {
+        const LEGACY: &str = "Microsoft.PhotosLegacy_8wekyb3d8bbwe!App";
+        assert!(needs_the_file_alone(LEGACY, Path::new(r"C:\v\clip.mp4")));
+        assert!(needs_the_file_alone("microsoft.photoslegacy_8wekyb3d8bbwe!App", Path::new(r"C:\v\CLIP.WMV")), "the letter case does not matter");
+        assert!(!needs_the_file_alone(LEGACY, Path::new(r"C:\v\photo.jpg")), "pictures keep Previous and Next");
+        assert!(!needs_the_file_alone(LEGACY, Path::new(r"C:\v\clip")), "a name without an extension is no video");
+        for other in ["Microsoft.Windows.Photos_8wekyb3d8bbwe!App", "Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo", "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"] {
+            assert!(!needs_the_file_alone(other, Path::new(r"C:\v\clip.mp4")), "{other} still gets the folder");
+        }
+    }
+
+    #[test]
+    fn only_media_player_plays_a_selection() {
+        assert!(plays_a_selection("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"));
+        assert!(!plays_a_selection("Microsoft.Windows.Photos_8wekyb3d8bbwe!App"), "Photos opens each picture with its folder");
+        assert!(!plays_a_selection("Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo"));
+        assert!(!plays_a_selection(""));
+    }
+
+    #[test]
+    fn only_photos_follows_the_folder_view() {
+        assert!(follows_the_view("Microsoft.Windows.Photos_8wekyb3d8bbwe!App"));
+        assert!(follows_the_view("microsoft.photoslegacy_8wekyb3d8bbwe!App"), "the older version, in any letter case");
+        assert!(!follows_the_view("Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo"), "Movies & TV needs the helper that stays alive");
+        assert!(!follows_the_view("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"), "Media Player is left as it was");
+        assert!(!follows_the_view(""));
     }
 
     #[test]
