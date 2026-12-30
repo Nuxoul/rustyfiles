@@ -58,7 +58,7 @@ pub fn local_path(target: &str) -> Option<PathBuf> {
 /// (preserved when migrating legacy favorites-bar entries).
 pub fn shell_location(target: &str) -> Option<rf_core::Location> {
     let t = target.trim();
-    if t.len() > 6 && t[..6].eq_ignore_ascii_case("shell:") {
+    if t.len() > 6 && t.as_bytes()[..6].eq_ignore_ascii_case(b"shell:") {
         return rf_core::Location::from_shell_name(t);
     }
     None
@@ -666,6 +666,15 @@ mod tests {
         let items = parse_html(SAMPLE);
         assert_eq!(parse_html(&to_html(&items)), items);
         assert!(to_html(&items).contains("file:///D:/Projects/My%20Folder"));
+    }
+
+    #[test]
+    fn bookmarks_with_chinese_or_emoji_in_the_path_open_without_a_panic() {
+        for path in [r"D:\A中文", r"D:\📁", r"C:\"] {
+            assert_eq!(super::shell_location(path), None);
+            assert_eq!(super::local_path(path).as_deref(), Some(std::path::Path::new(path)));
+        }
+        assert_eq!(super::shell_location("  ShElL:RecycleBinFolder  "), Some(rf_core::Location::RecycleBin));
     }
 
     #[test]
